@@ -35,6 +35,7 @@ pub mod query_router;
 pub mod readiness;
 pub mod relations;
 pub mod runtime;
+pub mod scatter;
 pub mod schema;
 pub mod scram;
 pub mod server;

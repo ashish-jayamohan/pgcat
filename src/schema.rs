@@ -51,6 +51,18 @@ impl Schema {
         Schema { sharded }
     }
 
+    /// Whether the table a statement names is sharded. A name without a
+    /// schema is that table of any schema, since the search path isn't
+    /// known: `None` if it's sharded in one and not in another.
+    pub fn is_sharded(&self, schema: &str, table: &str) -> Option<bool> {
+        let mut named = self.sharded.iter().filter_map(|(name, sharded)| {
+            let (its_schema, its_table) = name.split_once('.')?;
+            (its_table == table && (schema.is_empty() || its_schema == schema)).then_some(*sharded)
+        });
+        let sharded = named.next().unwrap_or(false);
+        named.all(|other| other == sharded).then_some(sharded)
+    }
+
     /// The tables whose sharding key isn't of the pool's `sharding_key_type`,
     /// in the values of `Schema::query`'s reply.
     pub fn mismatched(values: &[String], key_type: KeyType) -> Vec<&String> {
@@ -83,6 +95,33 @@ mod tests {
         assert!(schema.sharded["billing.invoices"]);
         assert!(!schema.sharded["public.countries"]);
         assert_eq!(schema.sharded.len(), 3);
+    }
+
+    #[test]
+    fn a_table_is_sharded_in_its_schema_or_in_all() {
+        let schema = Schema::new(&values(&[
+            ("public.orders", "20"),
+            ("public.events", "20"),
+            ("archive.events", "0"),
+            ("public.countries", "0"),
+        ]));
+
+        for (table_schema, table, sharded) in [
+            ("", "orders", Some(true)),
+            ("public", "orders", Some(true)),
+            ("archive", "orders", Some(false)),
+            ("", "countries", Some(false)),
+            ("", "missing", Some(false)),
+            ("public", "events", Some(true)),
+            ("archive", "events", Some(false)),
+            ("", "events", None),
+        ] {
+            assert_eq!(
+                schema.is_sharded(table_schema, table),
+                sharded,
+                "{table_schema}.{table}"
+            );
+        }
     }
 
     #[test]

@@ -427,7 +427,7 @@ fn sharding_key(value: &Statement) -> Option<ShardingKey> {
 /// Whether a query writes or locks rows, anywhere in it: in a CTE
 /// (`WITH x AS (DELETE ...)`), a subquery, or either side of a `UNION`.
 /// `SELECT ... INTO t` creates t.
-fn writes(select: &ast::SelectStmt) -> bool {
+pub(crate) fn writes(select: &ast::SelectStmt) -> bool {
     struct Writes(bool);
 
     impl Visitor for Writes {
