@@ -2,9 +2,9 @@
 //! plugins, and plugins pool TOML turns on with their own `[plugins.<name>]`.
 use std::sync::Arc;
 
+use crate::sql::Statement;
 use async_trait::async_trait;
 use once_cell::sync::{Lazy, OnceCell};
-use sqlparser::ast::Statement;
 
 use super::{PluginContext, PluginResult};
 use crate::errors::Error;

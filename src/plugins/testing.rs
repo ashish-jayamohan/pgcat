@@ -2,17 +2,11 @@
 //!
 //! Only compiled for `cargo test` or with the `test-plugins` feature.
 
-use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
-use sqlparser::ast::{
-    visit_relations, Expr, Ident, ObjectName, SetExpr, Statement, TableObject, Value, ValueWithSpan,
-};
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 use crate::{
     config::{Testing as TestingConfig, TestingCopyParam},
@@ -24,7 +18,16 @@ use crate::{
         RowDescription, RowsContext, StatementHooks, StatementPlan,
     },
     query_router::QueryRouter,
+    sql::{self, ast, Statement, Visitor},
 };
+
+/// A statement as the configured `delays` and `rewrites` name it: printed by
+/// the parser, in lower case.
+fn printed(statement: &Statement) -> String {
+    sql::to_sql(std::slice::from_ref(statement))
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
 
 /// Verify a test identity token, see `config::Testing::verify_identity`.
 pub fn verify_identity(token: &IdentityToken) -> Result<VerifiedIdentity, String> {
@@ -74,21 +77,14 @@ impl<'a> Plugin for Testing<'a> {
         let mut output = Vec::with_capacity(ast.len());
 
         for statement in ast {
-            if let Some(delay) = self
-                .config
-                .delays
-                .get(&statement.to_string().to_ascii_lowercase())
-            {
+            let printed = printed(statement);
+            if let Some(delay) = self.config.delays.get(&printed) {
                 tokio::time::sleep(std::time::Duration::from_millis(*delay)).await;
             }
 
-            match self
-                .config
-                .rewrites
-                .get(&statement.to_string().to_ascii_lowercase())
-            {
+            match self.config.rewrites.get(&printed) {
                 Some(replacement) => {
-                    let replacement = Parser::parse_sql(&PostgreSqlDialect {}, replacement)
+                    let replacement = sql::parse(replacement)
                         .map_err(|err| Error::QueryRouterParserError(err.to_string()))?;
                     output.extend(replacement);
                     rewritten = true;
@@ -150,7 +146,7 @@ impl<'a> Plugin for Testing<'a> {
 impl<'a> Testing<'a> {
     /// `SELECT 'whoami'` returns the caller identity, without asking the server.
     fn whoami(&self, ctx: &PluginContext<'_>, ast: &[Statement]) -> Option<PluginOutput> {
-        if !self.config.whoami || ast.len() != 1 || ast[0].to_string() != "SELECT 'whoami'" {
+        if !self.config.whoami || ast.len() != 1 || printed(&ast[0]) != "select 'whoami'" {
             return None;
         }
 
@@ -173,22 +169,22 @@ impl<'a> Testing<'a> {
     ) -> Option<PluginResult> {
         let table = self.config.drop_last_column.as_ref()?;
 
-        if !matches!(ast, [Statement::Query(_)]) {
+        if !matches!(ast, [Statement::SelectStmt(_)]) {
             return None;
         }
 
-        let mut found = false;
-        let _ = visit_relations(&ast[0], |relation| {
-            found |= relation
-                .0
-                .last()
-                .and_then(|part| part.as_ident())
-                .map(|ident| &ident.value)
-                == Some(table);
-            ControlFlow::<()>::Continue(())
-        });
+        /// Whether a statement names a table.
+        struct Names<'a>(&'a str, bool);
 
-        if !found {
+        impl Visitor for Names<'_> {
+            fn text(&mut self, node: &'static str, field: &'static str, value: &str) {
+                self.1 |= (node, field) == ("RangeVar", "relname") && value == self.0;
+            }
+        }
+
+        let mut names = Names(table, false);
+        sql::walk(&ast[0], &mut names);
+        if !names.1 {
             return None;
         }
 
@@ -212,57 +208,61 @@ fn plan_copy_param(
     copy: &TestingCopyParam,
 ) -> Option<PluginResult> {
     let mut insert = match ast {
-        [Statement::Insert(insert)] => insert.clone(),
+        [Statement::InsertStmt(insert)] => insert.clone(),
         _ => return None,
     };
 
-    let TableObject::TableName(table_name) = &insert.table else {
-        return None;
-    };
-    if table_name.0.last()?.as_ident()?.value != copy.table {
+    if insert.relation.as_ref()?.relname != copy.table {
         return None;
     }
 
-    let from = insert.columns.iter().position(|column| {
-        matches!(column.0.as_slice(), [part] if part.as_ident().is_some_and(|ident| ident.value == copy.from))
-    })?;
+    let from = insert.cols.iter().position(
+        |column| matches!(&column.node, Some(Statement::ResTarget(column)) if column.name == copy.from),
+    )?;
 
     let client_params = ctx.client_param_count(ast);
     let mut sources = Vec::new();
 
-    let values = match insert.source.as_mut()?.body.as_mut() {
-        SetExpr::Values(values) => values,
-        _ => return None,
+    let Statement::SelectStmt(values) = insert.select_stmt.as_mut()?.node.as_mut()? else {
+        return None;
+    };
+    if values.values_lists.is_empty() {
+        return None;
+    }
+
+    let placeholder = |number: usize| ast::Node {
+        node: Some(Statement::ParamRef(ast::ParamRef {
+            number: number as i32,
+            location: -1,
+        })),
     };
 
-    for row in values.rows.iter_mut() {
-        let source = match row.get(from)? {
-            Expr::Value(ValueWithSpan {
-                value: Value::Placeholder(placeholder),
-                ..
-            }) => placeholder
-                .strip_prefix('$')?
-                .parse::<usize>()
-                .ok()?
-                .checked_sub(1)?,
+    for row in values.values_lists.iter_mut() {
+        let Some(Statement::List(row)) = row.node.as_mut() else {
+            return None;
+        };
+        let source = match row.items.get(from)?.node.as_ref()? {
+            Statement::ParamRef(placeholder) => {
+                usize::try_from(placeholder.number).ok()?.checked_sub(1)?
+            }
             _ => return None,
         };
 
         sources.push(source);
-        row.push(Expr::value(Value::Placeholder(format!(
-            "${}",
-            client_params + sources.len()
-        ))));
+        row.items.push(placeholder(client_params + sources.len()));
     }
 
-    insert
-        .columns
-        .push(ObjectName::from(vec![Ident::new(&copy.to)]));
+    insert.cols.push(ast::Node {
+        node: Some(Statement::ResTarget(Box::new(ast::ResTarget {
+            name: copy.to.clone(),
+            ..Default::default()
+        }))),
+    });
 
     let appended = vec![TEXT_OID; sources.len()];
 
     Some(PluginResult {
-        output: PluginOutput::Overwrite(vec![Statement::Insert(insert)]),
+        output: PluginOutput::Overwrite(vec![Statement::InsertStmt(insert)]),
         plan: Some(
             StatementPlan::new(Arc::new(CopyParam), Box::new(sources))
                 .with_client_params(client_params)

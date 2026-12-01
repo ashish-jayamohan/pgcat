@@ -98,13 +98,18 @@ library callers and isolated tests. It does not install a process-wide registry.
 - Registration order is execution order. Registered plugins run before built-in
   query logging, interception and table access. Every callback sees the original
   statements, not another plugin's rewrite.
+- Statements are Postgres's own parse trees (`pgcat::sql::Statement`, from the
+  `pg_query` crate). Build a rewrite by parsing SQL (`pgcat::sql::parse`) and
+  changing values in it. A tree Postgres's parser couldn't have built (a
+  missing node, an empty list of names) can crash the process when printed.
+  One that doesn't print is refused with XX000 `a plugin's rewrite is not SQL`.
 - After all plugins ran, a final rewrite is parsed again from the SQL that is
   sent, under `query_parser_max_length`, and checked as parsed: a plugin's
   statements can print as SQL that names other tables than they hold. The
   parse happens once per rewritten query, only when one of the checks below
   applies, and never for a query no plugin rewrote. A rewrite that can't be
-  parsed again, is longer than `query_parser_max_length`, or uses `FROM ONLY`
-  is refused with XX000 `a plugin's rewrite can't be parsed`, even with
+  parsed again or is longer than `query_parser_max_length` is refused with
+  XX000 `a plugin's rewrite can't be parsed`, even with
   `plugins_require_parse = false`. A configured plugin's own rewrite is
   checked as it built it if its `rewrite_checked_as_built` says so (below).
 - Table access checks the original statements and the final rewrite. A rewrite
@@ -112,7 +117,7 @@ library callers and isolated tests. It does not install a process-wide registry.
   `permission denied for rewritten statement`, which does not name the table.
 - Table access goes by name. It refuses a statement, nested statements
   included, that names a table listed in table access as a relation it reads
-  or writes (in a nested `TABLE t` too; a top-level one doesn't parse), or as
+  or writes (`TABLE t` too), or as
   the table of `COPY`, `DROP`, `GRANT`/`REVOKE`, `COMMENT`, a trigger, a
   foreign key, `LIKE` or `SELECT INTO`, or as either name of a rename
   (`ALTER INDEX` included: Postgres renames a table with it). An index or
@@ -143,9 +148,7 @@ library callers and isolated tests. It does not install a process-wide registry.
 - Registered plugins are process-wide and independent of pool TOML. Their
   presence activates plugin dispatch even if pool query-parser routing is off.
   Unparseable ordinary queries are refused, not passed through unchecked.
-- Parser diagnostics omit raw SQL and raw parser-error text. The standard
-  runtime suppresses `sqlparser` dependency logs in every output format, even
-  when `RUST_LOG` explicitly enables that dependency.
+- Parser diagnostics omit raw SQL and raw parser-error text.
 - Existing admin and proxy control paths retain their handling. This is a query
   plugin API, not a claim that all protocol operations are mediated.
 - Configuration reload does not replace the registry. Registered plugins have
@@ -204,7 +207,7 @@ enabled = true
   parsed statements and names it quotes itself, so its statements hold the
   tables their SQL names: its own rewrite is checked, by table access and the
   plugins that check rewrites, as it built it, not parsed again, and may hold
-  SQL that sqlparser prints but can't parse (a `SELECT` of no columns).
+  SQL that prints but can't be parsed (a column named `""`).
 - Prepared statements: a pool's plan generation (`PluginContext::plan_generation`)
   changes when the section of a plugin that is on changes, the pool's own or
   the global one it inherits (a reload that changes a global section recreates
@@ -221,8 +224,9 @@ enabled = true
 - `sensitive_queries` keeps SQL text, literals (the sharding keys routing finds
   in them included) and parse errors out of the logs for the pool.
 - While a plugin is on, pgcat refuses (`0A000`) every query on the pool that
-  the parser can't read (longer than `query_parser_max_length`, or syntax it
-  doesn't know), whether or not the pool sets `plugins_require_parse`, so
+  the parser can't read (longer than `query_parser_max_length`, nested too
+  deep, a `DO` block, or syntax Postgres 17 doesn't have; `CONFIG.md` has the
+  limits under `plugins_require_parse`), whether or not the pool sets it, so
   every statement that reaches the server went through the plugin.
   `RESET <name>` and `RESET ALL` are still forwarded. A plugin that checks only
   some tables can return true from `allows_unparsed_outside_gated_tables` to
@@ -231,9 +235,7 @@ enabled = true
   (in any case), has a Unicode escape (`U&`), or, while `gated_tables` is
   non-empty, has a `DO` block or a `CREATE FUNCTION` or `CREATE PROCEDURE`
   (their bodies are strings) or, if its text has one of those words, can't be
-  tokenized or has inline `COPY ... FROM STDIN` data that ends with a `\.`
-  line or nests more than four COPYs, and others are forwarded without its
-  hooks; without it, every unparsed query is forwarded. That check reads the
+  tokenized, and others are forwarded without its hooks; without it, every unparsed query is forwarded. That check reads the
   text, so SQL outside those statements that builds a name
   (`'secr' || 'ets'`) passes it.
 - With `plugins_require_parse`, while any table is listed in table access, no

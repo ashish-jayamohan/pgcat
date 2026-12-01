@@ -36,6 +36,7 @@ use parking_lot::Mutex;
 use crate::identity_label::IdentityState;
 use crate::pool::{get_all_pools, PoolIdentifier};
 use crate::relations::{self, Caller, RelationHub, RelationSnap, GATE};
+use crate::sql::Statement;
 
 /// Why statements went uncounted. In `Gap::ALL` order, which indexes the counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,21 +308,32 @@ pub const SLOT_CAP: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invalidate {
     Nothing,
-    /// COMMIT, ROLLBACK (also TO SAVEPOINT, AND CHAIN) and CLOSE.
+    /// COMMIT, ROLLBACK (also TO SAVEPOINT, AND CHAIN), PREPARE TRANSACTION
+    /// and CLOSE.
     Portals,
     /// DEALLOCATE and DISCARD.
     Both,
 }
 
 /// The effect of the original AST of an admitted statement.
-pub fn invalidation(ast: &[sqlparser::ast::Statement]) -> Invalidate {
-    use sqlparser::ast::Statement;
+pub fn invalidation(ast: &[Statement]) -> Invalidate {
+    use crate::sql::ast::TransactionStmtKind as Kind;
 
     let mut effect = Invalidate::Nothing;
     for statement in ast {
         match statement {
-            Statement::Deallocate { .. } | Statement::Discard { .. } => return Invalidate::Both,
-            Statement::Commit { .. } | Statement::Rollback { .. } | Statement::Close { .. } => {
+            Statement::DeallocateStmt(_) | Statement::DiscardStmt(_) => return Invalidate::Both,
+            Statement::ClosePortalStmt(_) => effect = Invalidate::Portals,
+            // PREPARE TRANSACTION ends the transaction too.
+            Statement::TransactionStmt(transaction)
+                if matches!(
+                    transaction.kind(),
+                    Kind::TransStmtCommit
+                        | Kind::TransStmtRollback
+                        | Kind::TransStmtRollbackTo
+                        | Kind::TransStmtPrepare
+                ) =>
+            {
                 effect = Invalidate::Portals
             }
             _ => (),
@@ -349,7 +361,7 @@ pub enum Snap {
 
 impl Snap {
     /// From the original AST of a Parse, before plugins rewrite it.
-    pub fn known(ast: &[sqlparser::ast::Statement], relations: RelationSnap) -> Snap {
+    pub fn known(ast: &[Statement], relations: RelationSnap) -> Snap {
         Snap::Known {
             count: u8::from(!ast.is_empty()),
             invalidate: invalidation(ast),
@@ -590,21 +602,13 @@ impl ClientObserver {
 
     /// The relations of an original statement, as the pool's hub's slots.
     /// The classifier scratch is the worker thread's, not the client's.
-    pub fn classify(
-        &mut self,
-        pool: &SqlObserver,
-        statement: &sqlparser::ast::Statement,
-    ) -> RelationSnap {
+    pub fn classify(&mut self, pool: &SqlObserver, statement: &Statement) -> RelationSnap {
         relations::classify(pool.hub(), statement)
     }
 
     /// The relations of a Parse's original AST: one statement is classified,
     /// an empty query has none, several are unknown.
-    pub fn classify_parse(
-        &mut self,
-        pool: &SqlObserver,
-        ast: &[sqlparser::ast::Statement],
-    ) -> RelationSnap {
+    pub fn classify_parse(&mut self, pool: &SqlObserver, ast: &[Statement]) -> RelationSnap {
         match ast {
             [statement] => self.classify(pool, statement),
             _ => RelationSnap::UNKNOWN,
@@ -1990,9 +1994,7 @@ mod tests {
     }
 
     fn relation_snap(pool: &SqlObserver, sql: &str) -> RelationSnap {
-        let ast =
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)
-                .unwrap();
+        let ast = crate::sql::parse(sql).unwrap();
         ClientObserver::new().classify_parse(pool, &ast)
     }
 

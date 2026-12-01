@@ -31,15 +31,14 @@ use crate::{
     messages::{or_sqlstate, with_sqlstate},
     pool::PoolSettings,
     query_router::QueryRouter,
+    sql::{Statement, Visitor},
 };
 use async_trait::async_trait;
 use bytes::BytesMut;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use sqlparser::ast::{visit_expressions, Expr, Statement, Value, ValueWithSpan};
 use std::any::Any;
 use std::future::Future;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -125,13 +124,11 @@ pub enum PluginOutput {
     Intercept(BytesMut),
 }
 
-/// Serialize rewritten statements back into a query string.
-pub fn statements_to_sql(statements: &[Statement]) -> String {
-    statements
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<String>>()
-        .join("; ")
+/// Print rewritten statements as the query to send. A plugin can build
+/// statements that are not SQL: those fail.
+pub fn statements_to_sql(statements: &[Statement]) -> Result<String, String> {
+    crate::sql::to_sql(statements)
+        .map_err(|_| with_sqlstate(PLUGIN_FAILED, "a plugin's rewrite is not SQL"))
 }
 
 /// What a plugin decided about a query.
@@ -408,27 +405,21 @@ pub trait StatementHooks: Send + Sync {
 
 /// Highest `$n` placeholder used in the statements, 0 if there are none.
 pub fn max_placeholder(ast: &[Statement]) -> usize {
-    let mut max = 0;
+    struct Max(i64);
 
-    for statement in ast {
-        let _ = visit_expressions(statement, |expr| {
-            if let Expr::Value(ValueWithSpan {
-                value: Value::Placeholder(placeholder),
-                ..
-            }) = expr
-            {
-                if let Some(n) = placeholder
-                    .strip_prefix('$')
-                    .map(|n| n.parse::<usize>().unwrap_or(usize::MAX))
-                {
-                    max = max.max(n);
-                }
+    impl Visitor for Max {
+        fn number(&mut self, node: &'static str, field: &'static str, value: i64) {
+            if (node, field) == ("ParamRef", "number") {
+                self.0 = self.0.max(value);
             }
-            ControlFlow::<()>::Continue(())
-        });
+        }
     }
 
-    max
+    let mut max = Max(0);
+    for statement in ast {
+        crate::sql::walk(statement, &mut max);
+    }
+    max.0 as usize
 }
 
 #[cfg(test)]
@@ -468,10 +459,7 @@ mod tests {
 
     #[test]
     fn test_max_placeholder() {
-        use sqlparser::dialect::PostgreSqlDialect;
-        use sqlparser::parser::Parser;
-
-        let parse = |sql| Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
+        let parse = |sql| crate::sql::parse(sql).unwrap();
 
         assert_eq!(max_placeholder(&parse("SELECT 1")), 0);
         assert_eq!(

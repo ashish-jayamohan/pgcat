@@ -15,8 +15,14 @@ use pgcat::{
         BindParams, DataRow, ExecuteContext, PluginContext, PluginOutput, PluginResult,
         RowDescription, RowsContext, StatementHooks, StatementPlan, PLUGIN_DENIED, PLUGIN_FAILED,
     },
+    sql::{self, Statement},
 };
-use sqlparser::{ast::Statement, dialect::PostgreSqlDialect, parser::Parser};
+
+/// A statement as SQL: the parser prints it one way, however the client
+/// wrote it.
+fn printed(statement: &Statement) -> String {
+    sql::to_sql(std::slice::from_ref(statement)).unwrap_or_default()
+}
 
 struct Synthetic;
 
@@ -37,7 +43,7 @@ impl RegisteredPlugin for Synthetic {
             .into());
         }
         for statement in statements {
-            if statement.to_string().contains("registration_result") {
+            if printed(statement).contains("registration_result") {
                 let mut plan = StatementPlan::new(Arc::new(Synthetic), Box::new(()));
                 plan.wants_response = true;
                 plan.read_only = true;
@@ -46,9 +52,9 @@ impl RegisteredPlugin for Synthetic {
                     plan: Some(plan),
                 });
             }
-            match statement.to_string().as_str() {
+            match printed(statement).as_str() {
                 "SELECT 7001" | "SELECT 7006" => {
-                    let rewritten = Parser::parse_sql(&PostgreSqlDialect {}, "SELECT 7002")
+                    let rewritten = sql::parse("SELECT 7002")
                         .map_err(|_| Error::PluginError("invalid synthetic rewrite".into()))?;
                     return Ok(PluginOutput::Overwrite(rewritten).into());
                 }
@@ -85,7 +91,7 @@ impl RegisteredPlugin for Synthetic {
     ) -> Result<PluginResult, Error> {
         if statements
             .iter()
-            .any(|statement| statement.to_string().contains("registration_bind"))
+            .any(|statement| printed(statement).contains("registration_bind"))
         {
             let mut plan = StatementPlan::new(Arc::new(Synthetic), Box::new(()));
             plan.client_params = context.client_param_count(statements);
@@ -150,7 +156,7 @@ impl RegisteredPlugin for ConflictingTransform {
         _context: &PluginContext<'_>,
         statements: &[Statement],
     ) -> Result<PluginResult, Error> {
-        match statements.first().map(ToString::to_string).as_deref() {
+        match statements.first().map(printed).as_deref() {
             Some("SELECT 7006") => Ok(PluginResult {
                 output: PluginOutput::Allow,
                 plan: Some(StatementPlan::new(Arc::new(Synthetic), Box::new(()))),
@@ -172,7 +178,7 @@ impl RegisteredPlugin for PolicyRewrite {
         _context: &PluginContext<'_>,
         statements: &[Statement],
     ) -> Result<PluginResult, Error> {
-        let rewrite = match statements.first().map(ToString::to_string).as_deref() {
+        let rewrite = match statements.first().map(printed).as_deref() {
             Some("SELECT value FROM registration_policy_allowed WHERE value = 'to-blocked'") => {
                 "SELECT value FROM registration_policy_blocked"
             }
@@ -182,7 +188,7 @@ impl RegisteredPlugin for PolicyRewrite {
             }
             _ => return Ok(PluginOutput::Allow.into()),
         };
-        let rewritten = Parser::parse_sql(&PostgreSqlDialect {}, rewrite)
+        let rewritten = sql::parse(rewrite)
             .map_err(|_| Error::PluginError("invalid synthetic rewrite".into()))?;
         Ok(PluginOutput::Overwrite(rewritten).into())
     }

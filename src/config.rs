@@ -20,6 +20,7 @@ use crate::errors::Error;
 use crate::plugins::registry::{self, PluginRegistry, PluginSection};
 use crate::pool::{ClientServerMap, ConnectionPool};
 use crate::sharding::ShardingFunction;
+use crate::sql;
 use crate::stats::AddressStats;
 use crate::tls::{load_certs, load_keys};
 
@@ -1277,6 +1278,15 @@ impl Plugin for Testing {
     }
 }
 
+/// SQL as the parser prints it, which is how intercept sees a client's
+/// statement, so the two match however each is spelled. SQL the parser can't
+/// read stays as written, and matches nothing.
+fn as_printed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let query: String = serde::Deserialize::deserialize(deserializer)?;
+    let printed = sql::parse(&query).and_then(|statements| sql::to_sql(&statements));
+    Ok(printed.unwrap_or(query))
+}
+
 impl Intercept {
     pub fn substitute(&mut self, db: &str, user: &str) {
         for (_, query) in self.queries.iter_mut() {
@@ -1288,6 +1298,7 @@ impl Intercept {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, Hash, Eq)]
 pub struct Query {
+    #[serde(deserialize_with = "as_printed")]
     pub query: String,
     pub schema: Vec<Vec<String>>,
     pub result: Vec<Vec<String>>,
@@ -2556,6 +2567,31 @@ mod test {
         assert_eq!(query.result[0][0], "myuser");
         assert_eq!(query.result[0][1], "mydb");
         assert_eq!(query.result[1][0], "prefix_myuser_suffix");
+    }
+
+    #[tokio::test]
+    async fn test_sample_queries_are_intercepted() {
+        use crate::plugins::{intercept, Plugin, PluginOutput};
+
+        parse("pgcat.toml").await.unwrap();
+        let config = get_config().plugins.unwrap().intercept.unwrap();
+        let mut plugin = intercept::Intercept {
+            enabled: true,
+            config: &config,
+        };
+        // As IntelliJ sends them, and as any other client might.
+        for query in [
+            "select current_database() as a, current_schemas(false) as b",
+            "select current_database(), current_schema(), current_user",
+            "SELECT  current_database(), current_schema(), CURRENT_USER;",
+        ] {
+            let ast = sql::parse(query).unwrap();
+            let output = plugin.run(&Default::default(), &ast).await.unwrap();
+            assert!(matches!(output, PluginOutput::Intercept(_)), "{}", query);
+        }
+        let ast = sql::parse("select current_database()").unwrap();
+        let output = plugin.run(&Default::default(), &ast).await.unwrap();
+        assert_eq!(output, PluginOutput::Allow);
     }
 
     // ==================== Config Tests ====================

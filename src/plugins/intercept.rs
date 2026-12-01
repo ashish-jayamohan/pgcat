@@ -5,7 +5,6 @@
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::Statement;
 
 use log::debug;
 
@@ -15,6 +14,7 @@ use crate::{
     messages::{command_complete, data_row_nullable, row_description, DataType},
     plugins::{Plugin, PluginOutput},
     query_router::QueryRouter,
+    sql::{self, Statement},
 };
 
 // TODO: use these structs for deserialization
@@ -57,8 +57,12 @@ impl<'a> Plugin for Intercept<'a> {
         let mut result = BytesMut::new();
 
         for q in ast {
-            // Normalization
-            let q = q.to_string().to_ascii_lowercase();
+            // Normalization: as the parser prints it, like the configured
+            // queries, in lower case.
+            let Ok(q) = sql::to_sql(std::slice::from_ref(q)) else {
+                continue;
+            };
+            let q = q.to_ascii_lowercase();
 
             for (_, target) in config.queries.iter() {
                 if target.query.as_str() == q {

@@ -249,9 +249,9 @@ fn after_labels(mut labels: &str) -> Option<&str> {
 mod tests {
     use std::sync::Mutex;
 
+    use crate::sql::Statement;
     use async_trait::async_trait;
     use serde::Deserialize;
-    use sqlparser::ast::Statement;
 
     use super::*;
     use crate::config::{Plugins, Pool};

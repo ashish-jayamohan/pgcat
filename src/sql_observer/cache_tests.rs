@@ -38,7 +38,7 @@ fn absent() -> Caller<'static> {
 
 /// The client's Parse meta for `sql`, as `client.rs` builds it.
 fn meta(pool: &SqlObserver, sql: &str) -> Snap {
-    match sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql) {
+    match crate::sql::parse(sql) {
         Ok(ast) => Snap::known(&ast, ClientObserver::new().classify_parse(pool, &ast)),
         Err(_) => Snap::Unparsed,
     }

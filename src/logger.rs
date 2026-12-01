@@ -4,10 +4,9 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 /// Crates whose events are dropped at every level, even when RUST_LOG names one
-/// of their modules: sqlparser logs complete SQL and tokens, and the AWS SDK's
-/// orchestrator (`aws_smithy_runtime`) logs whole requests and responses, which
-/// can hold keys and other secrets.
-const SUPPRESSED: [&str; 2] = ["sqlparser", "aws_smithy_runtime"];
+/// of their modules: the AWS SDK's orchestrator (`aws_smithy_runtime`) logs
+/// whole requests and responses, which can hold keys and other secrets.
+const SUPPRESSED: [&str; 1] = ["aws_smithy_runtime"];
 
 /// Whether events from `target` are dropped. Public so tests that check logs
 /// for secrets filter as pgcat does.
@@ -45,15 +44,12 @@ mod tests {
     #[test]
     fn suppresses_whole_crates_only() {
         for target in [
-            "sqlparser",
-            "sqlparser::parser",
             "aws_smithy_runtime",
             "aws_smithy_runtime::client::orchestrator",
         ] {
             assert!(is_suppressed(target), "{}", target);
         }
         for target in [
-            "sqlparser_extra",
             "aws_smithy_runtime_api::client",
             "aws_sdk_s3",
             "pgcat::client",

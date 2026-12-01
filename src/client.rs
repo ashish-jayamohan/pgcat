@@ -44,6 +44,7 @@ use crate::pool::{get_pool, pools_generation, ClientServerMap, ConnectionPool, P
 use crate::query_router::{Command, QueryRouter};
 use crate::relations::{Caller, RelationSnap};
 use crate::server::{Server, ServerParameters};
+use crate::sql::{ast::TransactionStmtKind as Transaction, Statement};
 use crate::sql_observer::{self, BindKey, ClientObserver, Gap, QueryAdmission, Snap, SqlObserver};
 use crate::stats::{ClientStats, ServerStats};
 use crate::tls::Tls;
@@ -2887,6 +2888,12 @@ where
         trace_context::server_detached(&mut self.traces);
     }
 
+    /// Whether the client reads no query's statements itself, so the router
+    /// may route one by its shape (`QueryRouter::route_by_shape`).
+    fn routes_by_shape(&self) -> bool {
+        self.observer.is_none() && self.traces.is_none()
+    }
+
     /// Keep the client's observer state only while the pool observes.
     fn refresh_observer(&mut self, query_router: &QueryRouter) {
         let enabled = query_router.pool_settings().sql_observer.enabled();
@@ -2916,6 +2923,10 @@ where
         server: Option<&mut Server>,
         client_identifier: &ClientIdentifier,
     ) -> Result<Option<BytesMut>, Error> {
+        if infer && self.routes_by_shape() && query_router.route_by_shape(&message) {
+            return Ok(Some(message));
+        }
+
         let ast = match query_router.parse(&message) {
             Ok(ast) => ast,
             Err(error) => {
@@ -2990,7 +3001,13 @@ where
 
                 PluginOutput::Overwrite(statements) => {
                     debug!("Plugin rewrote query");
-                    (simple_query(&statements_to_sql(&statements)), statements)
+                    match statements_to_sql(&statements) {
+                        Ok(sql) => (simple_query(&sql), statements),
+                        Err(error) => {
+                            self.refuse_query(&error, server).await?;
+                            return Ok(None);
+                        }
+                    }
                 }
 
                 PluginOutput::Intercept(result) => {
@@ -3166,7 +3183,11 @@ where
         let mut releases_locks = None;
         let mut begins_transaction = false;
 
-        if query_router.query_parser_enabled() || query_router.plugins_enabled() {
+        if infer && self.routes_by_shape() && query_router.route_by_shape(&message) {
+            // No query routed by its shape begins or ends a transaction.
+            ends_transaction = Some(false);
+            releases_locks = Some(false);
+        } else if query_router.query_parser_enabled() || query_router.plugins_enabled() {
             match query_router.parse(&message) {
                 Ok(mut ast) => {
                     ends_transaction = Some(ast.iter().any(is_transaction_end));
@@ -3203,7 +3224,11 @@ where
 
                             PluginOutput::Overwrite(statements) => {
                                 debug!("Plugin rewrote prepared statement");
-                                let parse = parse.with_query(statements_to_sql(&statements));
+                                let sql = match statements_to_sql(&statements) {
+                                    Ok(sql) => sql,
+                                    Err(error) => return Ok(ParseOutcome::Rejected(error)),
+                                };
+                                let parse = parse.with_query(sql);
                                 ast = statements;
                                 rewritten = true;
                                 parse
@@ -5194,16 +5219,28 @@ impl<S, T> Drop for Client<S, T> {
     }
 }
 
-/// COMMIT, END, ROLLBACK and ABORT end the transaction; ROLLBACK TO SAVEPOINT
-/// doesn't.
-fn is_transaction_end(statement: &sqlparser::ast::Statement) -> bool {
-    use sqlparser::ast::Statement;
-
+/// The kind of a transaction control statement, if it is one.
+fn transaction(statement: &Statement) -> Option<Transaction> {
     match statement {
-        Statement::Commit { .. } => true,
-        Statement::Rollback { savepoint, .. } => savepoint.is_none(),
-        _ => false,
+        Statement::TransactionStmt(statement) => Some(statement.kind()),
+        _ => None,
     }
+}
+
+/// COMMIT, END, ROLLBACK and ABORT end the transaction, and so does PREPARE
+/// TRANSACTION. COMMIT PREPARED and ROLLBACK PREPARED end a prepared one.
+/// ROLLBACK TO SAVEPOINT ends none.
+fn is_transaction_end(statement: &Statement) -> bool {
+    matches!(
+        transaction(statement),
+        Some(
+            Transaction::TransStmtCommit
+                | Transaction::TransStmtRollback
+                | Transaction::TransStmtPrepare
+                | Transaction::TransStmtCommitPrepared
+                | Transaction::TransStmtRollbackPrepared
+        )
+    )
 }
 
 /// The session parameter pgcat sets to the client's tenant.
@@ -5218,23 +5255,18 @@ fn held_settings(settings: &PoolSettings, withholds: bool) -> (Option<&str>, boo
 }
 
 /// BEGIN and START TRANSACTION.
-fn is_transaction_begin(statement: &sqlparser::ast::Statement) -> bool {
+fn is_transaction_begin(statement: &Statement) -> bool {
     matches!(
-        statement,
-        sqlparser::ast::Statement::StartTransaction { .. }
+        transaction(statement),
+        Some(Transaction::TransStmtBegin | Transaction::TransStmtStart)
     )
 }
 
-/// COMMIT and ROLLBACK release the transaction's locks, and ROLLBACK TO
-/// SAVEPOINT those taken since the savepoint. (ABORT and PREPARE TRANSACTION
-/// don't parse: pgcat takes such statements to end the transaction.)
-fn is_lock_release(statement: &sqlparser::ast::Statement) -> bool {
-    use sqlparser::ast::Statement;
-
-    matches!(
-        statement,
-        Statement::Commit { .. } | Statement::Rollback { .. }
-    )
+/// The end of a transaction releases its locks, and ROLLBACK TO SAVEPOINT
+/// those taken since the savepoint.
+fn is_lock_release(statement: &Statement) -> bool {
+    is_transaction_end(statement)
+        || transaction(statement) == Some(Transaction::TransStmtRollbackTo)
 }
 
 #[cfg(test)]

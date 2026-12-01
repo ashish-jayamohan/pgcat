@@ -15,23 +15,15 @@
 //! with privileges, if they matter.
 
 use async_trait::async_trait;
-use sqlparser::ast::{
-    AlterIndexOperation, AlterTableOperation, AlterViewOperation, ColumnDef, ColumnOption,
-    CommentObject, CopySource, CreateFunction, CreateFunctionBody, CreateProcedureBody,
-    CreateTableLikeKind, DataType, Expr, GrantObjects, Ident, ObjectName, ObjectType, Query,
-    RenameTableNameKind, SetExpr, Statement, TableConstraint, VacuumStatement, Visit, Visitor,
-};
-use std::borrow::Cow;
 
 use crate::{
     errors::Error,
     plugins::{Plugin, PluginOutput},
     query_router::QueryRouter,
+    sql::{self, ast, Statement},
 };
 
 use log::debug;
-
-use core::ops::ControlFlow;
 
 pub struct TableAccess<'a> {
     pub enabled: bool,
@@ -50,12 +42,23 @@ impl<'a> Plugin for TableAccess<'a> {
             return Ok(PluginOutput::Allow);
         }
 
-        let mut check = Check {
-            access: self,
-            every_table: None,
-            string_body: false,
+        // Every relation, wherever a statement names one.
+        let mut relations = Relations {
+            tables: self.tables,
+            forbidden: None,
         };
-        if let ControlFlow::Break(table) = ast.visit(&mut check) {
+        sql::walk(ast, &mut relations);
+
+        let mut statements = Vec::new();
+        for statement in ast {
+            with_held(statement, &mut statements);
+        }
+        let listed = || {
+            let mut names = statements.iter().copied().flat_map(listed_tables);
+            names.find(|name| self.tables.iter().any(|table| table == name))
+        };
+
+        if let Some(table) = relations.forbidden.or_else(listed) {
             debug!("Blocking access to table \"{}\"", table);
 
             return Ok(PluginOutput::Deny(format!(
@@ -67,7 +70,7 @@ impl<'a> Plugin for TableAccess<'a> {
         // A VACUUM without a table processes every table, and a GRANT or
         // REVOKE on all tables in a schema every table there: listed ones
         // too.
-        if let Some(every) = check.every_table {
+        if let Some(every) = statements.iter().copied().find_map(every_table) {
             debug!("Blocking {}", every);
 
             return Ok(PluginOutput::Deny(format!(
@@ -78,10 +81,9 @@ impl<'a> Plugin for TableAccess<'a> {
 
         // A function body given as a string isn't parsed, so the tables it
         // names can't be checked. One given as SQL (`BEGIN ATOMIC`, `RETURN`)
-        // is, above. The refusal comes with plugins_require_parse, which also
-        // refuses the bodies the parser can't read (`DO`, a function with an
-        // option it doesn't know). Without it, table access checks names only.
-        if check.string_body && query_router.plugins_require_parse() {
+        // is, above. The refusal comes with plugins_require_parse. Without
+        // it, table access checks names only.
+        if statements.iter().copied().any(has_string_body) && query_router.plugins_require_parse() {
             debug!("Blocking a function body given as a string");
 
             return Ok(PluginOutput::Deny(
@@ -93,270 +95,113 @@ impl<'a> Plugin for TableAccess<'a> {
     }
 }
 
-/// One walk over every statement, nested ones included. It breaks with the
-/// first listed table a statement names, and notes the refusals that don't
-/// name one.
-struct Check<'s, 't> {
-    access: &'s TableAccess<'t>,
-    /// The first statement that processes every table.
-    every_table: Option<&'static str>,
-    /// Whether a statement creates a function body given as a string.
-    string_body: bool,
+/// Finds the first listed table among the relations of a walk. The parser
+/// reads a relation's name wherever the grammar has one (`FROM`, the target
+/// of a write or of DDL, `LIKE`, `REFERENCES`, `INHERITS`, a partition, a
+/// trigger's table, `SELECT INTO`, `TABLE t`) as a `RangeVar`, already folded
+/// to lower case unless it was quoted.
+struct Relations<'t> {
+    tables: &'t [String],
+    forbidden: Option<&'t str>,
 }
 
-impl Visitor for Check<'_, '_> {
-    type Break = String;
-
-    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<String> {
-        refuse(self.access.forbidden(relation))
-    }
-
-    /// The names `pre_visit_relation` doesn't see: see `unvisited_names`.
-    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<String> {
-        self.every_table = self.every_table.or(every_table(statement));
-        self.string_body |= has_string_body(statement);
-        refuse(
-            unvisited_names(statement)
-                .iter()
-                .find_map(|name| self.access.forbidden_name(name)),
-        )
-    }
-
-    /// Nor the tables `SELECT ... INTO` creates or `TABLE t` reads.
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
-        refuse(
-            query_names(&query.body)
-                .into_iter()
-                .find_map(|name| self.access.forbidden_name(name)),
-        )
+impl sql::Visitor for Relations<'_> {
+    fn text(&mut self, node: &'static str, field: &'static str, value: &str) {
+        if (node, field) == ("RangeVar", "relname") && self.forbidden.is_none() {
+            let mut tables = self.tables.iter();
+            self.forbidden = tables.find(|table| *table == value).map(String::as_str);
+        }
     }
 }
 
-/// Breaks with a listed table's name, if there is one.
-fn refuse(table: Option<String>) -> ControlFlow<String> {
-    table.map_or(ControlFlow::Continue(()), ControlFlow::Break)
-}
-
-/// The last part of each name a statement has for a table that
-/// `pre_visit_relation` doesn't see. The match lists the statements that have
-/// one, by field:
-///
-/// - `COPY t` and `VACUUM t`;
-/// - the objects a `DROP`, `GRANT`, `REVOKE` or `COMMENT ON` names, for kinds
-///   that share the namespace of tables (a column's table for
-///   `COMMENT ON COLUMN`);
-/// - the table of `CREATE TRIGGER` and `DROP TRIGGER`, and the one a
-///   constraint trigger's `FROM` references;
-/// - the parents a `CREATE TABLE` or `CREATE FOREIGN TABLE` inherits from, the
-///   tables it copies with `LIKE`, and the tables its foreign keys reference;
-/// - the table an `ALTER TABLE` attaches or detaches as a partition, the
-///   parent it adds or removes with `INHERIT` or `NO INHERIT`, the tables the
-///   foreign keys it adds reference, and the new name it renames the table to;
-/// - the new name of `ALTER VIEW`, both names of `ALTER INDEX ... RENAME TO`,
-///   and both names of `RENAME TABLE`.
-fn unvisited_names(statement: &Statement) -> Vec<Cow<'_, Ident>> {
-    let names: Vec<&ObjectName> = match statement {
-        Statement::Copy {
-            source: CopySource::Table { table_name, .. },
-            ..
-        } => vec![table_name],
-        Statement::Vacuum(vacuum) => vacuum_target(vacuum).into_iter().collect(),
-        Statement::Drop {
-            object_type:
-                ObjectType::Table
-                | ObjectType::ForeignTable
-                | ObjectType::View
-                | ObjectType::MaterializedView
-                | ObjectType::Index
-                | ObjectType::Sequence,
-            names,
-            table,
-            ..
-        } => names.iter().chain(table).collect(),
-        Statement::Grant(grant) => granted(grant.objects.as_ref()),
-        Statement::Revoke(revoke) => granted(revoke.objects.as_ref()),
-        Statement::Comment {
-            object_type,
-            object_name,
-            ..
-        } => {
-            return match object_type {
-                CommentObject::Table
-                | CommentObject::ForeignTable
-                | CommentObject::View
-                | CommentObject::MaterializedView
-                | CommentObject::Index
-                | CommentObject::Sequence => last_part(object_name)
-                    .map(Cow::Borrowed)
-                    .into_iter()
-                    .collect(),
-                // `table.column`, or `schema.table.column`.
-                CommentObject::Column => object_name
-                    .0
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .and_then(|part| part.as_ident())
-                    .map(Cow::Borrowed)
-                    .into_iter()
-                    .collect(),
-                _ => Vec::new(),
-            };
-        }
-        Statement::CreateTrigger(trigger) => std::iter::once(&trigger.table_name)
-            .chain(&trigger.referenced_table_name)
-            .collect(),
-        Statement::DropTrigger(trigger) => trigger.table_name.iter().collect(),
-        Statement::CreateTable(table) => {
-            let like = match &table.like {
-                Some(
-                    CreateTableLikeKind::Parenthesized(like) | CreateTableLikeKind::Plain(like),
-                ) => Some(&like.name),
-                None => None,
-            };
-            let names = table
-                .inherits
-                .iter()
-                .flatten()
-                .chain(like)
-                .chain(
-                    table
-                        .columns
-                        .iter()
-                        .flat_map(|column| &column.options)
-                        .filter_map(|option| references(&option.option)),
-                )
-                .chain(table.constraints.iter().filter_map(referenced))
-                .filter_map(last_part)
-                .map(Cow::Borrowed);
-            return names
-                .chain(table.columns.iter().filter_map(misparsed_like))
-                .collect();
-        }
-        Statement::CreateForeignTable(table) => {
-            let names = table.inherits.iter().flatten().filter_map(last_part);
-            return names
-                .map(Cow::Borrowed)
-                .chain(table.columns.iter().filter_map(misparsed_like))
-                .collect();
-        }
-        Statement::AlterTable(alter) => alter
-            .operations
-            .iter()
-            .flat_map(|operation| -> Vec<&ObjectName> {
-                match operation {
-                    AlterTableOperation::AttachPartitionOf { partition, .. }
-                    | AlterTableOperation::DetachPartitionOf { partition, .. } => vec![partition],
-                    AlterTableOperation::Inherit { parent }
-                    | AlterTableOperation::NoInherit { parent } => vec![parent],
-                    AlterTableOperation::AddConstraint { constraint, .. } => {
-                        referenced(constraint).into_iter().collect()
-                    }
-                    AlterTableOperation::AddColumn { column_def, .. } => column_def
-                        .options
-                        .iter()
-                        .filter_map(|option| references(&option.option))
-                        .collect(),
-                    AlterTableOperation::RenameTable {
-                        table_name: RenameTableNameKind::As(name) | RenameTableNameKind::To(name),
-                    } => vec![name],
-                    _ => Vec::new(),
-                }
-            })
-            .collect(),
-        Statement::AlterView(alter) => match &alter.operation {
-            AlterViewOperation::RenameTo { new_name } => vec![new_name],
-            _ => Vec::new(),
+/// A statement, and the statements it holds that the checks below apply to:
+/// the SQL body of a function or procedure, and the elements of a
+/// `CREATE SCHEMA`. Queries hold no such statement.
+fn with_held<'s>(statement: &'s Statement, statements: &mut Vec<&'s Statement>) {
+    statements.push(statement);
+    let held = match statement {
+        Statement::List(list) => list.items.as_slice(),
+        Statement::CreateSchemaStmt(schema) => schema.schema_elts.as_slice(),
+        Statement::CreateFunctionStmt(function) => match &function.sql_body {
+            Some(body) => std::slice::from_ref(&**body),
+            None => &[],
         },
-        // Postgres runs `ALTER INDEX t RENAME TO n` on a table too.
-        Statement::AlterIndex {
-            name,
-            operation: AlterIndexOperation::RenameIndex { index_name },
-        } => vec![name, index_name],
-        Statement::RenameTable(renames) => renames
-            .iter()
-            .flat_map(|rename| [&rename.old_name, &rename.new_name])
-            .collect(),
-        _ => Vec::new(),
+        _ => &[],
+    };
+    for statement in held.iter().filter_map(|node| node.node.as_ref()) {
+        with_held(statement, statements);
+    }
+}
+
+/// The tables a statement names that aren't relations in its tree, but parts
+/// of a name:
+///
+/// - the objects a `DROP`, `COMMENT ON`, `SECURITY LABEL` or
+///   `ALTER EXTENSION ... ADD/DROP` names, for kinds that share the namespace
+///   of tables, and the table of a column, trigger, rule, policy or
+///   constraint they name;
+/// - the new name a relation is renamed to;
+/// - the table of the column a sequence is `OWNED BY`.
+fn listed_tables(statement: &Statement) -> Vec<&str> {
+    let (kind, names): (i32, Vec<&ast::Node>) = match statement {
+        Statement::DropStmt(drop) => (drop.remove_type, drop.objects.iter().collect()),
+        Statement::CommentStmt(comment) => (
+            comment.objtype,
+            comment.object.iter().map(|name| &**name).collect(),
+        ),
+        Statement::SecLabelStmt(label) => (
+            label.objtype,
+            label.object.iter().map(|name| &**name).collect(),
+        ),
+        Statement::AlterExtensionContentsStmt(alter) => (
+            alter.objtype,
+            alter.object.iter().map(|name| &**name).collect(),
+        ),
+        Statement::RenameStmt(rename) => {
+            return match table_part(rename.rename_type) {
+                Some(0) => vec![rename.newname.as_str()],
+                _ => Vec::new(),
+            }
+        }
+        Statement::CreateSeqStmt(ast::CreateSeqStmt { options, .. })
+        | Statement::AlterSeqStmt(ast::AlterSeqStmt { options, .. }) => {
+            let owners = options.iter().filter_map(|option| match &option.node {
+                Some(Statement::DefElem(option)) if option.defname == "owned_by" => {
+                    option.arg.as_deref()
+                }
+                _ => None,
+            });
+            (ast::ObjectType::ObjectColumn as i32, owners.collect())
+        }
+        _ => return Vec::new(),
+    };
+    let Some(part) = table_part(kind) else {
+        return Vec::new();
     };
     names
         .into_iter()
-        .filter_map(last_part)
-        .map(Cow::Borrowed)
+        .filter_map(|name| match &name.node {
+            Some(Statement::List(parts)) => match &parts.items.iter().rev().nth(part)?.node {
+                Some(Statement::String(part)) => Some(part.sval.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
         .collect()
 }
 
-/// The objects a GRANT or REVOKE names, of kinds that share the namespace of
-/// tables.
-fn granted(objects: Option<&GrantObjects>) -> Vec<&ObjectName> {
-    match objects {
-        Some(
-            GrantObjects::Tables(names)
-            | GrantObjects::Views(names)
-            | GrantObjects::Sequences(names),
-        ) => names.iter().collect(),
-        _ => Vec::new(),
-    }
-}
+/// Where the table is in the name of an object of this kind, counted from the
+/// name's end: last for the kinds that share the namespace of tables, and
+/// before the own name of a column, trigger, rule, policy or constraint.
+/// `None` for the kinds that name no table.
+fn table_part(kind: i32) -> Option<usize> {
+    use ast::ObjectType::*;
 
-/// The table a `LIKE` the parser reads as a column copies. It reads
-/// `CREATE TABLE c (a int, LIKE t)`, and any `LIKE` in `CREATE FOREIGN TABLE`,
-/// as a column named `like` of type `t`. Postgres reads an unquoted `like`
-/// there as `LIKE`, never as a column name. A `t` the parser knows as a type
-/// name (`json`, `text`, `timestamptz`) becomes that type, which prints as the
-/// word it read.
-fn misparsed_like(column: &ColumnDef) -> Option<Cow<'_, Ident>> {
-    if column.name.quote_style.is_some() || !column.name.value.eq_ignore_ascii_case("like") {
-        return None;
-    }
-    match &column.data_type {
-        DataType::Custom(name, _) => last_part(name).map(Cow::Borrowed),
-        other => Some(Cow::Owned(Ident::new(other.to_string()))),
-    }
-}
-
-/// The table a column's `REFERENCES` names.
-fn references(option: &ColumnOption) -> Option<&ObjectName> {
-    match option {
-        ColumnOption::ForeignKey(key) => Some(&key.foreign_table),
+    match ast::ObjectType::try_from(kind).ok()? {
+        ObjectTable | ObjectForeignTable | ObjectView | ObjectMatview | ObjectIndex
+        | ObjectSequence => Some(0),
+        ObjectColumn | ObjectTrigger | ObjectRule | ObjectPolicy | ObjectTabconstraint => Some(1),
         _ => None,
-    }
-}
-
-/// The table a table constraint's `FOREIGN KEY ... REFERENCES` names.
-fn referenced(constraint: &TableConstraint) -> Option<&ObjectName> {
-    match constraint {
-        TableConstraint::ForeignKey(key) => Some(&key.foreign_table),
-        _ => None,
-    }
-}
-
-fn last_part(name: &ObjectName) -> Option<&Ident> {
-    name.0.last()?.as_ident()
-}
-
-/// The tables `SELECT ... INTO` creates and `TABLE t` reads in a query's
-/// body: neither is an `ObjectName`, so `pre_visit_relation` doesn't see
-/// them. A nested query is visited on its own.
-fn query_names(body: &SetExpr) -> Vec<&Ident> {
-    match body {
-        SetExpr::Select(select) => select
-            .into
-            .iter()
-            .flat_map(|into| &into.targets)
-            .filter_map(|target| match target {
-                Expr::Identifier(ident) => Some(ident),
-                Expr::CompoundIdentifier(parts) => parts.last(),
-                _ => None,
-            })
-            .collect(),
-        SetExpr::Table(table) => table.table_name.iter().collect(),
-        SetExpr::SetOperation { left, right, .. } => {
-            let mut names = query_names(left);
-            names.extend(query_names(right));
-            names
-        }
-        _ => Vec::new(),
     }
 }
 
@@ -364,85 +209,40 @@ fn query_names(body: &SetExpr) -> Vec<&Ident> {
 /// without a table, or a GRANT or REVOKE on all tables in a schema.
 fn every_table(statement: &Statement) -> Option<&'static str> {
     match statement {
-        Statement::Vacuum(vacuum) if vacuum_target(vacuum).is_none() => {
+        Statement::VacuumStmt(vacuum) if vacuum.is_vacuumcmd && vacuum.rels.is_empty() => {
             Some("VACUUM of every table")
         }
-        Statement::Grant(grant)
-            if matches!(grant.objects, Some(GrantObjects::AllTablesInSchema { .. })) =>
+        Statement::GrantStmt(grant)
+            if grant.targtype == ast::GrantTargetType::AclTargetAllInSchema as i32
+                && grant.objtype == ast::ObjectType::ObjectTable as i32 =>
         {
-            Some("GRANT on every table in a schema")
-        }
-        Statement::Revoke(revoke)
-            if matches!(revoke.objects, Some(GrantObjects::AllTablesInSchema { .. })) =>
-        {
-            Some("REVOKE on every table in a schema")
+            Some(if grant.is_grant {
+                "GRANT on every table in a schema"
+            } else {
+                "REVOKE on every table in a schema"
+            })
         }
         _ => None,
     }
 }
 
-/// Whether a statement creates a function or procedure whose body isn't
-/// parsed SQL. A `RETURN` or `BEGIN ATOMIC` body is parsed, and its tables
-/// are checked like any statement's. In Postgres every other body is a
-/// string, `AS 'body'` or `AS $$body$$`, in any language, an object file's
-/// too. Any other form the parser gives, or none, counts as one, so a form it
-/// learns later isn't allowed unread.
+/// Whether a statement creates a function or procedure with anything but a
+/// `RETURN` or `BEGIN ATOMIC` body. Those two are parsed, and their tables
+/// are checked like any statement's. Every other body is a string,
+/// `AS 'body'` or `AS $$body$$`, in any language, an object file's too.
+/// A `DO` block's is as well: a client's query with one counts as not
+/// parsed, but a plugin's rewrite can hold one.
 fn has_string_body(statement: &Statement) -> bool {
     match statement {
-        Statement::CreateFunction(CreateFunction {
-            function_body: Some(CreateFunctionBody::Return(_) | CreateFunctionBody::BeginAtomic(_)),
-            ..
-        })
-        | Statement::CreateProcedure {
-            body: CreateProcedureBody::BeginAtomic(_),
-            ..
-        } => false,
-        Statement::CreateFunction(_) | Statement::CreateProcedure { .. } => true,
+        Statement::CreateFunctionStmt(function) => function.sql_body.is_none(),
+        Statement::DoStmt(_) => true,
         _ => false,
-    }
-}
-
-/// The table a VACUUM processes, or `None` when it processes every table.
-fn vacuum_target(vacuum: &VacuumStatement) -> Option<&ObjectName> {
-    let name = vacuum.table_name.as_ref()?;
-    // The parser reads an option after VACUUM, as in `VACUUM VERBOSE`, as a
-    // table name. Postgres reads these words there as options, never as an
-    // unquoted table name.
-    if let [part] = name.0.as_slice() {
-        if let Some(ident) = part.as_ident() {
-            let option = ["analyse", "analyze", "freeze", "verbose"]
-                .contains(&ident.value.to_ascii_lowercase().as_str());
-            if ident.quote_style.is_none() && option {
-                return None;
-            }
-        }
-    }
-    Some(name)
-}
-
-impl TableAccess<'_> {
-    /// The table's name, if it is one of the forbidden tables.
-    fn forbidden(&self, relation: &ObjectName) -> Option<String> {
-        self.forbidden_name(last_part(relation)?)
-    }
-
-    /// The name, if it's one of the forbidden tables'.
-    fn forbidden_name(&self, table: &Ident) -> Option<String> {
-        // Postgres folds a name to lower case unless it's quoted.
-        let name = match table.quote_style {
-            Some(_) => table.value.clone(),
-            None => table.value.to_ascii_lowercase(),
-        };
-        self.tables.contains(&name).then_some(name)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::ast::ConditionalStatements;
-    use sqlparser::dialect::PostgreSqlDialect;
-    use sqlparser::parser::Parser;
 
     const SECRETS: &[&str] = &["secrets"];
 
@@ -457,7 +257,7 @@ mod tests {
             enabled: true,
             tables: &tables,
         };
-        let ast = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
+        let ast = sql::parse(sql).unwrap();
         matches!(
             plugin.run(router, &ast).await.unwrap(),
             PluginOutput::Deny(_)
@@ -535,8 +335,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_only_sql_function_bodies_are_read() {
-        // sqlparser doesn't give these for Postgres today. A body that isn't
-        // RETURN or BEGIN ATOMIC, or no body, is refused as unread.
+        // A function or procedure without a `RETURN` or `BEGIN ATOMIC` body,
+        // or with no body at all, is refused as unread.
         let tables = vec!["secrets".to_string()];
         let mut plugin = TableAccess {
             enabled: true,
@@ -546,31 +346,25 @@ mod tests {
         let refusal =
             PluginOutput::Deny("permission for a function body given as a string denied".into());
 
-        let sql = "CREATE PROCEDURE p() BEGIN ATOMIC SELECT 1; END";
-        let mut ast = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
-        assert_eq!(
-            plugin.run(&strict, &ast).await.unwrap(),
-            PluginOutput::Allow
-        );
-        let Statement::CreateProcedure { body, .. } = &mut ast[0] else {
-            panic!("{:?}", ast);
-        };
-        *body = CreateProcedureBody::As(ConditionalStatements::Sequence {
-            statements: Vec::new(),
-        });
-        assert_eq!(plugin.run(&strict, &ast).await.unwrap(), refusal);
+        for sql in [
+            "CREATE PROCEDURE p() BEGIN ATOMIC SELECT 1; END",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1",
+        ] {
+            let mut ast = sql::parse(sql).unwrap();
+            assert_eq!(
+                plugin.run(&strict, &ast).await.unwrap(),
+                PluginOutput::Allow
+            );
 
-        let sql = "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1";
-        let mut ast = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
-        assert_eq!(
-            plugin.run(&strict, &ast).await.unwrap(),
-            PluginOutput::Allow
-        );
-        let Statement::CreateFunction(function) = &mut ast[0] else {
-            panic!("{:?}", ast);
-        };
-        function.function_body = None;
-        assert_eq!(plugin.run(&strict, &ast).await.unwrap(), refusal);
+            let Statement::CreateFunctionStmt(function) = &mut ast[0] else {
+                panic!("{:?}", ast);
+            };
+            function.sql_body = None;
+            assert_eq!(plugin.run(&strict, &ast).await.unwrap(), refusal);
+        }
+
+        let block = sql::parse("DO $$ BEGIN DELETE FROM secrets; END $$").unwrap();
+        assert_eq!(plugin.run(&strict, &block).await.unwrap(), refusal);
     }
 
     #[tokio::test]
@@ -598,8 +392,7 @@ mod tests {
     #[tokio::test]
     async fn test_vacuum_of_every_table_is_refused() {
         // Without a table, VACUUM processes every table, so it's refused
-        // while any table is forbidden. The parser reads the options in
-        // `VACUUM VERBOSE` as a table name.
+        // while any table is forbidden.
         for sql in [
             "VACUUM",
             "VACUUM FULL",
@@ -616,10 +409,13 @@ mod tests {
         assert!(!refused(r#"VACUUM "verbose""#).await);
 
         assert!(!refused_by(&QueryRouter::new(), &[], "VACUUM FULL").await);
+        // ANALYZE without a table only gathers statistics.
+        assert!(!refused("ANALYZE").await);
+        assert!(refused("ANALYZE secrets").await);
     }
 
     #[tokio::test]
-    async fn test_names_visit_relations_misses_are_checked() {
+    async fn test_names_outside_queries_are_checked() {
         for sql in [
             "DROP TABLE secrets",
             "DROP TABLE other, public.secrets",
@@ -637,7 +433,6 @@ mod tests {
              FOR EACH ROW EXECUTE FUNCTION f()",
             "DROP TRIGGER t ON public.secrets",
             "CREATE TABLE c (LIKE secrets)",
-            "CREATE TABLE c LIKE secrets",
             "CREATE TABLE c (id int REFERENCES secrets(id))",
             "CREATE TABLE c (id int CONSTRAINT k REFERENCES secrets)",
             "CREATE TABLE c (id int, FOREIGN KEY (id) REFERENCES secrets(id))",
@@ -648,7 +443,7 @@ mod tests {
             "WITH q AS (SELECT 1) SELECT * INTO secrets FROM q",
             "SELECT 1 INTO secrets UNION ALL SELECT 2",
             "ALTER TABLE other RENAME TO secrets",
-            "ALTER TABLE IF EXISTS other RENAME TO public.secrets",
+            "ALTER TABLE IF EXISTS other RENAME TO secrets",
             "ALTER VIEW other RENAME TO secrets",
             "ALTER MATERIALIZED VIEW other RENAME TO secrets",
             "ALTER INDEX other RENAME TO secrets",
@@ -658,14 +453,57 @@ mod tests {
             // A LIKE after a column.
             "CREATE TABLE c (a int, LIKE secrets)",
             "CREATE TABLE c (a int, like public.secrets)",
-            // The parser reads every LIKE in CREATE FOREIGN TABLE as a column.
             "CREATE FOREIGN TABLE c (LIKE secrets) SERVER s",
             "CREATE FOREIGN TABLE c (a int, LIKE public.secrets) SERVER s",
             // Nested statements.
             "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC \
              COPY secrets TO STDOUT; END",
             "CREATE PROCEDURE p() BEGIN ATOMIC VACUUM secrets; END",
-            "CREATE RULE r AS ON INSERT TO other DO ALSO COPY secrets TO STDOUT",
+            "CREATE RULE r AS ON INSERT TO other DO ALSO DELETE FROM secrets",
+            "CREATE SCHEMA s CREATE VIEW v AS SELECT * FROM secrets",
+            "EXPLAIN ANALYZE SELECT * FROM secrets",
+            "PREPARE p AS SELECT * FROM secrets",
+            "DECLARE c CURSOR FOR SELECT * FROM secrets",
+            // Names that are parts of a list, not relations.
+            "DROP INDEX secrets",
+            "DROP SEQUENCE IF EXISTS secrets",
+            "DROP RULE r ON secrets",
+            "DROP POLICY p ON public.secrets",
+            "COMMENT ON TRIGGER t ON secrets IS 'x'",
+            "COMMENT ON CONSTRAINT k ON secrets IS 'x'",
+            "COMMENT ON POLICY p ON secrets IS 'x'",
+            "SECURITY LABEL ON TABLE secrets IS 'x'",
+            "SECURITY LABEL ON COLUMN secrets.secret IS 'x'",
+            "ALTER EXTENSION e ADD TABLE secrets",
+            "ALTER EXTENSION e DROP TABLE public.secrets",
+            "CREATE SEQUENCE s OWNED BY secrets.id",
+            "ALTER SEQUENCE s OWNED BY public.secrets.id",
+            "CREATE SCHEMA s CREATE SEQUENCE q OWNED BY secrets.id",
+            // Statements the old parser didn't read.
+            "TRUNCATE other, secrets",
+            "LOCK TABLE secrets",
+            "CLUSTER secrets",
+            "REINDEX TABLE secrets",
+            "REFRESH MATERIALIZED VIEW secrets",
+            "CREATE STATISTICS s ON a, b FROM secrets",
+            "CREATE POLICY p ON secrets USING (true)",
+            "ALTER PUBLICATION p ADD TABLE secrets",
+            "ALTER TABLE other ATTACH PARTITION secrets FOR VALUES IN (1)",
+            "ALTER TABLE other INHERIT secrets",
+            "CREATE TABLE c () INHERITS (secrets)",
+            "CREATE TABLE c PARTITION OF secrets FOR VALUES IN (1)",
+            "MERGE INTO other USING secrets ON true WHEN MATCHED THEN DELETE",
+            "SELECT * FROM other WHERE EXISTS (SELECT 1 FROM secrets)",
+            "SELECT (SELECT max(id) FROM secrets)",
+            "INSERT INTO other SELECT * FROM secrets",
+            "UPDATE other SET a = 1 FROM secrets",
+            "DELETE FROM other USING secrets",
+            "SELECT * FROM other FOR UPDATE OF secrets",
+            // A relation takes the name, whatever its kind.
+            "CREATE SEQUENCE secrets",
+            "CREATE TABLE secrets (a int)",
+            "CREATE VIEW secrets AS SELECT 1",
+            "CREATE SCHEMA s GRANT SELECT ON ALL TABLES IN SCHEMA public TO r",
             "CREATE PROCEDURE p() BEGIN ATOMIC DROP TABLE secrets; END",
             // These reach every table in the schema, in any schema: the
             // forbidden names have none. A REVOKE is refused like a GRANT.
@@ -692,13 +530,24 @@ mod tests {
             "ALTER TABLE other RENAME TO another",
             "ALTER INDEX other RENAME TO another",
             "CREATE TABLE c (a int, LIKE other)",
+            // A column named "like", of a type named as the table.
             r#"CREATE TABLE c (a int, "like" secrets)"#,
             "CREATE FOREIGN TABLE c (LIKE other) SERVER s",
             r#"CREATE FOREIGN TABLE c (a int, "like" secrets) SERVER s"#,
             // Not the table, though they share its name.
             "CREATE INDEX secrets ON other (a)",
-            "CREATE SEQUENCE secrets",
             "GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO r",
+            "DROP FUNCTION secrets()",
+            "DROP SCHEMA secrets",
+            "DROP TRIGGER secrets ON other",
+            "COMMENT ON TRIGGER secrets ON other IS 'x'",
+            "ALTER TABLE other RENAME COLUMN a TO secrets",
+            "ALTER SEQUENCE s OWNED BY other.secrets",
+            "ALTER SEQUENCE s OWNED BY NONE",
+            "SELECT secrets FROM other",
+            "SELECT 'secrets'",
+            "SELECT * FROM other AS secrets",
+            "NOTIFY secrets",
         ] {
             assert!(!refused(sql).await, "{}", sql);
         }
@@ -706,15 +555,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_like_of_a_table_named_as_a_type_is_refused() {
-        // The parser reads a LIKE after a column as a column named `like`, and
-        // a table named as a type it knows (`json`) as that type.
-        let tables = ["json", "string", "timestamptz"];
+        let tables = ["json", "text", "timestamptz"];
         for sql in [
             "CREATE TABLE c (a int, LIKE json)",
-            "CREATE TABLE c (a int, LIKE string)",
-            "CREATE TABLE c (a int, LIKE timestamptz)",
+            "CREATE TABLE c (a int, LIKE text)",
             "CREATE TABLE c (a int, like JSON)",
-            "CREATE FOREIGN TABLE c (LIKE json) SERVER s",
             "CREATE FOREIGN TABLE c (a int, LIKE timestamptz) SERVER s",
         ] {
             assert!(
@@ -726,8 +571,7 @@ mod tests {
         // A quoted "like" is a column, and a column of a type isn't a table.
         for sql in [
             r#"CREATE TABLE c (a int, "like" json)"#,
-            "CREATE TABLE c (a json, b string, c timestamptz)",
-            "CREATE TABLE c (a int, LIKE text)",
+            "CREATE TABLE c (a json, b text, c timestamptz)",
         ] {
             assert!(
                 !refused_by(&QueryRouter::new(), &tables, sql).await,
@@ -735,28 +579,6 @@ mod tests {
                 sql
             );
         }
-
-        // Each type name the parser knows prints as the word it read, so a
-        // table with that name is refused.
-        let mut types = 0;
-        for word in sqlparser::keywords::ALL_KEYWORDS {
-            let sql = format!("CREATE TABLE c (a int, LIKE {})", word.to_ascii_lowercase());
-            let Ok(ast) = Parser::parse_sql(&PostgreSqlDialect {}, &sql) else {
-                continue;
-            };
-            if let Statement::CreateTable(table) = &ast[0] {
-                if !matches!(table.columns[1].data_type, DataType::Custom(..)) {
-                    types += 1;
-                }
-            }
-            let table = word.to_ascii_lowercase();
-            assert!(
-                refused_by(&QueryRouter::new(), &[table.as_str()], &sql).await,
-                "{}",
-                sql
-            );
-        }
-        assert!(types > 50, "{}", types);
     }
 
     #[tokio::test]

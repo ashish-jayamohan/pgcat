@@ -1,5 +1,6 @@
 //! Log all queries to stdout (or somewhere else, why not).
 
+use crate::sql::Statement;
 use crate::{
     errors::Error,
     plugins::{Plugin, PluginOutput},
@@ -7,7 +8,6 @@ use crate::{
 };
 use async_trait::async_trait;
 use log::info;
-use sqlparser::ast::Statement;
 
 pub struct QueryLogger<'a> {
     pub enabled: bool,
@@ -26,12 +26,9 @@ impl<'a> Plugin for QueryLogger<'a> {
             return Ok(PluginOutput::Allow);
         }
 
-        let query = ast
-            .iter()
-            .map(|q| q.to_string())
-            .collect::<Vec<String>>()
-            .join("; ");
-        info!("[pool: {}][user: {}] {}", self.db, self.user, query);
+        if let Ok(query) = crate::sql::to_sql(ast) {
+            info!("[pool: {}][user: {}] {}", self.db, self.user, query);
+        }
 
         Ok(PluginOutput::Allow)
     }

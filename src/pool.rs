@@ -28,6 +28,7 @@ use crate::identity::TenantGuard;
 use crate::auth_passthrough::AuthPassthrough;
 use crate::messages::Parse;
 use crate::plugins::prewarmer;
+use crate::query_router::Routes;
 use crate::server::{Server, ServerParameters};
 use crate::sharding::ShardingFunction;
 use crate::sql_observer::SqlObserver;
@@ -259,6 +260,9 @@ pub struct PoolSettings {
     /// Counts the SQL statements clients send (`sql_observer_enabled`).
     pub sql_observer: SqlObserver,
 
+    /// How the pool's queries are routed, by shape.
+    pub routes: Routes,
+
     /// Plugins
     pub plugins: Option<Plugins>,
 }
@@ -303,6 +307,7 @@ impl Default for PoolSettings {
             plugin_response_batch_rows: crate::config::Pool::default_plugin_response_batch_rows(),
             plugin_response_batch_bytes: crate::config::Pool::default_plugin_response_batch_bytes(),
             sql_observer: SqlObserver::default(),
+            routes: Routes::default(),
             plugins: None,
         }
     }
@@ -646,6 +651,7 @@ impl ConnectionPool {
                                 .map(|pool| &pool.settings.sql_observer),
                             &identifier,
                         ),
+                        routes: Routes::default(),
                         plugins: pool_config
                             .plugins_inheriting(config.plugins.as_ref())
                             .cloned(),

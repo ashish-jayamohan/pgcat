@@ -20,10 +20,16 @@ use pgcat::{
         registry::{ConfiguredPlugin, PluginRegistry},
         PluginContext, PluginOutput, PluginResult, PLUGIN_DENIED,
     },
+    sql::{self, Statement},
 };
 use serde::Deserialize;
-use sqlparser::{ast::Statement, dialect::PostgreSqlDialect, parser::Parser};
 use tokio::{sync::oneshot, task::JoinHandle};
+
+/// A statement as SQL: the parser prints it one way, however the client
+/// wrote it.
+fn printed(statement: &Statement) -> String {
+    sql::to_sql(std::slice::from_ref(statement)).unwrap_or_default()
+}
 
 /// With this set, `start` fails with its value as the error, which pgcat
 /// must not log.
@@ -116,7 +122,7 @@ impl ConfiguredPlugin for Synthetic {
         let [statement] = statements else {
             return Ok(PluginOutput::Allow.into());
         };
-        match statement.to_string().as_str() {
+        match printed(statement).as_str() {
             // Answered by the plugin itself, with `<answer>`.
             "SELECT 8009" => {
                 let mut response = row_description(&vec![("answer", DataType::Int4)]);
@@ -126,9 +132,8 @@ impl ConfiguredPlugin for Synthetic {
                 Ok(PluginOutput::Intercept(response).into())
             }
             "SELECT 8001" => {
-                let rewritten =
-                    Parser::parse_sql(&PostgreSqlDialect {}, &format!("SELECT {}", config.answer))
-                        .map_err(|_| Error::PluginError("invalid synthetic rewrite".into()))?;
+                let rewritten = sql::parse(&format!("SELECT {}", config.answer))
+                    .map_err(|_| Error::PluginError("invalid synthetic rewrite".into()))?;
                 Ok(PluginOutput::Overwrite(rewritten).into())
             }
             "SELECT 8002" => Ok(PluginOutput::Deny(with_sqlstate(
@@ -142,16 +147,14 @@ impl ConfiguredPlugin for Synthetic {
                     .identity()
                     .and_then(|identity| identity.claims::<Claims>())
                     .map_or("none", |claims| claims.tenant.as_str());
-                let rewritten =
-                    Parser::parse_sql(&PostgreSqlDialect {}, &format!("SELECT '{}'", tenant))
-                        .map_err(|_| Error::PluginError("invalid synthetic rewrite".into()))?;
+                let rewritten = sql::parse(&format!("SELECT '{}'", tenant))
+                    .map_err(|_| Error::PluginError("invalid synthetic rewrite".into()))?;
                 Ok(PluginOutput::Overwrite(rewritten).into())
             }
             "SELECT 8004" => {
                 let count = VERIFICATIONS.load(Ordering::Relaxed);
-                let rewritten =
-                    Parser::parse_sql(&PostgreSqlDialect {}, &format!("SELECT {count}"))
-                        .map_err(|_| Error::PluginError("invalid synthetic rewrite".into()))?;
+                let rewritten = sql::parse(&format!("SELECT {count}"))
+                    .map_err(|_| Error::PluginError("invalid synthetic rewrite".into()))?;
                 Ok(PluginOutput::Overwrite(rewritten).into())
             }
             _ => Ok(PluginOutput::Allow.into()),

@@ -5,15 +5,6 @@ use log::{debug, error};
 use mini_moka::sync::Cache;
 use once_cell::sync::{Lazy, OnceCell};
 use regex::{Regex, RegexSet};
-use sqlparser::ast::Statement::{Delete, Insert, Query, StartTransaction, Update};
-use sqlparser::ast::{
-    Assignment, BinaryOperator, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, SetExpr,
-    Statement, TableFactor, TableObject, TableWithJoins, UpdateTableFromKind, Value, ValueWithSpan,
-};
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::keywords::Keyword;
-use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -28,6 +19,7 @@ use crate::plugins::{
 };
 use crate::pool::PoolSettings;
 use crate::sharding::{Key, Sharder};
+use crate::sql::{self, ast, Statement, Visitor};
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -110,18 +102,15 @@ fn first_word(query: &str) -> &str {
     }
 }
 
-/// How many times [`runs_string_body`] tokenizes `COPY ... FROM STDIN` data
-/// again before it refuses the query.
-const COPY_DATA_READS: usize = 4;
-
 /// Whether a query has a statement that runs a string as code: `DO`, or
 /// `CREATE [OR REPLACE] FUNCTION` or `PROCEDURE`, whose bodies are strings
 /// the parser doesn't read. One that has one of those words and can't be
-/// tokenized might.
+/// split into words might.
 fn runs_string_body(query: &str) -> bool {
+    use ast::Token;
+
     // Keywords can't be escaped, so a statement can only start with these if
-    // the text has them. Queries without any of the three substrings skip
-    // tokenizing.
+    // the text has them. Queries without any of the three aren't scanned.
     let has = |word: &[u8]| {
         query
             .as_bytes()
@@ -131,62 +120,28 @@ fn runs_string_body(query: &str) -> bool {
     if !has(b"do") && !has(b"function") && !has(b"procedure") {
         return false;
     }
-    let tokenize = |text: &str| Tokenizer::new(&PostgreSqlDialect {}, text).tokenize();
-    let Ok(mut tokens) = tokenize(query) else {
+    let Ok(tokens) = sql::tokens(query) else {
         return true;
     };
-    // The tokenizer reads the lines after `COPY ... FROM STDIN;` as the
-    // COPY's data, up to a `\.` line, and puts them in one token before the
-    // `;`. The server reads them as statements, since COPY data comes in
-    // messages of its own. Data that runs to the end of the query is
-    // tokenized again and put back after the rest of the `;` line, where it
-    // is in the text. Data ended by a `\.` line is refused, since the server
-    // can read that line as part of a comment or string, and so is a query
-    // where this happens more than `COPY_DATA_READS` times, which keeps the
-    // cost linear.
-    let mut reads = 0;
-    while let Some(index) = tokens
+    // Quoted words aren't keywords.
+    let words: Vec<Token> = tokens
         .iter()
-        .position(|token| matches!(token, Token::CopyData { .. }))
-    {
-        reads += 1;
-        if reads > COPY_DATA_READS {
-            return true;
-        }
-        let Token::CopyData {
-            data,
-            terminated: false,
-        } = tokens.remove(index)
-        else {
-            return true;
-        };
-        let Ok(more) = tokenize(&data) else {
-            return true;
-        };
-        tokens.extend(more);
-    }
-    tokens
-        .split(|token| *token == Token::SemiColon)
+        .map(|word| word.token())
+        .filter(|word| !matches!(word, Token::SqlComment | Token::CComment))
+        .collect();
+    words
+        .split(|word| *word == Token::Ascii59)
         .any(|statement| {
-            let mut keywords = statement
-                .iter()
-                .filter(|token| !matches!(token, Token::Whitespace(_)))
-                .map(|token| match token {
-                    // Quoted words have no keyword.
-                    Token::Word(word) => word.keyword,
-                    _ => Keyword::NoKeyword,
-                });
-            let first: [Keyword; 4] =
-                std::array::from_fn(|_| keywords.next().unwrap_or(Keyword::NoKeyword));
             matches!(
-                first,
-                [Keyword::DO, ..]
-                    | [Keyword::CREATE, Keyword::FUNCTION | Keyword::PROCEDURE, ..]
+                statement,
+                [Token::Do, ..]
+                    | [Token::Create, Token::Function | Token::Procedure, ..]
                     | [
-                        Keyword::CREATE,
-                        Keyword::OR,
-                        Keyword::REPLACE,
-                        Keyword::FUNCTION | Keyword::PROCEDURE
+                        Token::Create,
+                        Token::Or,
+                        Token::Replace,
+                        Token::Function | Token::Procedure,
+                        ..
                     ]
             )
         })
@@ -209,6 +164,20 @@ enum DatabaseActivityState {
 static DATABASE_ACTIVITY_CACHE: OnceLock<Cache<String, DatabaseActivityState>> = OnceLock::new();
 // A moka cache for the tables, the key is the db_table.
 static TABLE_MUTATIONS_CACHE: OnceLock<Cache<String, bool>> = OnceLock::new();
+
+/// How a pool's queries are routed, by shape (`sql::fingerprint`): whether a
+/// query of that shape writes. None for a shape the client reads the
+/// statements of: one that begins or ends a transaction, or isn't parsed.
+/// Two shapes with one fingerprint, 64 bits of a hash that isn't keyed, would
+/// share a route.
+#[derive(Clone, Debug)]
+pub struct Routes(Cache<u64, Option<bool>>);
+
+impl Default for Routes {
+    fn default() -> Self {
+        Routes(Cache::new(10_000))
+    }
+}
 
 /// Refuses identities on a pool where more than one plugin verifies them,
 /// which config validation doesn't allow.
@@ -292,39 +261,194 @@ pub struct QueryRouter {
     running: parking_lot::Mutex<&'static str>,
 }
 
-struct ExtractedExprsAndTables<'a> {
-    exprs: Vec<Expr>,
-    table_names: Vec<Vec<Ident>>,
-    assignments_opt: Option<&'a Vec<Assignment>>,
+/// The node a tree's field holds, if it holds one.
+fn node(holder: &Option<Box<ast::Node>>) -> Option<&Statement> {
+    holder.as_ref()?.node.as_ref()
 }
 
-/// A statement names a table `ONLY`: the parser's reading of `ONLY t` where it
-/// doesn't take ONLY as the inheritance marker, as in `INSERT INTO ONLY t`. An
-/// unquoted ONLY is a reserved word, never a table's name.
-fn names_only(statement: &Statement) -> bool {
-    let mut found = false;
-    let _ = sqlparser::ast::visit_relations(statement, |relation| {
-        found |= matches!(relation.0.as_slice(),
-        [name] if name.as_ident().is_some_and(|name| {
-            name.quote_style.is_none() && name.value.eq_ignore_ascii_case("only")
-        }));
-        std::ops::ControlFlow::<()>::Continue(())
-    });
-    found
+/// What a statement says about the rows it touches: enough to pick a shard,
+/// and to remember which tables were written.
+#[derive(Default)]
+struct Touched<'a> {
+    /// The tables it reads and writes, outside subqueries.
+    tables: Vec<&'a ast::RangeVar>,
+    /// Its WHERE, and the ON of its inner joins.
+    conditions: Vec<&'a Statement>,
+    /// Each `column` and `value` of `INSERT INTO t (column) VALUES (value)`.
+    inserted: Vec<(&'a str, &'a Statement)>,
+    /// The columns an UPDATE sets.
+    updated: Vec<&'a str>,
 }
 
-/// A statement has data for `COPY ... FROM STDIN` in the query text. The parser
-/// takes the text from the line after the COPY as that data, but the server
-/// reads it as more statements: COPY data comes in CopyData messages. Blank
-/// text can't be a statement.
-fn copies_inline_data(statement: &Statement) -> bool {
-    let mut found = false;
-    let _ = sqlparser::ast::visit_statements(statement, |statement| {
-        found |= matches!(statement, Statement::Copy { payload: Some(payload), .. }
-            if !payload.data.bytes().all(|byte| byte.is_ascii_whitespace()));
-        std::ops::ControlFlow::<()>::Continue(())
-    });
-    found
+impl<'a> Touched<'a> {
+    /// `None` for a statement that is neither a query nor a write of rows.
+    fn by(statement: &'a Statement) -> Option<Touched<'a>> {
+        let mut touched = Touched::default();
+        match statement {
+            Statement::SelectStmt(select) => touched.select(select, &[]),
+            Statement::InsertStmt(insert) => {
+                touched.tables.extend(&insert.relation);
+                let columns: Vec<&str> = insert.cols.iter().filter_map(column).collect();
+                if let Some(Statement::SelectStmt(select)) = node(&insert.select_stmt) {
+                    touched.select(select, &columns);
+                }
+            }
+            Statement::UpdateStmt(update) => {
+                touched.tables.extend(&update.relation);
+                touched.from(&update.from_clause);
+                touched.conditions.extend(node(&update.where_clause));
+                touched.updated = update.target_list.iter().filter_map(column).collect();
+            }
+            Statement::DeleteStmt(delete) => {
+                touched.tables.extend(&delete.relation);
+                touched.from(&delete.using_clause);
+                touched.conditions.extend(node(&delete.where_clause));
+            }
+            _ => return None,
+        }
+        Some(touched)
+    }
+
+    /// A SELECT's tables and conditions, or the rows of a VALUES, which are
+    /// the values of `columns`. A set operation (`UNION`) gives nothing.
+    fn select(&mut self, select: &'a ast::SelectStmt, columns: &[&'a str]) {
+        self.from(&select.from_clause);
+        self.conditions.extend(node(&select.where_clause));
+        for row in &select.values_lists {
+            if let Some(Statement::List(row)) = &row.node {
+                let values = row.items.iter().filter_map(|value| value.node.as_ref());
+                self.inserted.extend(columns.iter().copied().zip(values));
+            }
+        }
+    }
+
+    /// The tables of a FROM, joined ones included.
+    fn from(&mut self, items: &'a [ast::Node]) {
+        for item in items {
+            self.joined(item.node.as_ref(), true);
+        }
+    }
+
+    /// `filters`: whether a condition on `item` filters the rows of the
+    /// whole FROM. It doesn't on the side of an outer join that the join
+    /// fills with NULLs where nothing matches.
+    fn joined(&mut self, item: Option<&'a Statement>, filters: bool) {
+        use ast::JoinType::{JoinInner, JoinLeft, JoinRight};
+        match item {
+            Some(Statement::RangeVar(table)) => self.tables.push(table),
+            Some(Statement::JoinExpr(join)) => {
+                let kind = join.jointype();
+                self.joined(
+                    node(&join.larg),
+                    filters && matches!(kind, JoinInner | JoinLeft),
+                );
+                self.joined(
+                    node(&join.rarg),
+                    filters && matches!(kind, JoinInner | JoinRight),
+                );
+                // An inner join keeps only the rows its condition matches,
+                // like a WHERE: e.g.
+                // SELECT * FROM t INNER JOIN b ON b.sharding_key = 5;
+                if filters && kind == JoinInner {
+                    self.conditions.extend(node(&join.quals));
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+/// The column an `INSERT` lists or an `UPDATE` sets.
+fn column(target: &ast::Node) -> Option<&str> {
+    match &target.node {
+        Some(Statement::ResTarget(target)) => Some(&target.name),
+        _ => None,
+    }
+}
+
+/// The sharding keys a condition pins: the values of each `key = value` in
+/// it, through `AND` and `OR`. `is_key` tells whether a column's name, of one
+/// or two parts, is the sharding key's.
+fn sharding_keys(
+    condition: &Statement,
+    is_key: &impl Fn(&[&str]) -> bool,
+    keys: &mut Vec<ShardingKey>,
+) {
+    match condition {
+        Statement::BoolExpr(all) if all.boolop() != ast::BoolExprType::NotExpr => {
+            for condition in all.args.iter().filter_map(|arg| arg.node.as_ref()) {
+                sharding_keys(condition, is_key, keys);
+            }
+        }
+        // This reads `sharding_key = 5`. It's legal to write
+        // `5 = sharding_key` too, but ORMs use the first.
+        // TODO: support other operators than equality.
+        Statement::AExpr(equals)
+            if equals.kind() == ast::AExprKind::AexprOp
+                && matches!(equals.name.as_slice(), [ast::Node { node: Some(Statement::String(name)) }] if name.sval == "=") =>
+        {
+            let Some(Statement::ColumnRef(column)) = node(&equals.lexpr) else {
+                return;
+            };
+            let name: Option<Vec<&str>> = column
+                .fields
+                .iter()
+                .map(|part| match &part.node {
+                    Some(Statement::String(part)) => Some(part.sval.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if name.is_some_and(|name| is_key(&name)) {
+                keys.extend(node(&equals.rexpr).and_then(sharding_key));
+            }
+        }
+        _ => (),
+    }
+}
+
+/// A sharding key's value: a whole number, or a placeholder (`$1`) for one.
+fn sharding_key(value: &Statement) -> Option<ShardingKey> {
+    use ast::a_const::Val;
+
+    match value {
+        Statement::AConst(constant) => match constant.val.as_ref()? {
+            Val::Ival(number) => Some(ShardingKey::Value(number.ival.into())),
+            // A whole number too big for 32 bits.
+            Val::Fval(number) => number.fval.parse().ok().map(ShardingKey::Value),
+            _ => None,
+        },
+        Statement::ParamRef(placeholder) => placeholder
+            .number
+            .try_into()
+            .ok()
+            .map(ShardingKey::Placeholder),
+        _ => None,
+    }
+}
+
+/// Whether a query writes or locks rows, anywhere in it: in a CTE
+/// (`WITH x AS (DELETE ...)`), a subquery, or either side of a `UNION`.
+/// `SELECT ... INTO t` creates t.
+fn writes(select: &ast::SelectStmt) -> bool {
+    struct Writes(bool);
+
+    impl Visitor for Writes {
+        fn enter(&mut self, node: &'static str, _: &'static str, _: &'static str) {
+            self.0 |= matches!(
+                node,
+                "InsertStmt"
+                    | "UpdateStmt"
+                    | "DeleteStmt"
+                    | "MergeStmt"
+                    | "IntoClause"
+                    | "LockingClause"
+            );
+        }
+    }
+
+    let mut writes = Writes(false);
+    sql::walk(select, &mut writes);
+    writes.0
 }
 
 impl QueryRouter {
@@ -594,6 +718,69 @@ impl QueryRouter {
     }
 
     pub fn parse(&self, message: &BytesMut) -> Result<Vec<Statement>, Error> {
+        Self::parse_sql(&self.sql(message)?)
+    }
+
+    /// Route a query like the last one of its shape, without reading its
+    /// statements: a sixth of the work. False if something needs them: a
+    /// plugin, the observer, shard inference or activity routing, or the
+    /// client, for a query that begins or ends a transaction or isn't parsed.
+    pub fn route_by_shape(&mut self, message: &BytesMut) -> bool {
+        let settings = &self.pool_settings;
+        if !self.query_parser_enabled()
+            || !settings.query_parser_read_write_splitting
+            || self.plugins_enabled()
+            || settings.sql_observer.enabled()
+            || settings.automatic_sharding_key.is_some()
+            || settings.db_activity_based_routing
+        {
+            return false;
+        }
+        let Ok(query) = self.sql(message) else {
+            return false;
+        };
+        let Ok(shape) = sql::fingerprint(&query) else {
+            return false;
+        };
+        let route = match settings.routes.0.get(&shape) {
+            Some(route) => route,
+            None => {
+                let route = Self::parse_sql(&query)
+                    .ok()
+                    .and_then(|ast| self.route(&ast));
+                self.pool_settings.routes.0.insert(shape, route);
+                route
+            }
+        };
+        let Some(writes) = route else {
+            return false;
+        };
+        self.active_role = match writes {
+            true => Some(Role::Primary),
+            false => self.read_role(),
+        };
+        true
+    }
+
+    /// Where `infer` sends a query, as whether it writes. None for a query
+    /// the client reads the statements of.
+    fn route(&mut self, ast: &Vec<Statement>) -> Option<bool> {
+        let transaction = |statement| matches!(statement, &Statement::TransactionStmt(_));
+        let inferred = !ast.iter().any(transaction) && self.infer(ast).is_ok();
+        // Only a write is sent to the primary by name.
+        inferred.then(|| self.active_role == Some(Role::Primary))
+    }
+
+    /// Where reads go: a replica, or any server if the primary takes them too.
+    fn read_role(&self) -> Option<Role> {
+        match self.primary_reads_enabled() {
+            false => Some(Role::Replica),
+            true => None,
+        }
+    }
+
+    /// The SQL of a Query or a Parse, if it's short enough to parse.
+    fn sql(&self, message: &BytesMut) -> Result<String, Error> {
         let mut message_cursor = Cursor::new(message);
 
         let code = message_cursor.get_u8() as char;
@@ -632,7 +819,7 @@ impl QueryRouter {
             _ => return Err(Error::UnsupportedStatement),
         };
 
-        Self::parse_sql(&query)
+        Ok(query)
     }
 
     /// Parse a plugin's rewrite again from the SQL that's sent, with the limits
@@ -647,19 +834,11 @@ impl QueryRouter {
     }
 
     fn parse_sql(query: &str) -> Result<Vec<Statement>, Error> {
-        match Parser::parse_sql(&PostgreSqlDialect {}, query) {
-            // `FROM ONLY t` and `UPDATE ONLY t` name t, so plugins check t, but
-            // the parser reads `INSERT INTO ONLY t` as a table named ONLY,
-            // aliased t: what plugins check wouldn't be the table the server reads.
-            Ok(ast) if ast.iter().any(names_only) => Err(Error::QueryRouterParserError(
-                "ONLY before a table name isn't supported".into(),
-            )),
-            // Statements the parser took as COPY data: plugins wouldn't see them.
-            Ok(ast) if ast.iter().any(copies_inline_data) => Err(Error::QueryRouterParserError(
-                "text after COPY FROM STDIN on a new line isn't supported".into(),
-            )),
-            Ok(ast) => Ok(ast),
-            Err(_) => {
+        match sql::parse(query) {
+            // The body of a DO block is a string the parser doesn't read, so
+            // plugins couldn't check it: it counts as not parsed.
+            Ok(ast) if !ast.iter().any(|q| matches!(q, Statement::DoStmt(_))) => Ok(ast),
+            _ => {
                 // Parser errors can quote SQL literals, including passwords.
                 // Callers log this error and may also return it to the client.
                 debug!("SQL parsing failed");
@@ -667,34 +846,6 @@ impl QueryRouter {
                     "SQL syntax is not supported by the query parser".into(),
                 ))
             }
-        }
-    }
-
-    /// Determines if a query is a mutation or not: its body or a query in its
-    /// `WITH` clause writes.
-    fn is_mutation_query(q: &sqlparser::ast::Query) -> bool {
-        let cte_mutates = q.with.as_ref().is_some_and(|with| {
-            with.cte_tables
-                .iter()
-                .any(|cte| Self::is_mutation_query(&cte.query))
-        });
-        cte_mutates || Self::is_mutation_set_expr(&q.body)
-    }
-
-    /// Determines if a query body writes. The match lists every kind of body,
-    /// so a new one has to be classified here.
-    fn is_mutation_set_expr(body: &SetExpr) -> bool {
-        match body {
-            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => {
-                true
-            }
-            SetExpr::Query(q) => Self::is_mutation_query(q),
-            SetExpr::SetOperation { left, right, .. } => {
-                Self::is_mutation_set_expr(left) || Self::is_mutation_set_expr(right)
-            }
-            // `SELECT ... INTO t` creates t.
-            SetExpr::Select(select) => select.into.is_some(),
-            SetExpr::Values(_) | SetExpr::Table(_) => false,
         }
     }
 
@@ -734,7 +885,7 @@ impl QueryRouter {
     }
 
     /// Try to infer which server to connect to based on the contents of the query.
-    pub fn infer(&mut self, ast: &Vec<sqlparser::ast::Statement>) -> Result<(), Error> {
+    pub fn infer(&mut self, ast: &Vec<Statement>) -> Result<(), Error> {
         if !self.pool_settings.query_parser_read_write_splitting {
             return Ok(()); // Nothing to do
         }
@@ -767,13 +918,19 @@ impl QueryRouter {
         for q in ast {
             match q {
                 // All transactions go to the primary, probably a write.
-                StartTransaction { .. } => {
+                Statement::TransactionStmt(transaction)
+                    if matches!(
+                        transaction.kind(),
+                        ast::TransactionStmtKind::TransStmtBegin
+                            | ast::TransactionStmtKind::TransStmtStart
+                    ) =>
+                {
                     self.active_role = Some(Role::Primary);
                     break;
                 }
 
                 // Likely a read-only query
-                Query(query) => {
+                Statement::SelectStmt(query) => {
                     if primary_set_based_on_activity {
                         // If we already set the role based on activity, we don't need to do it again
                         continue;
@@ -781,7 +938,7 @@ impl QueryRouter {
 
                     if self.pool_settings.db_activity_based_routing {
                         // Check if the tables in the query have been written to recently
-                        if self.query_handles_tables_in_mutation_cache(query) {
+                        if self.query_handles_tables_in_mutation_cache(q) {
                             debug!("Query handles tables in mutation cache, going to primary");
 
                             self.active_role = Some(Role::Primary);
@@ -797,25 +954,19 @@ impl QueryRouter {
                             // or discard shard selection. If they point to the same shard though,
                             // we can let them through as-is.
                             // This is basically building a database now :)
-                            let inferred_shard = self.infer_shard(query);
+                            let inferred_shard = self.infer_shard(q)?;
                             self.handle_inferred_shard(inferred_shard, &mut prev_inferred_shard)?;
                         }
 
                         None => (),
                     };
 
-                    let has_locks = !query.locks.is_empty();
-                    let has_mutation = Self::is_mutation_query(query);
-
-                    if has_locks || has_mutation {
+                    if writes(query) {
                         visited_write_statement = true;
                         self.active_role = Some(Role::Primary);
                     } else if !visited_write_statement {
                         // If we already visited a write statement, we should be going to the primary.
-                        self.active_role = match self.primary_reads_enabled() {
-                            false => Some(Role::Replica), // If primary should not be receiving reads, use a replica.
-                            true => None,                 // Any server role is fine in this case.
-                        }
+                        self.active_role = self.read_role();
                     }
                 }
 
@@ -834,7 +985,7 @@ impl QueryRouter {
                             // same message, we can either split them and execute them individually
                             // or discard shard selection. If they point to the same shard though,
                             // we can let them through as-is.
-                            let inferred_shard = self.infer_shard_on_write(q)?;
+                            let inferred_shard = self.infer_shard(q)?;
                             self.handle_inferred_shard(inferred_shard, &mut prev_inferred_shard)?;
                         }
 
@@ -882,240 +1033,118 @@ impl QueryRouter {
             .clone()
     }
 
-    fn query_handles_tables_in_mutation_cache(&self, query: &sqlparser::ast::Query) -> bool {
+    fn query_handles_tables_in_mutation_cache(&self, q: &Statement) -> bool {
         let table_mutations_cache = self.table_mutations_cache();
         debug!("Checking if query handles tables in mutation cache");
         debug!("Table mutations cache: {:?}", table_mutations_cache);
 
-        for tables in self.table_names(query) {
-            for table in tables {
-                if table_mutations_cache.contains_key(&self.table_mutation_cache_key(table)) {
-                    return true;
-                }
-            }
-        }
-
-        false
+        self.table_mutation_cache_keys(q)
+            .iter()
+            .any(|key| table_mutations_cache.contains_key(key))
     }
-    fn extract_exprs_and_table_names<'a>(
-        &'a self,
-        q: &'a Statement,
-    ) -> Option<ExtractedExprsAndTables<'a>> {
-        let mut exprs = Vec::new();
-        let mut table_names = Vec::new();
-        let mut assignments_opt = None;
 
-        match q {
-            Insert(i) => {
-                // Not supported in postgres, which rejects them; the parser
-                // accepts `INSERT OR ...`.
-                if i.or.is_some() || i.partitioned.is_some() || !i.after_columns.is_empty() {
-                    return None;
-                }
-
-                let TableObject::TableName(table_name) = &i.table else {
-                    return None;
-                };
-                Self::process_table(table_name, &mut table_names);
-                if let Some(source) = &i.source {
-                    // Columns are plain names in postgres.
-                    let columns = i
-                        .columns
-                        .iter()
-                        .map(Self::single_ident)
-                        .collect::<Option<Vec<_>>>()?;
-                    Self::process_query(source, &mut exprs, &mut table_names, &Some(&columns));
-                }
-            }
-            Delete(d) => {
-                if let Some(expr) = &d.selection {
-                    exprs.push(expr.clone());
-                }
-
-                // Multi-tables delete are not supported in postgres, which
-                // rejects them.
-                if !d.tables.is_empty() {
-                    return None;
-                }
-
-                if let Some(using_tbl_with_join) = &d.using {
-                    Self::process_tables_with_join(
-                        using_tbl_with_join,
-                        &mut exprs,
-                        &mut table_names,
-                    );
-                }
-                Self::process_selection(&d.selection, &mut exprs);
-            }
-            Update(update) => {
-                Self::process_table_with_join(&update.table, &mut exprs, &mut table_names);
-                match &update.from {
-                    // Postgres takes FROM after SET only.
-                    Some(UpdateTableFromKind::AfterSet(from_tbls)) => {
-                        // One table, as the parser read FROM before 0.53.
-                        let [from_tbl] = from_tbls.as_slice() else {
-                            return None;
-                        };
-                        Self::process_table_with_join(from_tbl, &mut exprs, &mut table_names);
-                    }
-                    Some(UpdateTableFromKind::BeforeSet(_)) => return None,
-                    None => (),
-                }
-                Self::process_selection(&update.selection, &mut exprs);
-
-                assignments_opt = Some(&update.assignments);
-            }
-            _ => return None,
+    /// The shard of a statement, from the sharding key's value in it. An
+    /// UPDATE can't set the key.
+    fn infer_shard(&mut self, q: &Statement) -> Result<Option<usize>, Error> {
+        let Some(touched) = Touched::by(q) else {
+            return Ok(None);
+        };
+        let Some(key) = &self.pool_settings.automatic_sharding_key else {
+            return Ok(None);
+        };
+        // The key is `table.column`, or `*.column` for the column of any table.
+        let key = key.to_lowercase();
+        let Some((key_table, key_column)) = key.split_once('.') else {
+            return Ok(None);
         };
 
-        Some(ExtractedExprsAndTables {
-            exprs,
-            table_names,
-            assignments_opt,
+        if key_table == "*"
+            && touched
+                .updated
+                .iter()
+                .any(|name| name.to_lowercase() == key_column)
+        {
+            return Err(Error::QueryRouterParserError(
+                "Sharding key cannot be updated.".into(),
+            ));
+        }
+
+        // A column without a table is the only table's, if the statement has
+        // one table: its schema doesn't count.
+        let only_table = match touched.tables.as_slice() {
+            [table] if table.catalogname.is_empty() => Some(table.relname.to_lowercase()),
+            _ => None,
+        };
+        let is_key = |column: &[&str]| match column {
+            [column] => {
+                column.to_lowercase() == key_column
+                    && (key_table == "*" || only_table.as_deref() == Some(key_table))
+            }
+            // The key is fully qualified in the query,
+            // it will exist or Postgres will throw an error.
+            [table, column] => {
+                (key_table == "*" || table.to_lowercase() == key_table)
+                    && column.to_lowercase() == key_column
+            }
+            // TODO: key can have schema as well, e.g. public.data.id
+            _ => false,
+        };
+
+        let mut keys = Vec::new();
+        for condition in &touched.conditions {
+            sharding_keys(condition, &is_key, &mut keys);
+        }
+        for (column, value) in &touched.inserted {
+            if is_key(&[column]) {
+                keys.extend(sharding_key(value));
+            }
+        }
+        // The keys are the query's literals.
+        if !self.redact_queries() {
+            debug!("Sharding keys found: {:?}", keys);
+        }
+
+        let sharder = Sharder::new(
+            self.pool_settings.shards,
+            self.pool_settings.sharding_function,
+        );
+        let mut shards = BTreeSet::new();
+        for key in keys {
+            match key {
+                ShardingKey::Value(value) => shards.extend(sharder.shard(&Key::Int(value))),
+                ShardingKey::Placeholder(position) => self.placeholders.push(position),
+            }
+        }
+        // We only support querying one shard at a time.
+        // TODO: support querying multiple shards (some day...)
+        Ok(match shards.len() {
+            1 => shards.first().copied(),
+            _ => {
+                debug!("Found {} shards for the query, need one", shards.len());
+                None
+            }
         })
     }
 
-    fn infer_shard_on_write(&mut self, q: &Statement) -> Result<Option<usize>, Error> {
-        if let Some(extracted) = self.extract_exprs_and_table_names(q) {
-            let exprs = extracted.exprs;
-            let table_names = extracted.table_names;
-            let assignments_opt = extracted.assignments_opt;
-
-            if let Some(assignments) = assignments_opt {
-                self.assignment_parser(assignments)?;
-            }
-
-            Ok(self.infer_shard_from_exprs(exprs, table_names))
-        } else {
-            Ok(None)
-        }
-    }
-
     fn update_mutation_cache_on_write(&self, q: &Statement) {
-        if let Some(extracted) = self.extract_exprs_and_table_names(q) {
-            debug!("Updating mutation cache on write");
-
-            let table_names = extracted.table_names;
-            debug!("Table names in mutation query: {:?}", table_names);
-            let table_mutations_cache = self.table_mutations_cache();
-            for tables in table_names {
-                for table in tables {
-                    table_mutations_cache.insert(self.table_mutation_cache_key(table), true);
-                }
-            }
+        debug!("Updating mutation cache on write");
+        let table_mutations_cache = self.table_mutations_cache();
+        for key in self.table_mutation_cache_keys(q) {
+            table_mutations_cache.insert(key, true);
         }
     }
 
-    // combines the database name and table name into a single string
-    // to be used as the key in the table mutation cache
-    // e.g. "mydb.mytable"
-    fn table_mutation_cache_key(&self, table: Ident) -> String {
-        format!("{}.{}", self.pool_settings.db, table.value)
-    }
-
-    fn process_query(
-        query: &sqlparser::ast::Query,
-        exprs: &mut Vec<Expr>,
-        table_names: &mut Vec<Vec<Ident>>,
-        columns: &Option<&Vec<Ident>>,
-    ) {
-        match &*query.body {
-            SetExpr::Query(query) => {
-                Self::process_query(query, exprs, table_names, columns);
-            }
-
-            // SELECT * FROM ...
-            // We understand that pretty well.
-            SetExpr::Select(select) => {
-                Self::process_tables_with_join(&select.from, exprs, table_names);
-
-                // Parse the actual "FROM ..."
-                Self::process_selection(&select.selection, exprs);
-            }
-
-            SetExpr::Values(values) => {
-                if let Some(cols) = columns {
-                    for row in values.rows.iter() {
-                        for (i, expr) in row.iter().enumerate() {
-                            if cols.len() > i {
-                                exprs.push(Expr::BinaryOp {
-                                    left: Box::new(Expr::Identifier(cols[i].clone())),
-                                    op: BinaryOperator::Eq,
-                                    right: Box::new(expr.clone()),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            _ => (),
-        };
-    }
-
-    fn process_selection(selection: &Option<Expr>, exprs: &mut Vec<Expr>) {
-        match selection {
-            Some(selection) => {
-                exprs.push(selection.clone());
-            }
-
-            None => (),
-        };
-    }
-
-    fn process_tables_with_join(
-        tables: &[TableWithJoins],
-        exprs: &mut Vec<Expr>,
-        table_names: &mut Vec<Vec<Ident>>,
-    ) {
-        for table in tables.iter() {
-            Self::process_table_with_join(table, exprs, table_names);
-        }
-    }
-
-    fn process_table_with_join(
-        table: &TableWithJoins,
-        exprs: &mut Vec<Expr>,
-        table_names: &mut Vec<Vec<Ident>>,
-    ) {
-        if let TableFactor::Table { name, .. } = &table.relation {
-            Self::process_table(name, table_names);
-        };
-
-        // Get table names from all the joins.
-        for join in table.joins.iter() {
-            if let TableFactor::Table { name, .. } = &join.relation {
-                Self::process_table(name, table_names);
-            };
-
-            // We can filter results based on join conditions, e.g.
-            // SELECT * FROM t INNER JOIN B ON B.sharding_key = 5;
-            // The parser reads a plain JOIN as `Join`, and INNER JOIN as `Inner`.
-            if let JoinOperator::Join(JoinConstraint::On(expr))
-            | JoinOperator::Inner(JoinConstraint::On(expr)) = &join.join_operator
-            {
-                // Parse the selection criteria later.
-                exprs.push(expr.clone());
-            };
-        }
-    }
-
-    fn process_table(name: &ObjectName, table_names: &mut Vec<Vec<Ident>>) {
-        if let Some(idents) = name
-            .0
+    /// The keys of a statement's tables in the table mutation cache: the
+    /// database name and each part of a table's name, e.g. "mydb.mytable".
+    fn table_mutation_cache_keys(&self, q: &Statement) -> Vec<String> {
+        let tables = Touched::by(q).map_or(Vec::new(), |touched| touched.tables);
+        let parts = tables
             .iter()
-            .map(|part| part.as_ident().cloned())
-            .collect::<Option<Vec<_>>>()
-        {
-            table_names.push(idents)
-        }
-    }
-
-    /// The identifier of a one-part name.
-    fn single_ident(name: &ObjectName) -> Option<Ident> {
-        match name.0.as_slice() {
-            [part] => part.as_ident().cloned(),
-            _ => None,
-        }
+            .flat_map(|table| [&table.catalogname, &table.schemaname, &table.relname]);
+        parts
+            .filter(|part| !part.is_empty())
+            .map(|part| format!("{}.{}", self.pool_settings.db, part))
+            .collect()
     }
 
     /// Parse the shard number from the Bind message
@@ -1257,230 +1286,6 @@ impl QueryRouter {
         } else {
             debug!("Found no sharding keys");
             false
-        }
-    }
-
-    /// An `assignments` exists in the `UPDATE` statements. This parses the assignments and makes
-    /// sure that we are not updating the sharding key. It's not supported yet.
-    fn assignment_parser(&self, assignments: &Vec<Assignment>) -> Result<(), Error> {
-        let sharding_key = self
-            .pool_settings
-            .automatic_sharding_key
-            .as_ref()
-            .unwrap()
-            .split('.')
-            .map(|ident| Ident::new(ident.to_lowercase()))
-            .collect::<Vec<Ident>>();
-
-        // Sharding key must be always fully qualified
-        assert_eq!(sharding_key.len(), 2);
-
-        for a in assignments {
-            if sharding_key[0].value == "*"
-                && sharding_key[1].value
-                    == a.target
-                        .to_string()
-                        .split('.')
-                        .last()
-                        .unwrap()
-                        .to_lowercase()
-            {
-                return Err(Error::QueryRouterParserError(
-                    "Sharding key cannot be updated.".into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// A `selection` is the `WHERE` clause. This parses
-    /// the clause and extracts the sharding key, if present.
-    fn selection_parser(&self, expr: &Expr, table_names: &Vec<Vec<Ident>>) -> Vec<ShardingKey> {
-        let mut result = Vec::new();
-        let mut found = false;
-
-        let sharding_key = self
-            .pool_settings
-            .automatic_sharding_key
-            .as_ref()
-            .unwrap()
-            .split('.')
-            .map(|ident| Ident::new(ident.to_lowercase()))
-            .collect::<Vec<Ident>>();
-
-        // Sharding key must be always fully qualified
-        assert_eq!(sharding_key.len(), 2);
-
-        // This parses `sharding_key = 5`. But it's technically
-        // legal to write `5 = sharding_key`. I don't judge the people
-        // who do that, but I think ORMs will still use the first variant,
-        // so we can leave the second as a TODO.
-        if let Expr::BinaryOp { left, op, right } = expr {
-            match &**left {
-                Expr::BinaryOp { .. } => result.extend(self.selection_parser(left, table_names)),
-                Expr::Identifier(ident) => {
-                    // Only if we're dealing with only one table
-                    // and there is no ambiguity
-                    if ident.value.to_lowercase() == sharding_key[1].value {
-                        // Sharding key is unique enough, don't worry about
-                        // table names.
-                        if &sharding_key[0].value == "*" {
-                            found = true;
-                        } else if table_names.len() == 1 {
-                            let table = &table_names[0];
-
-                            if table.len() == 1 {
-                                // Table is not fully qualified, e.g.
-                                //      SELECT * FROM t WHERE sharding_key = 5
-                                // Make sure the table name from the sharding key matches
-                                // the table name from the query.
-                                found = sharding_key[0].value == table[0].value.to_lowercase();
-                            } else if table.len() == 2 {
-                                // Table name is fully qualified with the schema: e.g.
-                                //      SELECT * FROM public.t WHERE sharding_key = 5
-                                // Ignore the schema (TODO: at some point, we want schema support)
-                                // and use the table name only.
-                                found = sharding_key[0].value == table[1].value.to_lowercase();
-                            } else {
-                                debug!("Got table name with more than two idents, which is not possible");
-                            }
-                        }
-                    }
-                }
-
-                Expr::CompoundIdentifier(idents) => {
-                    // The key is fully qualified in the query,
-                    // it will exist or Postgres will throw an error.
-                    if idents.len() == 2 {
-                        found = (&sharding_key[0].value == "*"
-                            || sharding_key[0].value == idents[0].value.to_lowercase())
-                            && sharding_key[1].value == idents[1].value.to_lowercase();
-                    }
-                    // TODO: key can have schema as well, e.g. public.data.id (len == 3)
-                }
-                _ => (),
-            };
-
-            match op {
-                BinaryOperator::Eq => (),
-                BinaryOperator::Or => (),
-                BinaryOperator::And => (),
-                _ => {
-                    // TODO: support other operators than equality.
-                    debug!("Unsupported operation: {:?}", op);
-                    return Vec::new();
-                }
-            };
-
-            match &**right {
-                Expr::BinaryOp { .. } => result.extend(self.selection_parser(right, table_names)),
-                Expr::Value(ValueWithSpan {
-                    value: Value::Number(value, ..),
-                    ..
-                }) => {
-                    if found {
-                        match value.parse::<i64>() {
-                            Ok(value) => result.push(ShardingKey::Value(value)),
-                            Err(_) => {
-                                debug!("Sharding key was not an integer");
-                            }
-                        };
-                    }
-                }
-
-                Expr::Value(ValueWithSpan {
-                    value: Value::Placeholder(placeholder),
-                    ..
-                }) => match placeholder.replace('$', "").parse::<i16>() {
-                    Ok(placeholder) => result.push(ShardingKey::Placeholder(placeholder)),
-                    Err(_) => {
-                        debug!(
-                            "Prepared statement didn't have integer placeholders: {}",
-                            placeholder
-                        );
-                    }
-                },
-                _ => (),
-            };
-        }
-
-        // The keys are the query's literals.
-        if !self.redact_queries() {
-            debug!("Sharding keys found: {:?}", result);
-        }
-
-        result
-    }
-
-    /// Try to figure out which shard the query should go to.
-    fn infer_shard(&mut self, query: &sqlparser::ast::Query) -> Option<usize> {
-        let mut exprs = Vec::new();
-
-        // Collect all table names from the query.
-        let mut table_names = Vec::new();
-
-        Self::process_query(query, &mut exprs, &mut table_names, &None);
-        self.infer_shard_from_exprs(exprs, table_names)
-    }
-
-    /// get table names from query
-    fn table_names(&self, query: &sqlparser::ast::Query) -> Vec<Vec<Ident>> {
-        let mut exprs = Vec::new();
-
-        let mut table_names = Vec::new();
-        Self::process_query(query, &mut exprs, &mut table_names, &None);
-
-        debug!("Table names in query: {:?}", table_names);
-
-        table_names
-    }
-
-    fn infer_shard_from_exprs(
-        &mut self,
-        exprs: Vec<Expr>,
-        table_names: Vec<Vec<Ident>>,
-    ) -> Option<usize> {
-        let mut shards = BTreeSet::new();
-
-        let sharder = Sharder::new(
-            self.pool_settings.shards,
-            self.pool_settings.sharding_function,
-        );
-
-        // Look for sharding keys in either the join condition
-        // or the selection.
-        for expr in exprs.iter() {
-            let sharding_keys = self.selection_parser(expr, &table_names);
-
-            // TODO: Add support for prepared statements here.
-            // This should just give us the position of the value in the `B` message.
-
-            for value in sharding_keys {
-                match value {
-                    ShardingKey::Value(value) => {
-                        shards.extend(sharder.shard(&Key::Int(value)));
-                    }
-
-                    ShardingKey::Placeholder(position) => {
-                        self.placeholders.push(position);
-                    }
-                };
-            }
-        }
-        match shards.len() {
-            // Didn't find a sharding key, you're on your own.
-            0 => {
-                debug!("No sharding keys found");
-                None
-            }
-
-            1 => Some(shards.into_iter().last().unwrap()),
-
-            // TODO: support querying multiple shards (some day...)
-            _ => {
-                debug!("More than one sharding key found");
-                None
-            }
         }
     }
 
@@ -1832,16 +1637,18 @@ impl QueryRouter {
             return None;
         }
 
-        // A rewrite checked as built is checked from the plugin's own AST:
-        // built from the client's parsed statements and names it quotes
-        // itself, it can hold SQL that sqlparser prints but can't parse.
-        // Another plugin's rewrite is parsed again; what can't be parsed can't
-        // be checked, so that fails closed.
+        // A rewrite checked as built is checked from the plugin's own
+        // statements. Another plugin's rewrite is printed and parsed again;
+        // what can't be parsed can't be checked, so that fails closed.
         let parsed;
         let sent: &Vec<Statement> = if matches!(rewriter, Some((_, true))) {
             rewrite
         } else {
-            parsed = match self.parse_rewrite(&crate::plugins::statements_to_sql(rewrite)) {
+            let reparsed = match crate::plugins::statements_to_sql(rewrite) {
+                Ok(sql) => self.parse_rewrite(&sql),
+                Err(_) => Err(Error::QueryRouterParserError("rewrite is not SQL".into())),
+            };
+            parsed = match reparsed {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     // The parser's errors are fixed text, without the SQL.
@@ -2351,6 +2158,142 @@ mod test {
             // It's a recognized query
             assert!(qr.infer(&qr.parse(&query).unwrap()).is_ok());
             assert_eq!(qr.role(), Some(Role::Replica));
+        }
+    }
+
+    /// A router that only splits reads from writes.
+    fn splitting() -> QueryRouter {
+        QueryRouter::setup();
+        let mut qr = QueryRouter::new();
+        qr.update_pool_settings(&PoolSettings {
+            query_parser_enabled: true,
+            query_parser_read_write_splitting: true,
+            primary_reads_enabled: false,
+            ..Default::default()
+        });
+        qr
+    }
+
+    #[test]
+    fn test_a_query_is_routed_by_its_shape_as_by_its_statements() {
+        for (query, role) in [
+            ("SELECT * FROM items WHERE id = 5", Role::Replica),
+            ("SELECT 1; SELECT 2", Role::Replica),
+            (
+                "WITH t AS (SELECT * FROM items) SELECT * FROM t",
+                Role::Replica,
+            ),
+            ("SELECT * FROM items WHERE id = 5 FOR UPDATE", Role::Primary),
+            ("SELECT * INTO copy FROM items", Role::Primary),
+            (
+                "WITH t AS (DELETE FROM items RETURNING *) SELECT * FROM t",
+                Role::Primary,
+            ),
+            ("SELECT 1; UPDATE items SET name = 'pumpkin'", Role::Primary),
+            ("INSERT INTO items (id) VALUES (5)", Role::Primary),
+            ("EXPLAIN SELECT 1", Role::Primary),
+            ("SET statement_timeout = 5", Role::Primary),
+        ] {
+            let mut inferred = splitting();
+            let ast = inferred.parse(&simple_query(query)).unwrap();
+            assert!(inferred.infer(&ast).is_ok());
+            assert_eq!(inferred.role(), Some(role), "{}", query);
+
+            // A shape that's new, then one that's known, in either protocol.
+            let mut qr = splitting();
+            for message in [
+                simple_query(query),
+                simple_query(query),
+                parse_message("", query, &[]),
+            ] {
+                qr.set_default_role();
+                assert!(qr.route_by_shape(&message), "{}", query);
+                assert_eq!(qr.role(), Some(role), "{}", query);
+            }
+        }
+
+        // The primary takes reads too: any server will do.
+        let mut qr = splitting();
+        qr.pool_settings.primary_reads_enabled = true;
+        for _ in 0..2 {
+            qr.active_role = Some(Role::Primary);
+            assert!(qr.route_by_shape(&simple_query("SELECT 1")));
+            assert_eq!(qr.role(), None);
+        }
+    }
+
+    #[test]
+    fn test_queries_that_differ_in_values_share_a_route() {
+        let mut qr = splitting();
+        assert!(qr.route_by_shape(&simple_query("SELECT * FROM items WHERE id = 5")));
+        assert_eq!(qr.role(), Some(Role::Replica));
+
+        // Were the shape a write's, the next query isn't read to learn better.
+        let shape = sql::fingerprint("SELECT * FROM items WHERE id = 5").unwrap();
+        qr.pool_settings.routes.0.insert(shape, Some(true));
+        assert!(qr.route_by_shape(&simple_query("select * from items where id = 6")));
+        assert_eq!(qr.role(), Some(Role::Primary));
+
+        // The pool's other clients share its routes, another pool's don't.
+        let mut same_pool = QueryRouter::new();
+        same_pool.update_pool_settings(qr.pool_settings());
+        for (mut qr, role) in [(same_pool, Role::Primary), (splitting(), Role::Replica)] {
+            assert!(qr.route_by_shape(&simple_query("SELECT * FROM items WHERE id = 7")));
+            assert_eq!(qr.role(), Some(role));
+        }
+    }
+
+    #[test]
+    fn test_statements_the_client_reads_are_not_routed_by_shape() {
+        let mut qr = splitting();
+        for query in [
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK TO SAVEPOINT a",
+            "SELECT 1; COMMIT",
+            "DO $$ BEGIN DELETE FROM items; END $$",
+            "SELEKT 1",
+            "",
+        ] {
+            // New or known.
+            for _ in 0..2 {
+                assert!(!qr.route_by_shape(&simple_query(query)), "{}", query);
+                assert!(
+                    !qr.route_by_shape(&parse_message("", query, &[])),
+                    "{}",
+                    query
+                );
+            }
+        }
+
+        // Nor is a query too long for the parser, whatever its shape.
+        qr.pool_settings.query_parser_max_length = Some(64);
+        assert!(qr.route_by_shape(&simple_query("SELECT 'short'")));
+        let long = format!("SELECT '{}'", "long".repeat(16));
+        assert!(!qr.route_by_shape(&simple_query(&long)));
+    }
+
+    #[test]
+    fn test_statements_something_else_reads_are_not_routed_by_shape() {
+        use crate::config::Plugins;
+        use crate::sql_observer::SqlObserver;
+
+        let settings: [fn(&mut PoolSettings); 6] = [
+            |settings| settings.query_parser_enabled = false,
+            |settings| settings.query_parser_read_write_splitting = false,
+            |settings| settings.plugins = Some(Plugins::default()),
+            |settings| settings.automatic_sharding_key = Some("items.id".into()),
+            |settings| settings.db_activity_based_routing = true,
+            |settings| {
+                let id = crate::pool::PoolIdentifier::new("db", "user");
+                settings.sql_observer = SqlObserver::new(true, &[], None, &id)
+            },
+        ];
+        for set in settings {
+            let mut qr = splitting();
+            set(&mut qr.pool_settings);
+            assert!(!qr.route_by_shape(&simple_query("SELECT 1")));
+            assert_eq!(qr.pool_settings.routes.0.iter().count(), 0);
         }
     }
 
@@ -2902,30 +2845,32 @@ mod test {
             shard_of("SELECT * FROM data LEFT JOIN t2 ON data.id = 5 AND t2.data_id = data.id"),
             Some(0)
         );
-    }
 
-    #[test]
-    fn test_writes_postgres_rejects_are_not_inferred() {
-        QueryRouter::setup();
-
-        let mut qr = QueryRouter::new();
-        qr.pool_settings.automatic_sharding_key = Some("data.id".to_string());
-        qr.pool_settings.shards = 3;
-        qr.pool_settings.query_parser_read_write_splitting = true;
-
-        // The parser accepts these, and the server rejects them. Inference
-        // skips them instead of panicking.
-        for sql in [
-            "INSERT OR REPLACE INTO data (id) VALUES (5)",
-            "DELETE data FROM data WHERE id = 5",
+        // Nor does the ON of an inner join choose one, where an outer join
+        // fills that join's side with NULLs.
+        for (sql, shard) in [
+            (
+                "SELECT * FROM t1 LEFT JOIN (data JOIN t2 ON data.id = 5) ON true",
+                0,
+            ),
+            (
+                "SELECT * FROM data JOIN t2 ON data.id = 5 RIGHT JOIN t1 ON true",
+                0,
+            ),
+            (
+                "SELECT * FROM data JOIN t2 ON data.id = 5 FULL JOIN t1 ON true",
+                0,
+            ),
+            (
+                "SELECT * FROM data JOIN t2 ON data.id = 5 LEFT JOIN t1 ON true",
+                2,
+            ),
+            (
+                "SELECT * FROM t1 RIGHT JOIN (data JOIN t2 ON data.id = 6) ON true",
+                0,
+            ),
         ] {
-            assert!(
-                qr.infer(&qr.parse(&simple_query(sql)).unwrap()).is_ok(),
-                "{}",
-                sql
-            );
-            assert_eq!(qr.role(), Some(Role::Primary), "{}", sql);
-            assert_eq!(qr.shard(), None, "{}", sql);
+            assert_eq!(shard_of(sql), Some(shard), "{}", sql);
         }
     }
 
@@ -2959,16 +2904,17 @@ mod test {
             None
         );
 
+        // In SET, `w_id.x` is a field of the column w_id.
         assert_eq!(
             auto_shard_fails(
-                "UPDATE ORDERS o SET o.W_ID = 3 WHERE o.O_ID = 3 AND o.O_D_ID = 3 AND o.W_ID = 5"
+                "UPDATE ORDERS o SET W_ID.x = 3 WHERE o.O_ID = 3 AND o.O_D_ID = 3 AND o.W_ID = 5"
             ),
             None
         );
 
         assert_eq!(
             auto_shard(
-                "UPDATE ORDERS o SET o.O_CARRIER_ID = 3 WHERE o.O_ID = 3 AND o.O_D_ID = 3 AND o.W_ID = 5"
+                "UPDATE ORDERS o SET O_CARRIER_ID = 3 WHERE o.O_ID = 3 AND o.O_D_ID = 3 AND o.W_ID = 5"
             ),
             Some(2)
         );
@@ -3317,33 +3263,16 @@ mod test {
     #[tokio::test]
     async fn test_statements_after_copy_from_stdin_are_checked() {
         let qr = forbidding_secrets();
-        // The server runs the INSERT after the COPY in each of these.
+        // The server runs the INSERT after the COPY in each of these, and so
+        // does the parser: the COPY's data comes in messages of its own.
         for sql in [
             "COPY labels FROM STDIN; INSERT INTO secrets VALUES (1)",
             "COPY labels FROM STDIN;\nINSERT INTO secrets VALUES (1)",
+            "COPY labels FROM STDIN;\r\nINSERT INTO secrets VALUES (1)",
             "COPY labels FROM STDIN; SELECT 1;\nINSERT INTO secrets VALUES (1)",
             "COPY labels FROM STDIN;\n\nINSERT INTO secrets VALUES (1)",
-        ] {
-            // Refused unread, or read and denied: never forwarded unchecked.
-            let message = simple_query(sql);
-            match qr.parse(&message) {
-                Ok(ast) => assert!(
-                    matches!(qr.execute_plugins(&ast).await, Ok(PluginOutput::Deny(_))),
-                    "{:?}",
-                    sql
-                ),
-                Err(_) => assert!(qr.rejects_unparsed(&message), "{:?}", sql),
-            }
-        }
-        // A CRLF ends the line too: refused unread.
-        let message = simple_query("COPY labels FROM STDIN;\r\nINSERT INTO secrets VALUES (1)");
-        assert!(qr.parse(&message).is_err());
-        assert!(qr.rejects_unparsed(&message));
-        // The parser reads SQL again after `\.`, and after a comment across the
-        // line break: read and denied.
-        for sql in [
-            "COPY labels FROM STDIN;\n\\.\nINSERT INTO secrets VALUES (1)",
             "COPY labels FROM STDIN; /*\n*/ INSERT INTO secrets VALUES (1)",
+            "COPY labels FROM STDIN;\nCOPY other FROM STDIN;\nINSERT INTO secrets VALUES (1)",
         ] {
             let ast = qr.parse(&simple_query(sql)).expect(sql);
             assert!(
@@ -3352,22 +3281,10 @@ mod test {
                 sql
             );
         }
-        // Text on a new line is refused whatever it names.
-        for sql in [
-            "COPY labels FROM STDIN;\nSELECT 1",
-            "COPY labels FROM STDIN;\n-- c",
-        ] {
-            assert!(QueryRouter::parse_sql(sql).is_err(), "{:?}", sql);
-        }
-        // Blank text isn't.
-        for sql in [
-            "COPY labels FROM STDIN",
-            "COPY labels FROM STDIN;\n",
-            "COPY labels FROM STDIN;\n\n",
-            "COPY labels FROM STDIN;\n    ",
-        ] {
-            assert!(QueryRouter::parse_sql(sql).is_ok(), "{:?}", sql);
-        }
+        // `\.` ends data, and isn't SQL: refused unread.
+        let message = simple_query("COPY labels FROM STDIN;\n\\.\nINSERT INTO secrets VALUES (1)");
+        assert!(qr.parse(&message).is_err());
+        assert!(qr.rejects_unparsed(&message));
     }
 
     #[tokio::test]
@@ -3393,7 +3310,7 @@ mod test {
             "CREATE FUNCTION f() RETURNS void LANGUAGE sql \
              BEGIN ATOMIC ALTER TABLE p INHERIT secrets; END",
             // Rows inserted into f are read from secrets.
-            "CREATE TABLE f INHERITS (secrets)",
+            "CREATE TABLE f () INHERITS (secrets)",
             "CREATE TABLE f (a int) INHERITS (other, public.\"secrets\")",
             "CREATE UNLOGGED TABLE f () INHERITS (other, public.secrets)",
             "CREATE UNLOGGED TABLE f (a int) INHERITS (secrets); INSERT INTO f VALUES (7)",
@@ -3407,7 +3324,7 @@ mod test {
             "ALTER TABLE p ATTACH PARTITION \"Secrets\" DEFAULT",
             "ALTER TABLE p INHERIT other",
             "CREATE FOREIGN TABLE f (a int) INHERITS (other) SERVER s",
-            "CREATE TABLE f INHERITS (other)",
+            "CREATE TABLE f () INHERITS (other)",
             "CREATE UNLOGGED TABLE f () INHERITS (other)",
             "DROP FOREIGN TABLE other",
         ] {
@@ -3425,9 +3342,10 @@ mod test {
         for (sql, parses) in [
             (nested("f(", ")", 30), true),
             (nested("ROW(", ")", 30), true),
-            (nested("POSITION(", ")", 30), true),
-            // Past the parser's recursion limit: an error, but a quick one.
+            (nested("ARRAY[", "]", 30), true),
+            // Past the depth a tree is read to: an error, but a quick one.
             (nested("ARRAY[", "]", 48), false),
+            (nested("f(", ")", 2_000), false),
         ] {
             let (tx, rx) = mpsc::channel();
             let query = sql.clone();
@@ -3553,17 +3471,20 @@ mod test {
             _context: &PluginContext<'_>,
             _statements: &[Statement],
         ) -> Result<PluginResult, Error> {
-            use sqlparser::ast::{visit_expressions_mut, visit_relations, Expr};
-            use std::ops::ControlFlow;
-
-            let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, "SELECT a").unwrap();
-            let _ = visit_expressions_mut(&mut statements, |expr| {
-                if let Expr::Identifier(ident) = expr {
-                    ident.value = self.0.into();
-                }
-                ControlFlow::<()>::Continue(())
-            });
-            assert!(visit_relations(&statements, |_| ControlFlow::Break(())).is_continue());
+            // A number is printed as it is held.
+            let mut statements = sql::parse("SELECT 1.5").unwrap();
+            let Statement::SelectStmt(select) = &mut statements[0] else {
+                unreachable!()
+            };
+            let Some(Statement::ResTarget(target)) = &mut select.target_list[0].node else {
+                unreachable!()
+            };
+            let Some(Statement::AConst(number)) = &mut target.val.as_mut().unwrap().node else {
+                unreachable!()
+            };
+            number.val = Some(ast::a_const::Val::Fval(ast::Float {
+                fval: self.0.into(),
+            }));
             Ok(PluginOutput::Overwrite(statements).into())
         }
     }
@@ -3587,7 +3508,7 @@ mod test {
             ..Default::default()
         };
         QueryRouter::setup();
-        let ast = Parser::parse_sql(&PostgreSqlDialect {}, "SELECT 1").unwrap();
+        let ast = sql::parse("SELECT 1").unwrap();
         for (smuggled, expected) in [
             // table_access sees the table.
             (
@@ -3615,7 +3536,10 @@ mod test {
                         assert_eq!(error, with_sqlstate(code, message), "{}", smuggled)
                     }
                     (PluginOutput::Overwrite(statements), None) => {
-                        assert_eq!(statements_to_sql(&statements), "SELECT 1 FROM allowed")
+                        assert_eq!(
+                            statements_to_sql(&statements).as_deref(),
+                            Ok("SELECT 1 FROM allowed")
+                        )
                     }
                     (output, _) => panic!("{} (parse: {}): {:?}", smuggled, parse, output),
                 }
@@ -3656,7 +3580,7 @@ mod test {
         };
 
         // This is the Q message the client code sends instead.
-        let rewritten = simple_query(&crate::plugins::statements_to_sql(&statements));
+        let rewritten = simple_query(&crate::plugins::statements_to_sql(&statements).unwrap());
         assert_eq!(rewritten, simple_query("SELECT 2"));
 
         // Other queries are left alone.
@@ -3696,7 +3620,7 @@ mod test {
         // Same steps as the client code: swap the query, keep name and param OIDs.
         let parse: Parse = (&message).try_into().unwrap();
         let rewritten: BytesMut = parse
-            .with_query(crate::plugins::statements_to_sql(&statements))
+            .with_query(crate::plugins::statements_to_sql(&statements).unwrap())
             .try_into()
             .unwrap();
 
@@ -3723,7 +3647,7 @@ mod test {
             let parse: Parse = (&message).try_into().unwrap();
             let parse = match qr.execute_plugins(&ast).await {
                 Ok(PluginOutput::Overwrite(statements)) => {
-                    parse.with_query(crate::plugins::statements_to_sql(&statements))
+                    parse.with_query(crate::plugins::statements_to_sql(&statements).unwrap())
                 }
                 _ => parse,
             };
@@ -3760,7 +3684,7 @@ mod test {
 
         match result.output {
             PluginOutput::Overwrite(ref statements) => assert_eq!(
-                crate::plugins::statements_to_sql(statements),
+                crate::plugins::statements_to_sql(statements).unwrap(),
                 "INSERT INTO t (c, a, b) VALUES ($2, $1, $5), ($3, $4, $6)"
             ),
             ref other => panic!("expected a rewrite, got {:?}", other),
@@ -3800,7 +3724,7 @@ mod test {
     #[test]
     fn test_merge_plugin_result() {
         let mut merged = PluginResult::from(PluginOutput::Allow);
-        let statements = Parser::parse_sql(&PostgreSqlDialect {}, "SELECT 2").unwrap();
+        let statements = sql::parse("SELECT 2").unwrap();
         let overwrite = || Ok(PluginOutput::Overwrite(statements.clone()).into());
 
         assert!(
@@ -3897,8 +3821,8 @@ mod test {
         assert!(!qr.rejects_unparsed(&parse_message("", "RESET ALL", &[])));
     }
 
-    #[test]
-    fn test_unparsed_vacuum_is_rejected_while_a_table_is_gated() {
+    #[tokio::test]
+    async fn test_vacuum_of_every_table_is_refused_while_a_table_is_gated() {
         QueryRouter::setup();
         let mut qr = QueryRouter::new();
         let with_gated = |tables: Vec<String>| {
@@ -3927,13 +3851,24 @@ mod test {
             "/* a */;/* b */VACUUM (FULL)",
             "\x0c;\x0bVACUUM (FULL)",
         ];
+        // The same, in a query the parser can't read.
+        let unread = |query: &str| format!("{}; SELEKT 1", query);
+
         qr.update_pool_settings(&with_gated(vec!["secrets".into()]));
         for query in vacuums {
-            let message = simple_query(query);
+            let ast = qr.parse(&simple_query(query)).expect(query);
+            assert!(
+                matches!(qr.execute_plugins(&ast).await, Ok(PluginOutput::Deny(_))),
+                "{}",
+                query
+            );
+
+            let query = unread(query);
+            let message = simple_query(&query);
             assert!(qr.parse(&message).is_err(), "{}", query);
             assert!(qr.rejects_unparsed(&message), "{}", query);
             assert!(
-                qr.rejects_unparsed(&parse_message("", query, &[])),
+                qr.rejects_unparsed(&parse_message("", &query, &[])),
                 "{}",
                 query
             );
@@ -3946,7 +3881,18 @@ mod test {
 
         qr.update_pool_settings(&with_gated(vec![]));
         for query in vacuums {
-            assert!(!qr.rejects_unparsed(&simple_query(query)), "{}", query);
+            let ast = qr.parse(&simple_query(query)).expect(query);
+            assert_eq!(
+                qr.execute_plugins(&ast).await.unwrap(),
+                PluginOutput::Allow,
+                "{}",
+                query
+            );
+            assert!(
+                !qr.rejects_unparsed(&simple_query(&unread(query))),
+                "{}",
+                query
+            );
         }
     }
 
@@ -3965,21 +3911,28 @@ mod test {
             settings
         };
 
-        // The parser can't read these, and their bodies can name any table.
+        // The body of a DO block is a string that can name any table, so the
+        // block counts as not parsed. So does the body of a function or
+        // procedure in a query the parser can't read.
         let bodies = [
             "DO $$ BEGIN PERFORM 1; END $$",
             "do language plpgsql 'BEGIN PERFORM 1; END'",
             "/* c */ DO $x$ BEGIN PERFORM 1; END $x$",
             "SELECT 1; DO $$ BEGIN PERFORM 1; END $$",
-            "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; END $$",
-            "create or replace procedure p() language sql as 'SELECT 1'",
-            "CREATE OR REPLACE FUNCTION f() RETURNS SETOF record LANGUAGE sql \
+            "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; END $$; SELEKT 1",
+            "create or replace procedure p() language sql as 'SELECT 1'; SELEKT 1",
+            "SELEKT 1; CREATE OR REPLACE FUNCTION f() RETURNS SETOF record LANGUAGE sql \
              AS $$ SELECT 1 $$ ROWS 10",
-            "CREATE FUNCTION f() RETURNS int LANGUAGE sql COST 1 AS $$ SELECT 1 $$",
+            "SELEKT 1; CREATE FUNCTION f() RETURNS int LANGUAGE sql COST 1 AS $$ SELECT 1 $$",
             // Unterminated: the server reads up to the end.
             "DO $$ BEGIN PERFORM 1",
             // Dollar-quote tags are case-sensitive: `$A$` doesn't end `$a$`.
             "SELECT $a$ x $A$ y $a$; DO $$ BEGIN PERFORM 1; END $$; SELECT $A$ z $a$ w $A$",
+            // The server runs what follows a COPY as statements: the COPY's
+            // data comes in messages of its own.
+            "COPY labels FROM STDIN;\nDO $$ BEGIN RAISE NOTICE 'hi'; END $$",
+            "COPY labels FROM STDIN;\r\nDO $$ BEGIN PERFORM 1; END $$",
+            "COPY labels FROM STDIN;\n/*\n\\.\nhello */ DO $$ BEGIN PERFORM 1; END $$",
         ];
         qr.update_pool_settings(&with_gated(vec!["secrets".into()]));
         for query in bodies {
@@ -3997,8 +3950,9 @@ mod test {
             "SELEKT 1; /* DO */ SELEKT 2",
             "SELEKT \"do\" $$ $$",
             "SELEKT 1 -- CREATE FUNCTION",
-            // Text that can't be tokenized only might run one if it has
-            // one of the words.
+            "COPY do_log FROM STDIN;\nSELEKT 'DO $$ $$'",
+            // Text that can't be split into words only might run one if it
+            // has one of the words.
             "SELEKT 'unterminated",
         ] {
             let message = simple_query(query);
@@ -4011,67 +3965,17 @@ mod test {
             assert!(qr.rejects_unparsed(&message), "{}", query);
         }
 
-        // The tokenizer reads the lines after `COPY ... FROM STDIN;` as the
-        // COPY's data; the server runs them as statements.
-        let after_copy = [
-            "COPY labels FROM STDIN;\nDO $$ BEGIN RAISE NOTICE 'hi'; END $$",
-            "COPY labels FROM STDIN;\nCREATE FUNCTION f() RETURNS int LANGUAGE sql \
-             AS $$ SELECT 1 $$",
-            "COPY labels FROM STDIN;\nCREATE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$",
-            "COPY labels FROM STDIN;\r\nDO $$ BEGIN PERFORM 1; END $$",
-            "CREATE TEMP TABLE t (); COPY t FROM STDIN;\nDO $$ BEGIN PERFORM 1; END $$",
-            "COPY labels FROM STDIN;\nCOPY other FROM STDIN;\nDO $$ BEGIN PERFORM 1; END $$",
-            "COPY labels FROM STDIN;\nSELECT 1; COPY other FROM STDIN;\n\
-             DO $$ BEGIN PERFORM 1; END $$",
-            // A statement that starts on the `;` line and goes on in the data.
-            "COPY labels FROM STDIN; CREATE\nFUNCTION f() RETURNS int LANGUAGE sql \
-             AS $$ SELECT 1 $$",
-            "COPY labels FROM STDIN; CREATE OR REPLACE\nPROCEDURE p() LANGUAGE sql \
-             AS $$ SELECT 1 $$",
-            // The server reads the `\.` line as part of the comment.
-            "COPY labels FROM STDIN;\n/*\n\\.\nhello */ DO $$ BEGIN PERFORM 1; END $$",
-        ];
-        // The docs say four nested COPYs are read and five are refused.
-        let deep = "COPY do_log FROM STDIN;\n".repeat(4);
-        let too_deep = "COPY do_log FROM STDIN;\n".repeat(5);
-        for query in after_copy
-            .into_iter()
-            .chain([format!("{too_deep}SELECT 1").as_str()])
-        {
-            let message = simple_query(query);
-            assert!(qr.parse(&message).is_err(), "{:?}", query);
-            assert!(qr.rejects_unparsed(&message), "{:?}", query);
-            assert!(
-                qr.rejects_unparsed(&parse_message("", query, &[])),
-                "{:?}",
-                query
-            );
-        }
-        for query in [
-            "COPY do_log FROM STDIN;\nSELECT 1",
-            "COPY do_log FROM STDIN;\nSELECT 'DO $$ $$'",
-            "COPY do_log FROM STDIN;\nCOPY do_log FROM STDIN;\nSELECT 1",
-            format!("{deep}SELECT 1").as_str(),
-        ] {
-            let message = simple_query(query);
-            assert!(qr.parse(&message).is_err(), "{:?}", query);
-            assert!(!qr.rejects_unparsed(&message), "{:?}", query);
-        }
-
         qr.update_pool_settings(&with_gated(vec![]));
-        for query in bodies.into_iter().chain(after_copy) {
+        for query in bodies {
             assert!(!qr.rejects_unparsed(&simple_query(query)), "{:?}", query);
         }
 
-        // Without plugins_require_parse they're forwarded, even one whose
-        // body names a gated table, like a string body the parser reads:
-        // table access then checks names only.
+        // Without plugins_require_parse they're forwarded: table access then
+        // checks names only.
         let mut settings = with_gated(vec!["secrets".into()]);
         settings.plugins_require_parse = false;
         qr.update_pool_settings(&settings);
-        let names_it = "CREATE FUNCTION f() RETURNS bigint LANGUAGE sql COST 1 \
-                        AS $$ SELECT count(*) FROM secrets $$";
-        for query in bodies.into_iter().chain(after_copy).chain([names_it]) {
+        for query in bodies {
             let message = simple_query(query);
             assert!(qr.parse(&message).is_err(), "{}", query);
             assert!(!qr.rejects_unparsed(&message), "{}", query);
@@ -4215,7 +4119,7 @@ mod test {
         assert!(qr.infer(&ast).is_ok());
         assert_eq!(qr.role(), Some(Role::Primary));
 
-        let table_cache_key = qr.table_mutation_cache_key(Ident::new("some_table"));
+        let table_cache_key = format!("{}.some_table", qr.pool_settings.db);
         let cache = qr.table_mutations_cache();
 
         // Ensure the table mutation cache contains the table with recent write

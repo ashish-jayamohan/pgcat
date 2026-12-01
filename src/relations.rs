@@ -26,19 +26,15 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
-use sqlparser::ast::{
-    CopySource, Delete, Expr, FromTable, Ident, ObjectName, Query, Set, SetExpr, Statement, Table,
-    TableFactor, TableObject, Update, Visit, Visitor,
-};
 
 use crate::identity_label::IdentityState;
+use crate::sql::{self, Statement};
 
 /// Distinct table names one hub labels; later names count as `other`.
 pub const MAX_REGISTRY: usize = 1000;
@@ -54,14 +50,15 @@ pub const MAX_LABEL_CHARS: usize = 64;
 pub const MAX_NAME_BYTES: usize = 2 * MAX_IDENT_BYTES + 2;
 /// Distinct relation keys one statement may name before it is classified unknown.
 pub const MAX_KEYS: usize = 16;
-/// Visible and pending CTE aliases while one statement is classified.
+/// CTE aliases of the queries being read while one statement is classified.
 pub const MAX_ALIASES: usize = 64;
-/// Query scopes, and the depth of the explicit set-operation scan.
+/// Names waiting for the queries around them to end, to tell a CTE's from a
+/// relation's.
+pub const MAX_REFERENCES: usize = 64;
+/// Queries nested in one another, set operations included.
 pub const MAX_SCOPES: usize = 32;
-/// Expression nesting the classifier follows.
-pub const MAX_EXPR_DEPTH: usize = 64;
 /// Classifier scratch budget, in bytes.
-pub const SCRATCH_BUDGET: usize = 16_384;
+pub const SCRATCH_BUDGET: usize = 20_480;
 /// At most one overflow line per hub this often...
 pub const OVERFLOW_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// ...naming at most this many of the names that overflowed since the last one.
@@ -247,43 +244,6 @@ impl KeyBuf {
         }
         push(&mut key, '"');
         Some(key)
-    }
-
-    /// An identifier's label: unquoted ASCII folds to lower case (unquoted
-    /// non-ASCII is refused), `"` quoting is kept as written, other quote
-    /// styles are refused.
-    fn from_ident(ident: &Ident) -> Option<KeyBuf> {
-        match ident.quote_style {
-            None if ident.value.is_ascii() => {
-                let mut folded = [0u8; MAX_IDENT_BYTES];
-                let bytes = ident.value.as_bytes();
-                // Folded, then cut, as PostgreSQL does (ASCII: any byte is a
-                // character boundary).
-                let bytes = &bytes[..bytes.len().min(MAX_IDENT_BYTES)];
-                for (out, byte) in folded.iter_mut().zip(bytes) {
-                    *out = byte.to_ascii_lowercase();
-                }
-                // ASCII folded is still UTF-8.
-                std::str::from_utf8(&folded[..bytes.len()])
-                    .ok()
-                    .and_then(KeyBuf::label)
-            }
-            Some('"') => KeyBuf::label(&ident.value),
-            _ => None,
-        }
-    }
-
-    /// The label of an object name of one or two parts: its table name. The
-    /// schema is checked like the table name, then dropped.
-    fn from_name(name: &ObjectName) -> Option<KeyBuf> {
-        match name.0.as_slice() {
-            [table] => KeyBuf::from_ident(table.as_ident()?),
-            [schema, table] => {
-                KeyBuf::from_ident(schema.as_ident()?)?;
-                KeyBuf::from_ident(table.as_ident()?)
-            }
-            _ => None,
-        }
     }
 
     fn text(&self) -> String {
@@ -920,68 +880,72 @@ pub static GATE: Lazy<Mutex<Gate>> = Lazy::new(|| Mutex::new(Gate::new()));
 // Classifier
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-struct AliasSlot {
+/// An unqualified name a query reads, kept until the queries around it end.
+/// It is a CTE's if one of them has a CTE with the name that the name's place
+/// can see, and a relation's if none has.
+#[derive(Clone, Copy, PartialEq)]
+struct Reference {
     key: KeyBuf,
-    /// Address of the CTE's body query, only compared for equality.
-    body: usize,
-    visible: bool,
+    /// Read by the body of the innermost open query. If not, by one of its
+    /// CTEs, and no CTE before that one has the name: the name is a later
+    /// CTE's, or that CTE's own, only if the WITH is recursive.
+    body: bool,
+}
+
+/// A query being read: a SELECT, INSERT, UPDATE or DELETE, nested or not.
+#[derive(Clone, Copy)]
+struct Scope {
+    /// Where the query's CTE names start in `aliases`, and the names it reads
+    /// in `references`.
+    aliases: usize,
+    references: usize,
+    recursive: bool,
+    /// The CTE being read, by its place in the query's WITH.
+    cte: Option<usize>,
 }
 
 const _: () = assert!(
     MAX_KEYS * std::mem::size_of::<KeyBuf>()
-        + MAX_ALIASES * std::mem::size_of::<AliasSlot>()
-        + MAX_SCOPES * std::mem::size_of::<u16>()
+        + MAX_ALIASES * std::mem::size_of::<KeyBuf>()
+        + MAX_REFERENCES * std::mem::size_of::<Reference>()
+        + MAX_SCOPES * std::mem::size_of::<Scope>()
         + std::mem::size_of::<Classifier>()
         <= SCRATCH_BUDGET
 );
 
-/// Reusable classifier scratch: one per thread, see `classify`.
+/// Reusable classifier scratch: one per thread, see `classify`. Its lists are
+/// allocated once, at their caps.
 pub struct Classifier {
-    keys: Box<[KeyBuf]>,
-    key_len: usize,
-    aliases: Box<[AliasSlot]>,
-    alias_len: usize,
-    frames: Box<[u16]>,
-    frame_len: usize,
+    /// The labels of the statement's relations.
+    keys: Vec<KeyBuf>,
+    aliases: Vec<KeyBuf>,
+    references: Vec<Reference>,
+    scopes: Vec<Scope>,
     failed: bool,
     saw_external: bool,
     flags: u8,
-    pending_target: usize,
-    skip_name: usize,
-    expr_depth: usize,
-}
-
-fn filled<T: Copy>(len: usize, value: T) -> Box<[T]> {
-    let mut items = Vec::with_capacity(len);
-    for _ in 0..len {
-        items.push(value);
-    }
-    items.into_boxed_slice()
+    /// The name being read is the relation a statement writes or creates:
+    /// never a CTE.
+    target: bool,
+    /// It has a schema: never a CTE either.
+    qualified: bool,
+    /// It names a table of the query again (`FOR UPDATE OF t`).
+    repeated: bool,
 }
 
 impl Classifier {
     pub fn new() -> Classifier {
         Classifier {
-            keys: filled(MAX_KEYS, KeyBuf::EMPTY),
-            key_len: 0,
-            aliases: filled(
-                MAX_ALIASES,
-                AliasSlot {
-                    key: KeyBuf::EMPTY,
-                    body: 0,
-                    visible: false,
-                },
-            ),
-            alias_len: 0,
-            frames: filled(MAX_SCOPES, 0u16),
-            frame_len: 0,
+            keys: Vec::with_capacity(MAX_KEYS),
+            aliases: Vec::with_capacity(MAX_ALIASES),
+            references: Vec::with_capacity(MAX_REFERENCES),
+            scopes: Vec::with_capacity(MAX_SCOPES),
             failed: false,
             saw_external: false,
             flags: 0,
-            pending_target: 0,
-            skip_name: 0,
-            expr_depth: 0,
+            target: false,
+            qualified: false,
+            repeated: false,
         }
     }
 
@@ -991,27 +955,223 @@ impl Classifier {
         if !hub.live() {
             return RelationSnap::UNKNOWN;
         }
-        self.key_len = 0;
-        self.alias_len = 0;
-        self.frame_len = 0;
+        match statement {
+            Statement::SelectStmt(_)
+            | Statement::InsertStmt(_)
+            | Statement::UpdateStmt(_)
+            | Statement::DeleteStmt(_)
+            | Statement::CopyStmt(_) => (),
+            // Transaction control, SET and RESET, SHOW, CLOSE, DEALLOCATE and
+            // DISCARD name no relation.
+            Statement::TransactionStmt(_)
+            | Statement::VariableSetStmt(_)
+            | Statement::VariableShowStmt(_)
+            | Statement::ClosePortalStmt(_)
+            | Statement::DeallocateStmt(_)
+            | Statement::DiscardStmt(_) => {
+                return hub.resolve(&[], FLAG_NO_EXPLICIT, Instant::now);
+            }
+            _ => return RelationSnap::UNKNOWN,
+        }
+        self.keys.clear();
+        self.aliases.clear();
+        self.references.clear();
+        self.scopes.clear();
         self.failed = false;
         self.saw_external = false;
         self.flags = 0;
-        self.pending_target = 0;
-        self.skip_name = 0;
-        self.expr_depth = 0;
-        let mut run = Run { scratch: self };
-        let _ = statement.visit(&mut run);
-        let scratch = run.scratch;
-        if scratch.failed || scratch.pending_target != 0 || scratch.skip_name != 0 {
+        sql::walk(statement, self);
+        if self.failed {
             return RelationSnap::UNKNOWN;
         }
-        let flags = if scratch.saw_external {
-            scratch.flags
+        let flags = if self.saw_external {
+            self.flags
         } else {
             FLAG_NO_EXPLICIT
         };
-        hub.resolve(&scratch.keys[..scratch.key_len], flags, Instant::now)
+        hub.resolve(&self.keys, flags, Instant::now)
+    }
+
+    /// Keep a relation's label, once per statement.
+    fn add_relation(&mut self, key: KeyBuf) {
+        self.saw_external = true;
+        if self.keys.contains(&key) {
+            return;
+        }
+        if self.keys.len() == MAX_KEYS {
+            self.failed = true;
+            return;
+        }
+        self.keys.push(key);
+    }
+
+    /// A source of rows that isn't a relation's name: a function's, say.
+    fn opaque(&mut self) {
+        self.saw_external = true;
+        self.flags |= FLAG_UNKNOWN;
+    }
+
+    /// A CTE of the innermost query.
+    fn alias(&mut self, name: &str) {
+        let Some(scope) = self.scopes.last() else {
+            return;
+        };
+        match KeyBuf::label(name) {
+            Some(key)
+                if self.aliases.len() < MAX_ALIASES
+                    && !self.aliases[scope.aliases..].contains(&key) =>
+            {
+                self.aliases.push(key)
+            }
+            _ => self.failed = true,
+        }
+    }
+
+    /// A relation's name, or a CTE's.
+    fn name(&mut self, name: &str) {
+        let Some(key) = KeyBuf::label(name) else {
+            self.failed = true;
+            return;
+        };
+        if self.target || self.qualified {
+            self.add_relation(key);
+        } else {
+            self.refer(key);
+        }
+    }
+
+    /// Keep a name the body of the innermost query reads until the query ends.
+    fn refer(&mut self, key: KeyBuf) {
+        let Some(scope) = self.scopes.last() else {
+            return self.add_relation(key);
+        };
+        let reference = Reference { key, body: true };
+        if self.references[scope.references..].contains(&reference) {
+            return;
+        }
+        if self.references.len() == MAX_REFERENCES {
+            self.failed = true;
+            return;
+        }
+        self.references.push(reference);
+    }
+
+    /// The innermost query ends: a name it read is its own CTE's, or one the
+    /// query around it resolves when it ends in turn, or a relation's.
+    fn close(&mut self) {
+        let Some(scope) = self.scopes.pop() else {
+            return;
+        };
+        let outer = self.scopes.last().copied();
+        // The names kept for the query around take the places of this one's.
+        let mut kept = scope.references;
+        for at in scope.references..self.references.len() {
+            let Reference { key, body } = self.references[at];
+            if (body || scope.recursive) && self.aliases[scope.aliases..].contains(&key) {
+                continue;
+            }
+            let Some(outer) = outer else {
+                self.add_relation(key);
+                continue;
+            };
+            // Read by a CTE of the query around: the CTEs before it are all
+            // known by now, and the name can be one of theirs.
+            let earlier = outer.aliases..outer.aliases + outer.cte.unwrap_or(0);
+            if self.aliases[earlier].contains(&key) {
+                continue;
+            }
+            let reference = Reference {
+                key,
+                body: outer.cte.is_none(),
+            };
+            if !self.references[outer.references..kept].contains(&reference) {
+                self.references[kept] = reference;
+                kept += 1;
+            }
+        }
+        self.references.truncate(kept);
+        self.aliases.truncate(scope.aliases);
+    }
+}
+
+impl sql::Visitor for Classifier {
+    fn enter(&mut self, node: &'static str, parent: &'static str, field: &'static str) {
+        if self.failed {
+            return;
+        }
+        match node {
+            "SelectStmt" | "InsertStmt" | "UpdateStmt" | "DeleteStmt" => {
+                if self.scopes.len() == MAX_SCOPES {
+                    self.failed = true;
+                    return;
+                }
+                self.scopes.push(Scope {
+                    aliases: self.aliases.len(),
+                    references: self.references.len(),
+                    recursive: false,
+                    cte: None,
+                });
+            }
+            "CommonTableExpr" => {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.cte = Some(self.aliases.len() - scope.aliases);
+                }
+            }
+            "RangeVar" => {
+                self.target = matches!(
+                    (parent, field),
+                    (
+                        "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "CopyStmt",
+                        "relation"
+                    ) | ("IntoClause", "rel")
+                );
+                self.repeated = parent == "LockingClause";
+            }
+            "RangeFunction" | "RangeTableFunc" | "JsonTable" => self.opaque(),
+            "MergeStmt" => self.failed = true,
+            _ => (),
+        }
+    }
+
+    fn text(&mut self, node: &'static str, field: &'static str, value: &str) {
+        if self.failed {
+            return;
+        }
+        match (node, field) {
+            ("CommonTableExpr", "ctename") => self.alias(value),
+            // A name of three parts isn't labeled.
+            ("RangeVar", "catalogname") => self.failed = !value.is_empty(),
+            // The schema is checked like the table name, then dropped.
+            ("RangeVar", "schemaname") => {
+                self.qualified = !value.is_empty();
+                self.failed = self.qualified && KeyBuf::label(value).is_none();
+            }
+            ("RangeVar", "relname") if !self.repeated => self.name(value),
+            _ => (),
+        }
+    }
+
+    fn number(&mut self, node: &'static str, field: &'static str, value: i64) {
+        if (node, field) == ("WithClause", "recursive") && value != 0 {
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.recursive = true;
+            }
+        }
+    }
+
+    fn leave(&mut self, node: &'static str) {
+        if self.failed {
+            return;
+        }
+        match node {
+            "SelectStmt" | "InsertStmt" | "UpdateStmt" | "DeleteStmt" => self.close(),
+            "CommonTableExpr" => {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.cte = None;
+                }
+            }
+            _ => (),
+        }
     }
 }
 
@@ -1051,311 +1211,17 @@ pub fn classify(hub: &RelationHub, statement: &Statement) -> RelationSnap {
 /// The address of this thread's scratch, if it has one.
 #[cfg(test)]
 fn thread_scratch() -> Option<usize> {
-    SCRATCH.with(|cell| cell.borrow().as_deref().map(addr))
-}
-
-struct Run<'a> {
-    scratch: &'a mut Classifier,
-}
-
-fn addr<T>(value: &T) -> usize {
-    value as *const T as usize
-}
-
-impl Run<'_> {
-    fn fail(&mut self) -> ControlFlow<()> {
-        self.scratch.failed = true;
-        ControlFlow::Break(())
-    }
-
-    /// A visible CTE with this (unqualified) key.
-    fn cte_visible(&self, key: &KeyBuf) -> bool {
-        let s = &*self.scratch;
-        s.aliases[..s.alias_len]
-            .iter()
-            .rev()
-            .any(|slot| slot.visible && slot.key == *key)
-    }
-
-    /// Keep a relation's label, once per statement.
-    fn add_relation(&mut self, key: &KeyBuf) -> ControlFlow<()> {
-        let s = &mut *self.scratch;
-        s.saw_external = true;
-        if s.keys[..s.key_len].contains(key) {
-            return ControlFlow::Continue(());
-        }
-        if s.key_len == MAX_KEYS {
-            return self.fail();
-        }
-        s.keys[s.key_len] = *key;
-        s.key_len += 1;
-        ControlFlow::Continue(())
-    }
-
-    /// A relation named outside the visitor's callbacks (COPY, SELECT INTO).
-    fn direct(&mut self, name: &ObjectName) -> ControlFlow<()> {
-        match KeyBuf::from_name(name) {
-            Some(key) => self.add_relation(&key),
-            None => self.fail(),
-        }
-    }
-
-    fn opaque(&mut self) {
-        self.scratch.saw_external = true;
-        self.scratch.flags |= FLAG_UNKNOWN;
-    }
-
-    fn set_pending(&mut self, name: &ObjectName) -> ControlFlow<()> {
-        if self.scratch.pending_target != 0 {
-            return self.fail();
-        }
-        self.scratch.pending_target = addr(name);
-        ControlFlow::Continue(())
-    }
-
-    /// Only a TABLE command's names that read the same quoted or not are
-    /// labeled.
-    fn table_command(&mut self, table: &Table) -> ControlFlow<()> {
-        let Some(name) = table.table_name.as_ref().map(|name| name.value.as_str()) else {
-            return self.fail();
-        };
-        if !bare(name)
-            || table
-                .schema_name
-                .as_ref()
-                .is_some_and(|schema| !bare(&schema.value))
-        {
-            return self.fail();
-        }
-        let Some(key) = KeyBuf::label(name) else {
-            return self.fail();
-        };
-        if table.schema_name.is_none() && self.cte_visible(&key) {
-            return ControlFlow::Continue(());
-        }
-        self.add_relation(&key)
-    }
-
-    fn scan_body(&mut self, body: &SetExpr, depth: usize) -> ControlFlow<()> {
-        if depth > MAX_SCOPES {
-            return self.fail();
-        }
-        match body {
-            SetExpr::Select(select) => {
-                if !select.lateral_views.is_empty() {
-                    return self.fail();
-                }
-                if let Some(into) = &select.into {
-                    // PostgreSQL's SELECT INTO has one target, the new table.
-                    return match into.targets.as_slice() {
-                        [Expr::Identifier(name)] => {
-                            self.direct(&ObjectName::from(vec![name.clone()]))
-                        }
-                        [Expr::CompoundIdentifier(name)] => {
-                            self.direct(&ObjectName::from(name.clone()))
-                        }
-                        _ => self.fail(),
-                    };
-                }
-                ControlFlow::Continue(())
-            }
-            SetExpr::SetOperation { left, right, .. } => {
-                self.scan_body(left, depth + 1)?;
-                self.scan_body(right, depth + 1)
-            }
-            SetExpr::Table(table) => self.table_command(table),
-            _ => ControlFlow::Continue(()),
-        }
-    }
-
-    fn dml_target(&mut self, relation: &TableFactor) -> ControlFlow<()> {
-        match relation {
-            TableFactor::Table {
-                name, args: None, ..
-            } => self.set_pending(name),
-            _ => self.fail(),
-        }
-    }
-}
-
-impl Visitor for Run<'_> {
-    type Break = ();
-
-    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
-        match statement {
-            Statement::Query(_) => ControlFlow::Continue(()),
-            Statement::Insert(insert) => match &insert.table {
-                TableObject::TableName(name) => self.set_pending(name),
-                _ => self.fail(),
-            },
-            Statement::Update(Update { table, .. }) => {
-                if !table.joins.is_empty() {
-                    return self.fail();
-                }
-                self.dml_target(&table.relation)
-            }
-            Statement::Delete(Delete { tables, from, .. }) => {
-                let (FromTable::WithFromKeyword(targets) | FromTable::WithoutKeyword(targets)) =
-                    from;
-                if !tables.is_empty() || targets.len() != 1 || !targets[0].joins.is_empty() {
-                    return self.fail();
-                }
-                self.dml_target(&targets[0].relation)
-            }
-            Statement::Copy {
-                source: CopySource::Table { table_name, .. },
-                ..
-            } => self.direct(table_name),
-            Statement::Copy { .. }
-            | Statement::StartTransaction { .. }
-            | Statement::Commit { .. }
-            | Statement::Rollback { .. }
-            | Statement::Savepoint { .. }
-            | Statement::ReleaseSavepoint { .. }
-            | Statement::Close { .. }
-            | Statement::Deallocate { .. }
-            | Statement::Discard { .. }
-            // SET of a variable, ROLE, TIME ZONE or TRANSACTION; not SET NAMES
-            // or SET SESSION AUTHORIZATION.
-            | Statement::Set(
-                Set::SingleAssignment { .. }
-                | Set::ParenthesizedAssignments { .. }
-                | Set::MultipleAssignments { .. }
-                | Set::SetRole { .. }
-                | Set::SetTimeZone { .. }
-                | Set::SetTransaction { .. },
-            )
-            | Statement::ShowVariable { .. } => ControlFlow::Continue(()),
-            _ => self.fail(),
-        }
-    }
-
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        match factor {
-            TableFactor::Table {
-                name,
-                args,
-                with_hints,
-                version,
-                partitions,
-                json_path,
-                sample,
-                index_directives,
-                ..
-            } => {
-                if !with_hints.is_empty()
-                    || version.is_some()
-                    || !partitions.is_empty()
-                    || json_path.is_some()
-                    || sample.is_some()
-                    || !index_directives.is_empty()
-                {
-                    return self.fail();
-                }
-                if args.is_some() {
-                    self.scratch.skip_name = addr(name);
-                    self.opaque();
-                }
-                ControlFlow::Continue(())
-            }
-            TableFactor::Derived { .. } | TableFactor::NestedJoin { .. } => {
-                ControlFlow::Continue(())
-            }
-            TableFactor::TableFunction { .. }
-            | TableFactor::Function { .. }
-            | TableFactor::UNNEST { .. }
-            | TableFactor::JsonTable { .. } => {
-                self.opaque();
-                ControlFlow::Continue(())
-            }
-            _ => self.fail(),
-        }
-    }
-
-    fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<()> {
-        let at = addr(name);
-        if self.scratch.skip_name == at {
-            self.scratch.skip_name = 0;
-            return ControlFlow::Continue(());
-        }
-        let direct = self.scratch.pending_target == at;
-        if direct {
-            self.scratch.pending_target = 0;
-        }
-        let Some(key) = KeyBuf::from_name(name) else {
-            return self.fail();
-        };
-        if !direct && name.0.len() == 1 && self.cte_visible(&key) {
-            return ControlFlow::Continue(());
-        }
-        self.add_relation(&key)
-    }
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        if self.scratch.frame_len == MAX_SCOPES {
-            return self.fail();
-        }
-        let base = self.scratch.alias_len;
-        self.scratch.frames[self.scratch.frame_len] = base as u16;
-        self.scratch.frame_len += 1;
-        if let Some(with) = &query.with {
-            for cte in &with.cte_tables {
-                let key = match KeyBuf::from_ident(&cte.alias.name) {
-                    Some(key) if cte.from.is_none() => key,
-                    _ => return self.fail(),
-                };
-                let s = &mut *self.scratch;
-                if s.alias_len == MAX_ALIASES
-                    || s.aliases[base..s.alias_len]
-                        .iter()
-                        .any(|slot| slot.key.as_bytes() == key.as_bytes())
-                {
-                    return self.fail();
-                }
-                s.aliases[s.alias_len] = AliasSlot {
-                    key,
-                    body: addr(&*cte.query),
-                    visible: with.recursive,
-                };
-                s.alias_len += 1;
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        // The body sees every alias of its own WITH: they are all visible now.
-        self.scan_body(&query.body, 0)?;
-        let s = &mut *self.scratch;
-        s.frame_len -= 1;
-        let base = s.frames[s.frame_len] as usize;
-        s.alias_len = base;
-        let at = addr(query);
-        if let Some(slot) = s.aliases[..base].iter_mut().find(|slot| slot.body == at) {
-            slot.visible = true;
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, _expr: &sqlparser::ast::Expr) -> ControlFlow<()> {
-        self.scratch.expr_depth += 1;
-        if self.scratch.expr_depth > MAX_EXPR_DEPTH {
-            return self.fail();
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_expr(&mut self, _expr: &sqlparser::ast::Expr) -> ControlFlow<()> {
-        self.scratch.expr_depth = self.scratch.expr_depth.saturating_sub(1);
-        ControlFlow::Continue(())
-    }
+    SCRATCH.with(|cell| {
+        let scratch = cell.borrow();
+        scratch
+            .as_deref()
+            .map(|scratch| scratch as *const Classifier as usize)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::dialect::PostgreSqlDialect;
-    use sqlparser::parser::Parser;
     use std::sync::{mpsc, Arc};
 
     const NOEXP: &str = "no_explicit_relation";
@@ -1368,7 +1234,7 @@ mod tests {
     }
 
     fn parse(sql: &str) -> Vec<Statement> {
-        Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+        sql::parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
     }
 
     fn snap_for(hub: &RelationHub, sql: &str) -> RelationSnap {
@@ -1537,12 +1403,12 @@ mod tests {
             ),
             ("table_safe", "(TABLE public.orders)", &["orders"]),
             (
-                "table_quote_loss",
+                "table_quoted_case_kept",
                 "(TABLE \"Sales\".\"Orders\")",
-                &["unknown"],
+                &["\"Orders\""],
             ),
             ("table_quoted", "(TABLE \"public\".\"orders\")", &["orders"]),
-            ("table_upper", "(TABLE Public.Orders)", &["unknown"]),
+            ("table_upper", "(TABLE Public.Orders)", &["orders"]),
             ("table_cte", "WITH x AS (SELECT 1) TABLE x", &[NOEXP]),
             (
                 "table_unqualified",
@@ -1780,90 +1646,76 @@ mod tests {
 
     #[test]
     fn bounded_syntax_fallback() {
-        // Deeply nested SQL needs more stack than a test thread has.
-        std::thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn(bounded_syntax_fallback_body)
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    fn bounded_syntax_fallback_body() {
         let (hub, _gate) = live();
         let unknown_only = |sql: &str| {
             assert_eq!(snap_for(&hub, sql), RelationSnap::UNKNOWN, "{sql}");
         };
-        unknown_only("SELECT * FROM public.straße");
-        unknown_only("SELECT * FROM straße.orders");
         // 65 CTE aliases.
         let ctes: Vec<String> = (0..65).map(|i| format!("c{i} AS (SELECT 1)")).collect();
         unknown_only(&format!("WITH {} SELECT * FROM c0", ctes.join(", ")));
         // Duplicate alias.
         unknown_only("WITH x AS (SELECT 1), x AS (SELECT 2) SELECT * FROM x");
-        // Excess scope depth.
-        let mut sql = "SELECT 1".to_string();
-        for _ in 0..40 {
-            sql = format!("SELECT * FROM ({sql}) s");
-        }
-        let statements = Parser::new(&PostgreSqlDialect {})
-            .with_recursion_limit(500)
-            .try_with_sql(&sql)
-            .unwrap()
-            .parse_statements()
-            .unwrap();
-        assert_eq!(
-            Classifier::new().classify(&hub, &statements[0]),
-            RelationSnap::UNKNOWN
-        );
-        // Excess expression depth.
-        let mut expr = "1".to_string();
-        for _ in 0..70 {
-            expr = format!("({expr} + 1)");
-        }
-        let statements = Parser::new(&PostgreSqlDialect {})
-            .with_recursion_limit(2000)
-            .try_with_sql(&format!("SELECT {expr}"))
-            .unwrap()
-            .parse_statements()
-            .unwrap();
-        assert_eq!(
-            Classifier::new().classify(&hub, &statements[0]),
-            RelationSnap::UNKNOWN
-        );
+        // 65 names waiting on the query around them.
+        let names: Vec<String> = (0..65).map(|i| format!("t{i}")).collect();
+        unknown_only(&format!("SELECT * FROM {}", names.join(", ")));
+        // Excess scope depth: each UNION nests the ones before it.
+        let unions = |n: usize| vec!["SELECT 1 FROM public.orders"; n].join(" UNION ");
+        unknown_only(&unions(MAX_SCOPES + 1));
         // Nothing that failed took a slot.
         assert!(hub.current().2.is_empty());
+        let snap = snap_for(&hub, &unions(MAX_SCOPES));
+        assert_eq!(labels(&hub, snap), vec!["orders"]);
     }
 
     #[test]
-    fn unsupported_table_sources_are_unknown_only() {
+    fn other_table_sources() {
         let (hub, _gate) = live();
-        // A table source with a hint is not supported: exactly unknown.
-        let mut statements = parse("SELECT * FROM public.orders");
-        let Statement::Query(query) = &mut statements[0] else {
-            panic!("query expected");
-        };
-        let SetExpr::Select(select) = &mut *query.body else {
-            panic!("select expected");
-        };
-        let TableFactor::Table { with_hints, .. } = &mut select.from[0].relation else {
-            panic!("table expected");
-        };
-        with_hints.push(sqlparser::ast::Expr::value(sqlparser::ast::Value::Number(
-            "1".into(),
-            false,
-        )));
-        let snap = Classifier::new().classify(&hub, &statements[0]);
-        assert_eq!(snap, RelationSnap::UNKNOWN);
-        // A target that is not a plain table cannot be assigned.
-        let mut statements = parse("DELETE FROM public.orders USING public.items");
-        if let Statement::Delete(delete) = &mut statements[0] {
-            delete.tables = vec![ObjectName::from(vec![Ident::new("x")])];
+        for (sql, want) in [
+            // What a function returns isn't a relation's name.
+            ("SELECT * FROM a, ROWS FROM (f(1), g(2))", &["a", "unknown"][..]),
+            ("SELECT * FROM a, XMLTABLE('/r' PASSING x COLUMNS id int)", &["a", "unknown"]),
+            ("SELECT * FROM a, LATERAL (SELECT * FROM b) s", &["a", "b"]),
+            ("SELECT * FROM a TABLESAMPLE SYSTEM (10)", &["a"]),
+            ("SELECT * FROM ONLY a", &["a"]),
+            // A locked table is one the query already names.
+            ("WITH c AS (SELECT 1) SELECT * FROM a, c FOR UPDATE OF a", &["a"]),
+            ("SELECT * FROM a WHERE id IN (SELECT id FROM b)", &["a", "b"]),
+            ("INSERT INTO a VALUES (1) ON CONFLICT (id) DO UPDATE SET id = (SELECT max(id) FROM b)", &["a", "b"]),
+            ("WITH gone AS (DELETE FROM a RETURNING *) INSERT INTO b SELECT * FROM gone", &["a", "b"]),
+            ("WITH c AS (SELECT 1) SELECT * FROM (SELECT * FROM (SELECT * FROM c) s) t", &[NOEXP]),
+            // A CTE's name reaches the queries inside the CTEs after it.
+            (
+                "WITH a AS (SELECT 1), b AS (SELECT * FROM (SELECT * FROM a) s) SELECT * FROM b",
+                &[NOEXP],
+            ),
+            (
+                "WITH b AS (SELECT * FROM (SELECT * FROM a) s), a AS (SELECT 1) SELECT * FROM b",
+                &["a"],
+            ),
+            (
+                "WITH RECURSIVE b AS (SELECT * FROM (SELECT * FROM a) s), a AS (SELECT 1) \
+                 SELECT * FROM b",
+                &[NOEXP],
+            ),
+            // A CTE of an inner query is not one of the query around it.
+            (
+                "SELECT * FROM (WITH c AS (SELECT 1) SELECT * FROM c) s, c",
+                &["c"],
+            ),
+            (
+                "WITH c AS (SELECT 1) SELECT * FROM c UNION SELECT * FROM d",
+                &["d"],
+            ),
+            // The server may not read these as written: unknown only.
+            ("MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE", &["unknown"]),
+        ] {
+            let snap = snap_for(&hub, sql);
+            assert_eq!(labels(&hub, snap), want, "{sql}");
         }
-        let snap = Classifier::new().classify(&hub, &statements[0]);
-        assert_eq!(snap, RelationSnap::UNKNOWN);
-        let snap = snap_for(&hub, "UPDATE public.orders SET id = 1");
-        assert_eq!(labels(&hub, snap), vec!["orders".to_string()]);
+        // A name the parser read as UTF-8: a server with another encoding can
+        // fold it differently.
+        let snap = snap_for(&hub, "SELECT * FROM public.straße");
+        assert_eq!(labels(&hub, snap), vec!["\"straße\""]);
     }
 
     #[test]
@@ -2426,8 +2278,9 @@ mod tests {
     fn snapshot_and_scratch_sizes() {
         assert_eq!(std::mem::size_of::<RelationSnap>(), 40);
         let total = MAX_KEYS * std::mem::size_of::<KeyBuf>()
-            + MAX_ALIASES * std::mem::size_of::<AliasSlot>()
-            + MAX_SCOPES * std::mem::size_of::<u16>()
+            + MAX_ALIASES * std::mem::size_of::<KeyBuf>()
+            + MAX_REFERENCES * std::mem::size_of::<Reference>()
+            + MAX_SCOPES * std::mem::size_of::<Scope>()
             + std::mem::size_of::<Classifier>();
         assert!(total <= SCRATCH_BUDGET, "{total}");
         // A hub that never counts a name is this, and nothing on the heap

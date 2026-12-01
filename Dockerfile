@@ -1,7 +1,7 @@
 FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS builder
 
 RUN apt-get update && \
-    apt-get install -y build-essential
+    apt-get install -y build-essential libclang-dev
 
 COPY . /app
 WORKDIR /app

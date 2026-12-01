@@ -41,7 +41,6 @@ extern crate once_cell;
 extern crate rustls_pemfile;
 extern crate serde;
 extern crate serde_derive;
-extern crate sqlparser;
 extern crate tokio;
 extern crate tokio_rustls;
 extern crate toml;

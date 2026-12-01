@@ -38,6 +38,7 @@ pub mod runtime;
 pub mod scram;
 pub mod server;
 pub mod sharding;
+pub mod sql;
 pub mod sql_observer;
 pub mod stats;
 #[cfg(test)]

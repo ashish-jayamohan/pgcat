@@ -65,7 +65,6 @@ def logging_pgcat(request):
     )
     try:
         with pytest.MonkeyPatch.context() as environment:
-            environment.setenv("RUST_LOG", "sqlparser::parser=trace")
             environment.setenv("LOG_FORMAT", request.param)
             process.start()
         yield process

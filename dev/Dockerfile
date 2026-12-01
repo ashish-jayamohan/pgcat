@@ -5,7 +5,7 @@ COPY --from=sclevine/yj /bin/yj /bin/yj
 RUN /bin/yj -h
 RUN apt-get update -y \
     && apt-get install -y \
-    llvm-11 psmisc postgresql-contrib postgresql-client \
+    llvm-11 libclang-dev psmisc postgresql-contrib postgresql-client \
     ruby ruby-dev libpq-dev python3 python3-pip lcov curl sudo iproute2 \
     strace ngrep iproute2 dnsutils lsof net-tools telnet
 

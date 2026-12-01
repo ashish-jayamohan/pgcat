@@ -8,7 +8,6 @@ use crate::pool::PoolSettings;
 use crate::query_router::{QueryRouter, Verifying};
 use bytes::{BufMut, BytesMut};
 use serde::Deserialize;
-use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -73,7 +72,7 @@ impl ConfiguredPlugin for Synthetic {
             .generation
             .store(context.plan_generation(), Ordering::SeqCst);
         match (config.answer, statements) {
-            (Some(answer), [statement]) if statement.to_string() == "SELECT 1" => {
+            (Some(answer), [statement]) if is_select_1(statement) => {
                 Ok(PluginOutput::Overwrite(parse(&format!("SELECT {}", answer))).into())
             }
             _ => Ok(PluginOutput::Allow.into()),
@@ -109,7 +108,28 @@ impl ConfiguredPlugin for Synthetic {
 }
 
 fn parse(sql: &str) -> Vec<Statement> {
-    Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap()
+    crate::sql::parse(sql).unwrap()
+}
+
+/// A SELECT from `table` whose WHERE is a column named "": it names the
+/// table, but its SQL can't be parsed.
+fn unparsable(table: &str) -> Vec<Statement> {
+    use crate::sql::ast;
+
+    let mut rewrite = parse(&format!("SELECT 1 FROM {}", table));
+    if let Statement::SelectStmt(select) = &mut rewrite[0] {
+        let name = Statement::String(ast::String::default());
+        let column = Statement::ColumnRef(ast::ColumnRef {
+            fields: vec![ast::Node { node: Some(name) }],
+            location: 0,
+        });
+        select.where_clause = Some(Box::new(ast::Node { node: Some(column) }));
+    }
+    rewrite
+}
+
+fn is_select_1(statement: &Statement) -> bool {
+    crate::sql::to_sql(std::slice::from_ref(statement)).as_deref() == Ok("SELECT 1")
 }
 
 fn registry() -> (PluginRegistry, Arc<Seen>) {
@@ -1667,8 +1687,8 @@ async fn a_configured_plugins_error_in_the_chain_is_counted_for_it() {
 }
 
 /// Refuses another plugin's rewrite that names its table. With `rewrite`, it
-/// rewrites `SELECT 1` itself into a SELECT of no columns from its table,
-/// which prints as SQL sqlparser can't parse.
+/// rewrites `SELECT 1` itself into a SELECT from its table that prints as
+/// SQL that can't be parsed.
 struct Guard;
 
 #[derive(Deserialize)]
@@ -1696,19 +1716,9 @@ impl ConfiguredPlugin for Guard {
         _context: &PluginContext<'_>,
         statements: &[Statement],
     ) -> Result<PluginResult, Error> {
-        use sqlparser::ast::{Expr, Ident, SetExpr};
-
         match statements {
-            [statement] if config.rewrite && statement.to_string() == "SELECT 1" => {
-                // A WHERE without a condition: it names the table, but its
-                // SQL can't be parsed.
-                let mut rewrite = parse(&format!("SELECT 1 FROM {}", config.table));
-                if let Statement::Query(query) = &mut rewrite[0] {
-                    if let SetExpr::Select(select) = query.body.as_mut() {
-                        select.selection = Some(Expr::Identifier(Ident::new("")));
-                    }
-                }
-                Ok(PluginOutput::Overwrite(rewrite).into())
+            [statement] if config.rewrite && is_select_1(statement) => {
+                Ok(PluginOutput::Overwrite(unparsable(&config.table)).into())
             }
             _ => Ok(PluginOutput::Allow.into()),
         }
@@ -1719,19 +1729,19 @@ impl ConfiguredPlugin for Guard {
     }
 
     fn check_rewrite(&self, config: &GuardConfig, sent: &[Statement]) -> Result<(), String> {
-        use sqlparser::ast::visit_relations;
-        use std::ops::ControlFlow;
+        struct Names<'a>(&'a str, bool);
 
-        let named = sent.iter().any(|statement| {
-            let found = visit_relations(statement, |relation| {
-                match relation.to_string() == config.table {
-                    true => ControlFlow::Break(()),
-                    false => ControlFlow::Continue(()),
-                }
-            });
-            found.is_break()
-        });
-        match named {
+        impl crate::sql::Visitor for Names<'_> {
+            fn text(&mut self, node: &'static str, field: &'static str, value: &str) {
+                self.1 |= (node, field) == ("RangeVar", "relname") && value == self.0;
+            }
+        }
+
+        let mut names = Names(&config.table, false);
+        for statement in sent {
+            crate::sql::walk(statement, &mut names);
+        }
+        match names.1 {
             true => Err(crate::messages::with_sqlstate(
                 crate::plugins::PLUGIN_DENIED,
                 "guard: a plugin's rewrite names its table",
@@ -1808,8 +1818,8 @@ async fn a_plugin_that_checks_rewrites_refuses_another_plugins_but_not_its_own()
     match rewritten(&registry, own, false).await {
         PluginOutput::Overwrite(statements) => {
             assert_eq!(
-                statements_to_sql(&statements),
-                "SELECT 1 FROM guarded WHERE "
+                statements_to_sql(&statements).as_deref(),
+                Ok("SELECT 1 FROM guarded WHERE \"\"")
             )
         }
         output => panic!("{:?}", output),
@@ -1827,8 +1837,8 @@ async fn a_rewrite_checked_as_built_isnt_parsed_again() {
     match rewritten(&registry, &format!("{}true", own), true).await {
         PluginOutput::Overwrite(statements) => {
             assert_eq!(
-                statements_to_sql(&statements),
-                "SELECT 1 FROM guarded WHERE "
+                statements_to_sql(&statements).as_deref(),
+                Ok("SELECT 1 FROM guarded WHERE \"\"")
             )
         }
         output => panic!("{:?}", output),

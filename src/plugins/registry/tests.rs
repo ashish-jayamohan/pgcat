@@ -4,7 +4,6 @@ use crate::{
     plugins::{run_hook, PluginOutput, StatementHooks, StatementPlan},
     query_router::QueryRouter,
 };
-use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -37,7 +36,7 @@ impl RegisteredPlugin for CountingPlugin {
 }
 
 fn statement() -> Vec<Statement> {
-    Parser::parse_sql(&PostgreSqlDialect {}, "SELECT 1").unwrap()
+    crate::sql::parse("SELECT 1").unwrap()
 }
 
 #[tokio::test]

@@ -6,10 +6,10 @@ use std::any::Any;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::sql::Statement;
 use async_trait::async_trait;
 use log::error;
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
-use sqlparser::ast::Statement;
 
 use super::PluginRegistry;
 use crate::config::{Plugins, Pool};

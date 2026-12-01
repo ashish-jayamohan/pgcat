@@ -550,6 +550,11 @@ every incoming query to determine if it's a read or a write.
 If it's a read query, we'll direct it to a replica. Otherwise, if it's a write,
 we'll direct it to the primary.
 
+Queries that differ only in their values (`WHERE id = 1`, `WHERE id = 2`) have one shape, and each
+pool remembers where its last 10,000 shapes went, so only the first query of a shape is parsed in
+full. That holds while routing is all that reads the statements: not with plugins, the SQL
+observer, tracing, `automatic_sharding_key` or `db_activity_based_routing`.
+
 ### plugins_require_parse
 ```
 path: pools.<pool_name>.plugins_require_parse
@@ -557,17 +562,19 @@ default: false
 ```
 
 If plugins are configured and this setting is enabled, queries the query parser can't handle
-(syntax it doesn't understand, or longer than `query_parser_max_length`) that might touch a table
+(syntax Postgres 17 doesn't have, longer than `query_parser_max_length`, or nested too deep) that
+might touch a table
 a plugin checks are rejected with an error instead of being forwarded to the server without the
 plugins seeing them. A query might touch such a table if its text names one (in any case), or has
 Unicode escapes (`U&"..."`), which can spell any name. While any table is checked, so might a
 `VACUUM`, which can process every table, a `DO` block, `CREATE FUNCTION` or `CREATE PROCEDURE`,
 whose body is a string that can name any table, or, if its text has one of those words, a query
-that pgcat can't split into tokens or whose inline `COPY ... FROM STDIN` data ends with a `\.` line
-or nests more than four COPYs. Other queries the parser can't handle are forwarded, for the server
-to answer.
-`ONLY` before a table name counts as something the parser can't handle: it reads `FROM ONLY t` as a
-table named `ONLY`.
+that pgcat can't split into tokens. Other queries the parser can't handle are forwarded, for the
+server to answer.
+A `DO` block always counts as something the parser can't handle: its body is a string.
+A query is nested too deep at about 45 operators, joins or calls inside one another (`a + b + ...`
+with 46 terms is one), at about 90 queries in a `UNION`, or with more than 256 `+` or `-` signs in
+a row, even in a string (dashes from a `--` on don't count).
 
 With this setting, or while any process-wide plugin is registered (which makes pgcat require
 parsing on every pool), while table access lists any table, it also refuses a `CREATE FUNCTION` or
