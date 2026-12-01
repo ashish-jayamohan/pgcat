@@ -188,7 +188,15 @@ primary_reads_enabled = true
 # `random`: picks a shard at random
 # `random_healthy`: picks a shard at random favoring shards with the least number of recent errors
 # `shard_<number>`: e.g. shard_0, shard_4, etc. picks a specific shard, everytime
+# `all`: runs a statement that names a sharded table on every shard, and one that names none on a
+#        random shard. Needs `automatic_sharding_key` and `prepared_statements_cache_size`.
+#        See `default_shard` in CONFIG.md for what runs on every shard, and how.
 # default_shard = "shard_0"
+
+# With `default_shard = "all"` and a pgcat built with the `datafusion` feature: the most memory, in
+# bytes, for one statement that pgcat runs itself on the rows of every shard. One that takes more
+# fails. A row of a COPY that pgcat splits is no longer than this either.
+# scatter_memory_limit = 67108864
 
 # So what if you wanted to implement a different hashing function,
 # or you've already built one and you want this pooler to use it?

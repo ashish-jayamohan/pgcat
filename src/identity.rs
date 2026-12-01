@@ -388,25 +388,25 @@ impl TenantGuard {
     }
 }
 
+/// Whether a client's encoding is UTF8, where a byte of ASCII is always that
+/// character. In SJIS, for one, a character's second byte can be a backslash.
+pub fn utf8_client(parameters: &ServerParameters) -> bool {
+    let encoding = parameters.get("client_encoding").unwrap_or_default();
+    // Postgres ignores case and punctuation in encoding names: `utf-8` is UTF8.
+    let letters = encoding.chars().filter(char::is_ascii_alphanumeric);
+    let encoding: String = letters.collect();
+    encoding.eq_ignore_ascii_case("utf8") || encoding.eq_ignore_ascii_case("unicode")
+}
+
 /// Why a `TenantGuard` can't check the queries of a client with these session
 /// parameters, if it can't: see `LEXER_PARAMETERS`.
 pub fn unreadable_session(parameters: &ServerParameters) -> Option<String> {
-    let value = |name| {
-        parameters
-            .get(name)
-            .unwrap_or_default()
-            .trim_matches('\'')
-            .to_ascii_lowercase()
-    };
-
-    // Postgres ignores case and punctuation in encoding names: `utf-8` is UTF8.
-    let encoding: String = value("client_encoding")
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect();
-
-    let readable =
-        value("standard_conforming_strings") == "on" && matches!(&*encoding, "utf8" | "unicode");
+    let conforming = parameters
+        .get("standard_conforming_strings")
+        .unwrap_or_default()
+        .trim_matches('\'')
+        .eq_ignore_ascii_case("on");
+    let readable = conforming && utf8_client(parameters);
 
     (!readable).then(|| {
         "pools with identity_tenant_parameter need standard_conforming_strings on and \

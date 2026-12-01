@@ -87,6 +87,17 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "trace",
 ] }
 opentelemetry-http = { version = "0.33", default-features = false }
+# Runs the statements that need the rows of every shard together
+# (src/scatter/local.rs). Only with the `datafusion` feature.
+datafusion = { version = "=56.0.0", optional = true, default-features = false, features = [
+    "sql",
+    "datetime_expressions",
+    "math_expressions",
+    "regex_expressions",
+    "string_expressions",
+    "unicode_expressions",
+    "recursive_protection",
+] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 jemallocator = "0.5.0"
@@ -110,3 +121,6 @@ required-features = ["test-plugins"]
 # Compiles in `plugins::testing`, a plugin used by the integration tests to
 # exercise the plugin hooks. Never enable it in production builds.
 test-plugins = []
+# Compiles in DataFusion, which answers the statements for every shard that
+# the shards' replies don't add up to: joins, GROUP BY, ORDER BY, windows.
+datafusion = ["dep:datafusion"]

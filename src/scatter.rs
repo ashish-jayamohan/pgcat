@@ -1,19 +1,59 @@
 //! Statements that no one shard can answer. Every shard runs such a
-//! statement, and pgcat merges their replies into one.
+//! SELECT, or each shard its rows of an INSERT or of a COPY, and pgcat
+//! merges their replies into one.
 //!
 //! `plan` says how, for a statement the query router found no shard for,
-//! and a `Gather` does the merging.
+//! and a `Gather` does the merging. A reply the shards' don't add up to is
+//! `Local`'s, with the `datafusion` feature.
 
+mod copy;
 mod gather;
+#[cfg(feature = "datafusion")]
+mod local;
 
+/// Without DataFusion, pgcat answers no statement itself.
+#[cfg(not(feature = "datafusion"))]
+mod local {
+    use std::sync::Arc;
+
+    use bytes::BytesMut;
+
+    use crate::schema::Schema;
+
+    pub enum Local {}
+
+    impl Local {
+        pub fn new(_: &str, _: Arc<Schema>, _: usize, _: usize) -> Option<Local> {
+            None
+        }
+
+        pub async fn ask(&mut self) -> Vec<(usize, String)> {
+            match *self {}
+        }
+
+        pub fn read(&mut self, _: &[u8]) -> Result<(), String> {
+            match *self {}
+        }
+
+        pub async fn rows(&mut self) -> Result<Option<(BytesMut, u64)>, String> {
+            match *self {}
+        }
+    }
+}
+
+pub use copy::Rows;
 pub use gather::Gather;
+pub use local::Local;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::query_router::writes;
 use crate::schema::Schema;
 use crate::sql::{self, ast, Statement};
 
-/// How the shards' replies to a SELECT become one reply.
-#[derive(Debug, PartialEq)]
+/// How the shards' replies to a statement become one reply.
+#[derive(Debug, PartialEq, Clone)]
 pub enum Plan {
     /// The reply is the shards' rows, up to `limit` of them: `u64::MAX`
     /// without a LIMIT.
@@ -27,6 +67,16 @@ pub enum Plan {
     /// all shards together, as a join, a GROUP BY or an ORDER BY does:
     /// DataFusion reads them and runs the statement.
     DataFusion,
+
+    /// Each shard is sent this INSERT with the rows of its sharding keys
+    /// (`QueryRouter::split`). The reply is the shards' rows, if it returns
+    /// any, and how many rows they inserted together.
+    Insert(Arc<ast::InsertStmt>),
+
+    /// Every shard runs this COPY, and is sent the rows of its sharding
+    /// keys in the client's data (`QueryRouter::copy_rows`). The reply says
+    /// how many rows they copied together.
+    Copy(Arc<ast::CopyStmt>),
 }
 
 /// An aggregate whose value over all shards follows from its value on each.
@@ -64,8 +114,40 @@ pub fn plan(statement: &Statement, schema: &Schema) -> Result<Option<Plan>, &'st
             };
             Ok(Some(merged.unwrap_or(Plan::DataFusion)))
         }
-        _ => Err("only a SELECT that writes nothing can run on every shard"),
+        // Its rows are the sharded table's, and it reads no other.
+        Statement::InsertStmt(insert)
+            if tables.sharded == 1 && insert.with_clause.is_none() && sharded(insert, schema) =>
+        {
+            Ok(Some(Plan::Insert(Arc::new((**insert).clone()))))
+        }
+        Statement::CopyStmt(copy) if tables.sharded == 1 && copy.is_from => {
+            Ok(Some(Plan::Copy(Arc::new((**copy).clone()))))
+        }
+        _ => Err("only a SELECT that writes nothing, an INSERT of rows, or a COPY of rows from the client, can run on several shards"),
     }
+}
+
+/// The numbers of the placeholders (`$1`) a statement has.
+pub fn placeholders(statement: &Statement) -> BTreeSet<i64> {
+    struct Placeholders(BTreeSet<i64>);
+
+    impl sql::Visitor for Placeholders {
+        fn number(&mut self, node: &'static str, field: &'static str, value: i64) {
+            if (node, field) == ("ParamRef", "number") {
+                self.0.insert(value);
+            }
+        }
+    }
+
+    let mut placeholders = Placeholders(BTreeSet::new());
+    sql::walk(statement, &mut placeholders);
+    placeholders.0
+}
+
+/// Whether an INSERT's table is sharded.
+fn sharded(insert: &ast::InsertStmt, schema: &Schema) -> bool {
+    let table = insert.relation.as_ref();
+    table.and_then(|table| schema.is_sharded(&table.schemaname, &table.relname)) == Some(true)
 }
 
 /// The tables a walk names.
@@ -355,16 +437,50 @@ mod tests {
     }
 
     #[test]
+    fn an_insert_into_a_sharded_table_is_split() {
+        for sql in [
+            "INSERT INTO orders (id) VALUES (1), (2)",
+            "INSERT INTO public.orders (id, total) VALUES ($1, $2), ($3, $4) RETURNING id",
+            "INSERT INTO orders (id) VALUES (1) ON CONFLICT DO NOTHING",
+            "INSERT INTO orders (id, country) VALUES (1, (SELECT id FROM countries LIMIT 1))",
+        ] {
+            let Statement::InsertStmt(insert) = &sql::parse(sql).unwrap()[0] else {
+                panic!("{sql}");
+            };
+            let split = Plan::Insert(Arc::new((**insert).clone()));
+            assert_eq!(plan_of(sql), Ok(Some(split)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_copy_into_a_sharded_table_is_split() {
+        for sql in [
+            "COPY orders FROM STDIN",
+            "COPY public.orders (id, total) FROM STDIN (FORMAT csv)",
+            "COPY orders (id) FROM STDIN WHERE id > 5",
+        ] {
+            let Statement::CopyStmt(copy) = &sql::parse(sql).unwrap()[0] else {
+                panic!("{sql}");
+            };
+            let split = Plan::Copy(Arc::new((**copy).clone()));
+            assert_eq!(plan_of(sql), Ok(Some(split)), "{sql}");
+        }
+        assert_eq!(plan_of("COPY countries FROM STDIN"), Ok(None));
+    }
+
+    #[test]
     fn only_a_select_that_writes_nothing_runs_on_every_shard() {
         for sql in [
             "UPDATE orders SET total = 0",
             "DELETE FROM orders",
-            "INSERT INTO orders VALUES (1), (2)",
+            "INSERT INTO orders (id) SELECT order_id FROM order_items",
+            "INSERT INTO orders (id) VALUES ((SELECT max(id) FROM orders))",
             "INSERT INTO countries SELECT country FROM orders",
             "TRUNCATE orders",
             "ALTER TABLE orders ADD COLUMN note text",
             "EXPLAIN SELECT * FROM orders",
-            "COPY orders FROM STDIN",
+            "COPY orders TO STDOUT",
+            "COPY (SELECT * FROM orders) TO STDOUT",
             "SELECT * FROM orders FOR UPDATE",
             "SELECT * INTO backup FROM orders",
             "WITH gone AS (DELETE FROM orders RETURNING *) SELECT * FROM gone",

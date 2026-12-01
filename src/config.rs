@@ -690,6 +690,12 @@ pub struct Pool {
     #[serde(default = "Pool::default_plugin_response_batch_bytes")]
     pub plugin_response_batch_bytes: usize,
 
+    /// The most bytes a statement for several shards may hold in pgcat: the
+    /// rows read from the shards and what's computed from them, or a row of
+    /// a COPY. A statement that needs more fails.
+    #[serde(default = "Pool::default_scatter_memory_limit")]
+    pub scatter_memory_limit: usize,
+
     /// Count the SQL statements clients send, as Prometheus metrics.
     #[serde(default)] // False
     pub sql_observer_enabled: bool,
@@ -811,6 +817,11 @@ impl Pool {
         1024 * 1024
     }
 
+    pub fn default_scatter_memory_limit() -> usize {
+        // 64 MB
+        64 * 1024 * 1024
+    }
+
     /// `global_plugins` is the config's `[plugins]`, which a pool without its own runs.
     pub fn validate(&mut self, global_plugins: Option<&Plugins>) -> Result<(), Error> {
         self.validate_with_plugins(global_plugins, &registry::process_plugins())
@@ -917,11 +928,26 @@ impl Pool {
             None => None,
         };
 
-        if let DefaultShard::Shard(shard_number) = self.default_shard {
-            if shard_number >= self.shards.len() {
+        match self.default_shard {
+            DefaultShard::Shard(shard_number) if shard_number >= self.shards.len() => {
                 error!("Invalid shard {:?}", shard_number);
                 return Err(Error::BadConfig);
             }
+            // The sharding key says which statements one shard can answer.
+            // Activity routing skips reading it for some. The cache prepares
+            // a statement on the server of whichever shard its Bind goes to.
+            DefaultShard::All
+                if self.automatic_sharding_key.is_none()
+                    || !self.query_parser_read_write_splitting
+                    || self.db_activity_based_routing
+                    || self.prepared_statements_cache_size == 0 =>
+            {
+                error!(
+                    "default_shard = \"all\" needs automatic_sharding_key, query_parser_read_write_splitting and prepared_statements_cache_size, without db_activity_based_routing"
+                );
+                return Err(Error::BadConfig);
+            }
+            _ => (),
         }
 
         for user in self.users.values() {
@@ -993,6 +1019,7 @@ impl Default for Pool {
             shard_by_tenant: false,
             plugin_response_batch_rows: Self::default_plugin_response_batch_rows(),
             plugin_response_batch_bytes: Self::default_plugin_response_batch_bytes(),
+            scatter_memory_limit: Self::default_scatter_memory_limit(),
             sql_observer_enabled: false,
             sql_observer_clients: Vec::new(),
             plugins: None,
@@ -1015,6 +1042,9 @@ pub enum DefaultShard {
     Shard(usize),
     Random,
     RandomHealthy,
+    /// Every shard, for a statement that reads a sharded table (`scatter`);
+    /// any shard, for one that names none.
+    All,
 }
 impl Default for DefaultShard {
     fn default() -> Self {
@@ -1029,6 +1059,7 @@ impl serde::Serialize for DefaultShard {
             }
             DefaultShard::Random => serializer.serialize_str("random"),
             DefaultShard::RandomHealthy => serializer.serialize_str("random_healthy"),
+            DefaultShard::All => serializer.serialize_str("all"),
         }
     }
 }
@@ -1046,6 +1077,7 @@ impl<'de> serde::Deserialize<'de> for DefaultShard {
         match s.as_str() {
             "random" => Ok(DefaultShard::Random),
             "random_healthy" => Ok(DefaultShard::RandomHealthy),
+            "all" => Ok(DefaultShard::All),
             _ => Err(serde::de::Error::custom(
                 "invalid value for no_shard_specified_behavior",
             )),
@@ -2329,6 +2361,42 @@ mod test {
 
         assert_eq!(random, DefaultShard::Random);
         assert_eq!(random_healthy, DefaultShard::RandomHealthy);
+    }
+
+    #[test]
+    fn test_default_shard_all() {
+        #[derive(Serialize, Deserialize)]
+        struct Setting {
+            default_shard: DefaultShard,
+        }
+        let setting: Setting = toml::from_str("default_shard = \"all\"").unwrap();
+        assert_eq!(setting.default_shard, DefaultShard::All);
+        assert_eq!(
+            toml::to_string(&setting).unwrap().trim(),
+            "default_shard = \"all\""
+        );
+
+        // Every shard needs the key that says what one shard can answer.
+        let mut pool = Pool {
+            default_shard: DefaultShard::All,
+            query_parser_enabled: true,
+            query_parser_read_write_splitting: true,
+            automatic_sharding_key: Some("data.id".into()),
+            prepared_statements_cache_size: 100,
+            ..Pool::default()
+        };
+        assert!(pool.validate(None).is_ok());
+        pool.db_activity_based_routing = true;
+        assert!(pool.validate(None).is_err());
+        pool.db_activity_based_routing = false;
+        pool.prepared_statements_cache_size = 0;
+        assert!(pool.validate(None).is_err());
+        pool.prepared_statements_cache_size = 100;
+        pool.automatic_sharding_key = None;
+        assert!(pool.validate(None).is_err());
+        pool.automatic_sharding_key = Some("data.id".into());
+        pool.query_parser_read_write_splitting = false;
+        assert!(pool.validate(None).is_err());
     }
 
     // ==================== Shard Tests ====================

@@ -1,24 +1,28 @@
 //! The one reply to a statement that every shard replied to.
 
 use std::cmp::Ordering;
+use std::mem;
 use std::ops::Add;
 use std::str::FromStr;
 
 use bytes::{BufMut, Bytes, BytesMut};
 
-use super::{Aggregate, Plan};
+use super::{Aggregate, Local, Plan};
 use crate::codec::{
     convert, float_text, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID,
 };
 use crate::errors::Error;
 use crate::messages::{
-    column_formats, command_complete, error_message, split_messages, with_sqlstate, DataRow,
-    RowDescription,
+    column_formats, command_complete, error_message, simple_query, split_messages, with_sqlstate,
+    DataRow, RowDescription,
 };
 use crate::plugins::{OUT_OF_RANGE, PROTOCOL_VIOLATION, UNSUPPORTED};
 
+const PORTAL_SUSPENDED: &[u8] = b"s\0\0\0\x04";
+
 /// Merges the shards' replies to a statement, read one shard after another,
 /// into the reply of one server.
+#[derive(Default)]
 pub struct Gather {
     /// The most of the shards' rows the client gets.
     limit: u64,
@@ -28,10 +32,25 @@ pub struct Gather {
     /// Whether the reply being read is the first shard's. What isn't a row
     /// reaches the client from it alone, as every shard says the same.
     first: bool,
+    /// Whether the client asked for the description of the rows. A plan that
+    /// combines asks each shard for it, whether the client did or not.
+    described: bool,
     /// Whether the client was sent an error, which is the last it gets.
     failed: bool,
     /// How many rows the client was sent.
     rows: u64,
+    /// How many rows the client's Execute fetches at most. With that many
+    /// sent, the portal isn't complete but suspended. `u64::MAX` is all.
+    fetch: u64,
+    /// What the shards did with their rows, if they each wrote their rows
+    /// of an INSERT or a COPY, and how many rows that is so far.
+    written: Option<(&'static str, u64)>,
+    /// Whether the reply being read may begin with the ParseComplete of a
+    /// shard's part of an INSERT, which pgcat parsed, not the client.
+    parsed_part: bool,
+    /// What answers the statement in pgcat, if the shards' replies don't
+    /// add up to its answer: they say the rows it asks them for.
+    local: Option<Local>,
 }
 
 /// A column of aggregates: a value from each shard, combined into one.
@@ -47,12 +66,15 @@ struct Column {
 
 impl Gather {
     /// `None` if the plan isn't to merge replies. `formats` are the result
-    /// formats of the statement's Bind: none for a simple query.
-    pub fn new(plan: Plan, formats: &[i16]) -> Option<Gather> {
-        let (limit, aggregates) = match plan {
-            Plan::Append { limit } => (limit, vec![]),
+    /// formats of the statement's Bind: none for a simple query, which is
+    /// always `described`.
+    pub fn new(plan: Plan, formats: &[i16], described: bool) -> Option<Gather> {
+        let (limit, aggregates, written) = match plan {
+            Plan::Append { limit } => (limit, vec![], None),
             // The client gets none of the shards' rows.
-            Plan::Combine(aggregates) => (0, aggregates),
+            Plan::Combine(aggregates) => (0, aggregates, None),
+            Plan::Insert(_) => (u64::MAX, vec![], Some(("INSERT 0", 0))),
+            Plan::Copy(_) => (u64::MAX, vec![], Some(("COPY", 0))),
             Plan::DataFusion => return None,
         };
         let formats = column_formats(formats, aggregates.len());
@@ -67,9 +89,84 @@ impl Gather {
             limit,
             columns: aggregates.into_iter().zip(formats).map(column).collect(),
             first: true,
-            failed: false,
-            rows: 0,
+            described,
+            fetch: u64::MAX,
+            written,
+            parsed_part: written.is_some(),
+            ..Default::default()
         })
+    }
+
+    /// The reply to a statement that `local` answers. Of the shards'
+    /// replies, the client gets nothing but an error: none is the `first`.
+    pub fn local(local: Local) -> Gather {
+        Gather {
+            fetch: u64::MAX,
+            local: Some(local),
+            ..Default::default()
+        }
+    }
+
+    /// The client's Execute fetches `rows` at most. As to the server, none
+    /// is all.
+    pub fn fetching(mut self, rows: i32) -> Gather {
+        if rows > 0 {
+            self.fetch = rows.unsigned_abs().into();
+            self.limit = self.limit.min(self.fetch);
+        }
+        self
+    }
+
+    /// Whether the client has all it gets of the shards' replies: no shard
+    /// is left to ask. Only rows that append end before the last shard.
+    pub fn done(&self) -> bool {
+        let appends = !self.writes() && self.columns.is_empty() && self.local.is_none();
+        self.failed || appends && self.rows >= self.limit
+    }
+
+    /// Whether the shards write: their rows of an INSERT or a COPY.
+    pub fn writes(&self) -> bool {
+        self.written.is_some()
+    }
+
+    /// Whether the client was sent an error.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// The client was sent an error that isn't a shard's.
+    pub fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    /// The queries to send next, each to its shard, for a statement that
+    /// is answered in pgcat. None once the shards' replies say every row
+    /// it reads, or the statement failed.
+    pub async fn ask(&mut self) -> Vec<(usize, BytesMut)> {
+        let Some(local) = self.local.as_mut().filter(|_| !self.failed) else {
+            return vec![];
+        };
+        let asked = local.ask().await.into_iter();
+        asked
+            .map(|(shard, sql)| (shard, simple_query(&sql)))
+            .collect()
+    }
+
+    /// The next rows of an answer made in pgcat, or the error that ends
+    /// it. `None` after the last, and for a reply made of the shards'.
+    pub async fn rows(&mut self) -> Option<BytesMut> {
+        let local = self.local.as_mut().filter(|_| !self.failed)?;
+        match local.rows().await {
+            Ok(rows) => {
+                let (rows, count) = rows?;
+                self.rows += count;
+                Some(rows)
+            }
+            Err(why) => {
+                self.failed = true;
+                Some(error_message(&why))
+            }
+        }
     }
 
     /// What the client gets of `messages`: whole messages of a shard's reply,
@@ -84,9 +181,11 @@ impl Gather {
             let sent = match message[0] {
                 b'Z' => {
                     self.first = false;
+                    self.parsed_part = self.writes();
                     false
                 }
                 _ if self.failed => false,
+                b'1' if mem::take(&mut self.parsed_part) => false,
                 b'E' => {
                     self.failed = true;
                     true
@@ -96,8 +195,17 @@ impl Gather {
                     self.rows += u64::from(sent);
                     sent
                 }
-                // `end` says how many rows there are.
-                b'C' => false,
+                // `end` says how many rows there are, or that there may be more.
+                b'C' | b's' => {
+                    if let Some((_, rows)) = &mut self.written {
+                        *rows += rows_of(&message);
+                    }
+                    false
+                }
+                // The client is asked for a COPY's data once every shard
+                // waits for it.
+                b'G' => false,
+                b'T' => self.first && self.described,
                 _ => self.first,
             };
             if sent {
@@ -123,13 +231,20 @@ impl Gather {
             }));
             1
         };
-        end.put(command_complete(&format!("SELECT {rows}")));
+        end.put(match (rows == self.fetch, self.written) {
+            (true, _) => BytesMut::from(PORTAL_SUSPENDED),
+            (false, Some((wrote, rows))) => command_complete(&format!("{wrote} {rows}")),
+            (false, None) => command_complete(&format!("SELECT {rows}")),
+        });
         end
     }
 
     /// Counts in what a message of a shard says of the columns to combine:
     /// their types, or their values. `Err` is why they don't combine.
     fn combine(&mut self, message: &[u8]) -> Result<(), String> {
+        if let Some(local) = &mut self.local {
+            return local.read(message);
+        }
         if self.columns.is_empty() {
             return Ok(());
         }
@@ -167,6 +282,14 @@ impl Gather {
         }
         Ok(())
     }
+}
+
+/// How many rows a CommandComplete says a command touched: 5 for
+/// `INSERT 0 5`, and none for one that doesn't say, like `BEGIN`.
+fn rows_of(command_complete: &[u8]) -> u64 {
+    let tag = String::from_utf8_lossy(&command_complete[5..]);
+    let rows = tag.trim_end_matches('\0').rsplit(' ').next();
+    rows.and_then(|rows| rows.parse().ok()).unwrap_or(0)
 }
 
 impl Column {
@@ -263,7 +386,7 @@ fn decimal_text(units: i128, decimals: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::{ready_for_query, FieldDescription};
+    use crate::messages::{bind_complete, parse_complete, ready_for_query, FieldDescription};
 
     const TIMESTAMP_OID: i32 = 1114;
 
@@ -319,16 +442,20 @@ mod tests {
         ]
     }
 
-    /// The reply to the shards' replies, each message of it in text: its
-    /// code, and what a row, a CommandComplete or an error says.
+    /// The reply to the shards' replies, as `said`.
     fn gather(plan: Plan, formats: &[i16], shards: &[Vec<BytesMut>]) -> Vec<String> {
-        let mut gather = Gather::new(plan, formats).unwrap();
+        let mut gather = Gather::new(plan, formats, true).unwrap();
         let mut reply = BytesMut::new();
         for shard in shards {
             reply.put(gather.reply(&shard.concat()).unwrap());
         }
         reply.put(gather.end());
+        said(&reply)
+    }
 
+    /// Each message of a reply in text: its code, and what a row, a
+    /// CommandComplete or an error says.
+    fn said(reply: &[u8]) -> Vec<String> {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
         let said = |message: &BytesMut| match message[0] {
             b'D' => {
@@ -348,7 +475,7 @@ mod tests {
                 .unwrap(),
             _ => String::new(),
         };
-        split_messages(&reply)
+        split_messages(reply)
             .unwrap()
             .iter()
             .map(|message| format!("{} {}", message[0] as char, said(message)))
@@ -375,6 +502,53 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_each_shard_inserted_add_up() {
+        let insert = || Plan::Insert(Default::default());
+        // A shard's reply to its rows: to pgcat's Parse, the client's Parse,
+        // which pgcat answers, Bind and Execute.
+        let shard = |rows: &[&str], end: BytesMut| {
+            let rows = rows.iter().map(|value| row([Some(value.as_bytes())]));
+            let begin = [parse_complete(), parse_complete(), bind_complete()];
+            let end = [end, ready_for_query(false)];
+            begin.into_iter().chain(rows).chain(end).collect::<Vec<_>>()
+        };
+        let inserted = |rows| command_complete(&format!("INSERT 0 {rows}"));
+        let reply = |fetch, shards: &[Vec<BytesMut>]| {
+            let mut gather = Gather::new(insert(), &[], false).unwrap().fetching(fetch);
+            let mut reply = BytesMut::new();
+            for shard in shards {
+                assert!(!gather.done());
+                reply.put(gather.reply(&shard.concat()).unwrap());
+            }
+            reply.put(gather.end());
+            let messages = split_messages(&reply).unwrap();
+            let codes: String = messages.iter().map(|message| message[0] as char).collect();
+            let end = messages.last().unwrap();
+            (codes, String::from_utf8_lossy(&end[5..]).to_string())
+        };
+
+        let shards = [shard(&[], inserted(2)), shard(&[], inserted(3))];
+        assert_eq!(reply(0, &shards), ("12C".into(), "INSERT 0 5\0".into()));
+        // With RETURNING, of which the Execute may fetch a part: each shard
+        // inserted all its rows, and stopped there too.
+        let shards = [shard(&["1", "2"], inserted(2)), shard(&["3"], inserted(1))];
+        assert_eq!(reply(0, &shards), ("12DDDC".into(), "INSERT 0 3\0".into()));
+        assert_eq!(reply(5, &shards), ("12DDDC".into(), "INSERT 0 3\0".into()));
+        let shards = [
+            shard(&["1", "2"], PORTAL_SUSPENDED.into()),
+            shard(&["3"], inserted(1)),
+        ];
+        assert_eq!(reply(2, &shards), ("12DDs".into(), String::new()));
+
+        // A shard that fails ends it.
+        let mut gather = Gather::new(insert(), &[], false).unwrap();
+        gather.reply(&shards[1].concat()).unwrap();
+        gather.reply(&failure("23505").concat()).unwrap();
+        assert!(gather.failed() && gather.done());
+        assert!(gather.end().is_empty());
+    }
+
+    #[test]
     fn rows_stop_at_the_limit() {
         let shards = [
             shard(&[INT4_OID], &["1", "2"]),
@@ -387,6 +561,50 @@ mod tests {
             (9, &["T ", "D 1", "D 2", "D 3", "D 4", "C SELECT 4"]),
         ] {
             assert_eq!(gather(Plan::Append { limit }, &[], &shards), reply);
+        }
+    }
+
+    #[test]
+    fn rows_stop_where_the_execute_does() {
+        // Every shard stops there too, with rows left or not.
+        let shard = |rows: &[&str]| {
+            let mut shard = shard(&[INT4_OID], rows);
+            let end = shard.len() - 2;
+            shard[end] = PORTAL_SUSPENDED.into();
+            shard
+        };
+        let reply = |plan, fetch, shards: &[Vec<BytesMut>]| {
+            let mut gather = Gather::new(plan, &[], true).unwrap().fetching(fetch);
+            let mut reply = BytesMut::new();
+            for shard in shards {
+                reply.put(gather.reply(&shard.concat()).unwrap());
+            }
+            (gather.done(), reply, gather.end())
+        };
+        let rows = [shard(&["1", "2"]), shard(&["3", "4"])];
+
+        // Suspended at the Execute's limit, complete at the statement's.
+        let (done, sent, end) = reply(ALL, 2, &rows[..1]);
+        assert!(done);
+        assert_eq!(split_messages(&sent).unwrap().len(), 3);
+        assert_eq!(end, PORTAL_SUSPENDED);
+        let (.., end) = reply(Plan::Append { limit: 3 }, 4, &rows);
+        assert_eq!(end, command_complete("SELECT 3"));
+        let (.., end) = reply(Plan::Append { limit: 4 }, 4, &rows);
+        assert_eq!(end, PORTAL_SUSPENDED);
+        for none in [0, -1] {
+            let (.., end) = reply(ALL, none, &rows);
+            assert_eq!(end, command_complete("SELECT 4"));
+        }
+
+        // The one row of aggregates is the last, which a limit of 1 can't tell.
+        let counts = [shard(&["1"]), shard(&["3"])];
+        for (fetch, complete) in [(1, false), (2, true)] {
+            let (done, sent, end) = reply(combine([Aggregate::Sum]), fetch, &counts);
+            assert!(!done);
+            assert_eq!(split_messages(&sent).unwrap().len(), 1);
+            assert_eq!(end.ends_with(b"SELECT 1\0"), complete);
+            assert_eq!(end.ends_with(PORTAL_SUSPENDED), !complete);
         }
     }
 
@@ -443,7 +661,7 @@ mod tests {
             row([&count[..], &sum, max.as_bytes(), &min].map(Some))
         };
 
-        let mut gather = Gather::new(combine([Count, Sum, Max, Min]), &[1, 1, 0, 1]).unwrap();
+        let mut gather = Gather::new(combine([Count, Sum, Max, Min]), &[1, 1, 0, 1], true).unwrap();
         let types = [INT8_OID, NUMERIC_OID, FLOAT8_OID, INT4_OID];
         gather.reply(&description(&types)).unwrap();
         gather.reply(&counted("2", "10.5", "1.5", "7")).unwrap();
@@ -459,7 +677,7 @@ mod tests {
             |count: i64, sum: i64| row([Some(&count.to_be_bytes()[..]), Some(&sum.to_be_bytes())]);
 
         let plan = combine([Aggregate::Count, Aggregate::Sum]);
-        let mut gather = Gather::new(plan, &[1]).unwrap();
+        let mut gather = Gather::new(plan, &[1], true).unwrap();
         gather.reply(&description(&[INT8_OID, INT8_OID])).unwrap();
         gather.reply(&counted(1, 20)).unwrap();
         gather.reply(&counted(2, 30)).unwrap();
@@ -563,13 +781,96 @@ mod tests {
             assert_eq!(gather(plan(), &[], &pieces), gather(plan(), &[], &shards));
         }
         // A piece that isn't whole messages
-        let mut gather = Gather::new(ALL, &[]).unwrap();
+        let mut gather = Gather::new(ALL, &[], true).unwrap();
         assert!(gather.reply(&shards[0][0][..7]).is_err());
     }
 
     #[test]
+    fn a_description_the_client_did_not_ask_for_is_hidden() {
+        let codes = |described| {
+            let mut gather = Gather::new(combine([Aggregate::Sum]), &[], described).unwrap();
+            let mut reply = BytesMut::new();
+            for sum in ["1", "2"] {
+                reply.put(gather.reply(&shard(&[INT8_OID], &[sum]).concat()).unwrap());
+            }
+            reply.put(gather.end());
+            let codes = split_messages(&reply).unwrap();
+            codes.iter().map(|m| m[0] as char).collect::<String>()
+        };
+        assert_eq!(codes(true), "TDC");
+        assert_eq!(codes(false), "DC");
+    }
+
+    #[test]
+    fn no_shard_is_left_to_ask_after_the_limit_or_an_error() {
+        let rows = shard(&[INT8_OID], &["1", "2"]).concat();
+        for (plan, done) in [
+            (Plan::Append { limit: 2 }, true),
+            (Plan::Append { limit: 3 }, false),
+            (Plan::Append { limit: u64::MAX }, false),
+            // Every shard has a value to combine.
+            (combine([Aggregate::Sum]), false),
+        ] {
+            let mut gather = Gather::new(plan, &[], true).unwrap();
+            assert!(!gather.done());
+            gather.reply(&rows).unwrap();
+            assert_eq!(gather.done(), done);
+            gather.reply(&failure("XX000").concat()).unwrap();
+            assert!(gather.done());
+        }
+    }
+
+    #[test]
     fn datafusion_merges_no_replies() {
-        assert!(Gather::new(Plan::DataFusion, &[]).is_none());
+        assert!(Gather::new(Plan::DataFusion, &[], true).is_none());
+    }
+
+    #[cfg(feature = "datafusion")]
+    #[tokio::test]
+    async fn an_answer_made_in_pgcat_is_all_the_client_gets() {
+        let local = || {
+            let schema = crate::schema::Schema {
+                sharded: [("public.t".to_string(), true)].into(),
+            };
+            let sql = "SELECT sum(\"column\") AS sum FROM t";
+            let local = Local::new(sql, schema.into(), 2, 1 << 20);
+            Gather::local(local.unwrap())
+        };
+
+        // A shard says the table's columns, and then each its rows.
+        let mut gather = local();
+        let mut reply = BytesMut::new();
+        for shards in [vec![vec![]], vec![vec!["1", "2"], vec!["3"]]] {
+            assert_eq!(gather.ask().await.len(), shards.len());
+            for rows in shards {
+                let shard = shard(&[INT4_OID], &rows).concat();
+                reply.put(gather.reply(&shard).unwrap());
+            }
+        }
+        assert!(reply.is_empty() && !gather.done());
+        assert!(gather.ask().await.is_empty());
+        while let Some(rows) = gather.rows().await {
+            reply.put(rows);
+        }
+        reply.put(gather.end());
+        assert_eq!(said(&reply), ["T ", "D 6", "C SELECT 1"]);
+
+        // It has no answer once a shard fails, or pgcat does on its rows.
+        for (described, code) in [
+            (failure("42P01"), "42P01"),
+            (shard(&[INT4_OID], &[]), "0A000"),
+        ] {
+            let mut gather = local();
+            gather.ask().await;
+            let mut reply = gather.reply(&described.concat()).unwrap();
+            for _ in gather.ask().await {
+                let rows = shard(&[INT4_OID], &["one"]).concat();
+                reply.put(gather.reply(&rows).unwrap());
+            }
+            assert_eq!(said(&reply), [format!("E {code}")]);
+            assert!(gather.done() && gather.ask().await.is_empty());
+            assert!(gather.rows().await.is_none() && gather.end().is_empty());
+        }
     }
 
     #[test]

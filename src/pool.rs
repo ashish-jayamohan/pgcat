@@ -265,6 +265,9 @@ pub struct PoolSettings {
     pub plugin_response_batch_rows: usize,
     pub plugin_response_batch_bytes: usize,
 
+    /// The most bytes a statement for several shards may hold in pgcat.
+    pub scatter_memory_limit: usize,
+
     /// Counts the SQL statements clients send (`sql_observer_enabled`).
     pub sql_observer: SqlObserver,
 
@@ -319,6 +322,7 @@ impl Default for PoolSettings {
             shard_by_tenant: false,
             plugin_response_batch_rows: crate::config::Pool::default_plugin_response_batch_rows(),
             plugin_response_batch_bytes: crate::config::Pool::default_plugin_response_batch_bytes(),
+            scatter_memory_limit: crate::config::Pool::default_scatter_memory_limit(),
             sql_observer: SqlObserver::default(),
             routes: Routes::default(),
             schema: Arc::default(),
@@ -671,6 +675,7 @@ impl ConnectionPool {
                         shard_by_tenant: pool_config.shard_by_tenant,
                         plugin_response_batch_rows: pool_config.plugin_response_batch_rows,
                         plugin_response_batch_bytes: pool_config.plugin_response_batch_bytes,
+                        scatter_memory_limit: pool_config.scatter_memory_limit,
                         sql_observer: SqlObserver::new(
                             pool_config.sql_observer_enabled,
                             &pool_config.sql_observer_clients,
@@ -893,7 +898,7 @@ impl ConnectionPool {
                 DefaultShard::Shard(shard_id) => {
                     candidates.retain(|address| address.shard == shard_id)
                 }
-                DefaultShard::Random => (),
+                DefaultShard::Random | DefaultShard::All => (),
                 DefaultShard::RandomHealthy => {
                     candidates.sort_by(|a, b| {
                         b.error_count
@@ -1398,7 +1403,9 @@ impl ManageConnection for ServerPool {
 
     /// Synchronously determine if the connection is no longer usable, if possible.
     fn has_broken(&self, conn: &mut Self::Connection) -> bool {
-        conn.is_bad()
+        // A transaction left open, by an error on the way, ends with its
+        // connection: it's rolled back.
+        conn.is_bad() || conn.in_transaction()
     }
 }
 

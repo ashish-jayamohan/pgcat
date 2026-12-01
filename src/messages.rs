@@ -625,6 +625,34 @@ pub fn command_complete(command: &str) -> BytesMut {
     res
 }
 
+/// A CopyInResponse: the client is to send the rows of a COPY, each of
+/// `columns` values in text.
+pub fn copy_in_response(columns: usize) -> BytesMut {
+    let mut res = BytesMut::from(&b"G"[..]);
+    res.put_i32(4 + 1 + 2 + 2 * columns as i32);
+    res.put_u8(0);
+    res.put_i16(columns as i16);
+    res.put_bytes(0, 2 * columns);
+    res
+}
+
+/// A CopyData message.
+pub fn copy_data(data: &[u8]) -> BytesMut {
+    let mut res = BytesMut::from(&b"d"[..]);
+    res.put_i32(data.len() as i32 + 4);
+    res.put_slice(data);
+    res
+}
+
+/// A CopyFail message: the COPY fails, and `why` is in the server's error.
+pub fn copy_fail(why: &str) -> BytesMut {
+    let mut res = BytesMut::from(&b"f"[..]);
+    res.put_i32(why.len() as i32 + 5);
+    res.put_slice(why.as_bytes());
+    res.put_u8(0);
+    res
+}
+
 /// Create a notify message.
 pub fn notify(message: &str, details: String) -> BytesMut {
     let mut notify_cmd = BytesMut::new();
@@ -1194,6 +1222,7 @@ impl BytesMutReader for BytesMut {
     }
 }
 
+#[derive(Clone)]
 pub enum ExtendedProtocolData {
     Parse {
         data: BytesMut,

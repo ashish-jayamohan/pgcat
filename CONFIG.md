@@ -968,6 +968,77 @@ example: '/\* sharding_key: (\d+) \*/'
 Allow sharding commands to be passed as statement comments instead of
 separate commands. If these are unset this functionality is disabled.
 
+### default_shard
+```
+path: pools.<pool_name>.default_shard
+default: "shard_0"
+```
+
+Where a query goes when nothing chose its shard.
+
+- `shard_<number>`: that shard, e.g. `shard_0`
+- `random`: a shard at random
+- `random_healthy`: a shard at random, favoring the shards with the fewest recent errors
+- `all`: every shard, for a statement that names a sharded table; a random shard, for one that
+  names none
+
+`all` needs `automatic_sharding_key`, `query_parser_read_write_splitting` and
+`prepared_statements_cache_size`, without `db_activity_based_routing`. A statement with a sharding
+key still goes to that key's shard. One without has to come alone (in transaction mode, outside a
+transaction, with no plugin hooks), and gets one reply:
+
+- A `SELECT` whose rows only have to be put together runs on every shard. pgcat appends their
+  rows, up to its `LIMIT`, or adds up their `count`, `sum`, `min` and `max` of numbers.
+- Any other `SELECT` (a join of sharded tables, `GROUP BY`, `ORDER BY`, `HAVING`, `DISTINCT`, a
+  window function) takes a pgcat built with the `datafusion` cargo feature:
+  `cargo build --release --features datafusion`. pgcat asks the shards for the rows the statement
+  reads, and runs it on them itself, in up to `scatter_memory_limit` of memory. Only a simple
+  query gets this, of a client whose encoding is UTF8, not a prepared statement. Without the
+  feature, the statement is refused.
+- An `INSERT ... VALUES` with a column list and a sharding key in every row is split: each shard
+  inserts its rows.
+- A `COPY ... FROM STDIN` in the text or the CSV format, with a column list that has the sharding
+  key, is split too, row by row as the data comes. It's a simple query, of a client whose encoding
+  is UTF8, with no option but `FORMAT`, `DELIMITER`, `QUOTE`, `ESCAPE` and `HEADER`, and its data
+  doesn't end in `\.`.
+- Any other statement is refused with error `0A000`.
+
+The shards of an `INSERT` or a `COPY` each write in a transaction, and commit one after another
+once all have written. This isn't a two-phase commit: if a commit fails after another went
+through, the client gets error `XX000`, which says how many shards committed.
+
+A `SELECT` that pgcat runs itself is run by [DataFusion](https://datafusion.apache.org/), whose
+SQL isn't Postgres's in everything:
+
+- It reads columns of the types `boolean`, `smallint`, `integer`, `bigint`, `real`,
+  `double precision`, `numeric(precision, scale)` of up to 38 digits, `text`, `varchar`, `uuid`,
+  `date`, `timestamp` and `timestamptz`. A statement that reads a column of another type fails.
+- The time zone is UTC, whatever the session's `TimeZone`. A `timestamptz` comes back in UTC. A
+  time without a zone is UTC's, as `'2024-06-01'` is next to a `timestamptz`, and a `timestamp`
+  next to `now()`.
+- A `varchar` or a `uuid` is read as `text`. A `uuid` equals a string only as Postgres writes it:
+  in lowercase, with its hyphens.
+- The `sum` of a `bigint` is a `bigint`, which wraps around past its range. The `avg` of an
+  integer is a `double precision`.
+- A column without an alias has DataFusion's name: `count(*)`, not `count`.
+- Text is ordered byte by byte, not by the database's collation.
+- A float column compared with a number like `1.5` is read as a numeric, which fails on `NaN`,
+  on an infinity and above 15 digits. Compare it with `1.5::float8`.
+- A function that DataFusion doesn't have fails the statement.
+
+### scatter_memory_limit
+```
+path: pools.<pool_name>.scatter_memory_limit
+default: 67108864 # 64 MiB
+```
+
+The most memory, in bytes, that one statement takes which pgcat runs on the rows of every shard
+(`default_shard = "all"`, with the `datafusion` feature): the rows it reads from the shards, and
+what it keeps of them to join, group or sort them. A statement that takes more fails with error
+`54000`, as nothing is written to disk. Most statements take a few hundred kilobytes at least.
+
+A row of a `COPY` that pgcat splits is no longer than this either.
+
 ### sharding_function
 ```
 path: pools.<pool_name>.sharding_function
@@ -1046,9 +1117,11 @@ At startup, and again at every reload (the admin command `RELOAD`, `SIGHUP`, or 
 that finds the configuration changed), pgcat reads the tables of the pool's first shard from
 `pg_catalog`. A table with the column is sharded; one without it is omnisharded (every shard holds
 all of it). pgcat logs how many tables it found of each kind, and warns about sharded tables whose
-column isn't of `sharding_key_type`. This doesn't change where queries go yet.
+column isn't of `sharding_key_type`. With `default_shard = "all"`, a statement without a key that
+names a sharded table runs on every shard.
 
-Tables created or changed on the database afterwards aren't seen until the next reload.
+Tables created or changed on the database afterwards aren't seen until the next reload. Until
+then they count as not sharded, as a view always does, even one of a sharded table.
 
 ### idle_timeout
 ```
