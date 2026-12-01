@@ -27,7 +27,7 @@ use crate::plugins::{
     Intercept, Plugin, PluginContext, PluginOutput, PluginResult, QueryLogger, TableAccess,
 };
 use crate::pool::PoolSettings;
-use crate::sharding::Sharder;
+use crate::sharding::{Key, Sharder};
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -1241,7 +1241,7 @@ impl QueryRouter {
                     _ => unreachable!(),
                 };
 
-                shards.insert(sharder.shard(value));
+                shards.extend(sharder.shard(&Key::Int(value)));
             }
         }
 
@@ -1458,8 +1458,7 @@ impl QueryRouter {
             for value in sharding_keys {
                 match value {
                     ShardingKey::Value(value) => {
-                        let shard = sharder.shard(value);
-                        shards.insert(shard);
+                        shards.extend(sharder.shard(&Key::Int(value)));
                     }
 
                     ShardingKey::Placeholder(position) => {
@@ -2167,8 +2166,7 @@ impl QueryRouter {
             self.pool_settings.shards,
             self.pool_settings.sharding_function,
         );
-        let shard = sharder.shard(sharding_key);
-        self.set_shard(Some(shard));
+        self.set_shard(sharder.shard(&Key::Int(sharding_key)));
         self.active_shard
     }
 

@@ -76,6 +76,7 @@ tracing-subscriber = { version = "0.3.20", features = [
 ] }
 lru = "0.16"
 mini-moka = "0.10.3"
+uuid = "1"
 # Statement spans (src/trace_context.rs). OTLP over HTTP/protobuf, sent with
 # the hyper client above: no reqwest or tonic.
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
