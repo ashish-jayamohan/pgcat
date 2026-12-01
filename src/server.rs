@@ -1622,6 +1622,11 @@ impl Server {
         self.address.clone()
     }
 
+    /// The shard the server is on.
+    pub fn shard(&self) -> usize {
+        self.address.shard
+    }
+
     // Get server's latest response timestamp
     pub fn last_activity(&self) -> SystemTime {
         self.last_activity
@@ -1667,10 +1672,22 @@ impl Server {
         )
         .await?;
         debug!("Connected!, sending query.");
-        server.send(&simple_query(query)).await?;
-        let mut message = server.recv(None).await?;
+        server.rows(query).await
+    }
 
-        parse_query_message(&mut message).await
+    /// Run a query and return the values of its rows, one row after another.
+    pub async fn rows(&mut self, query: &str) -> Result<Vec<String>, Error> {
+        self.send(&simple_query(query)).await?;
+
+        let mut reply = BytesMut::new();
+        loop {
+            reply.extend_from_slice(&self.recv(None).await?);
+            if !self.data_available {
+                break;
+            }
+        }
+
+        parse_query_message(&mut reply).await
     }
 }
 

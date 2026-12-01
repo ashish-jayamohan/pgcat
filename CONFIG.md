@@ -553,7 +553,8 @@ we'll direct it to the primary.
 Queries that differ only in their values (`WHERE id = 1`, `WHERE id = 2`) have one shape, and each
 pool remembers where its last 10,000 shapes went, so only the first query of a shape is parsed in
 full. That holds while routing is all that reads the statements: not with plugins, the SQL
-observer, tracing, `automatic_sharding_key` or `db_activity_based_routing`.
+observer, tracing, `db_activity_based_routing` or `automatic_sharding_key`. A shape is a 64-bit
+hash: two shapes with the same hash would be routed alike.
 
 ### plugins_require_parse
 ```
@@ -677,6 +678,8 @@ own tenant or resets it before its first statement. Read the parameter with `mis
 (`current_setting(name, true)`): it's NULL on a connection pgcat never set it on and `''` after
 a reset.
 
+The tenant can also pick the client's shard: see `shard_by_tenant`.
+
 Postgres doesn't report custom parameters back, so pgcat tracks what it set on each server
 connection. It sets the parameter at every checkout, since the last client's statements may have
 changed it without naming it (a function, view, rule or default that sets it). Within a checkout
@@ -728,6 +731,24 @@ If a function that sets the parameter is reachable anyway, pgcat can't stop a st
 calling it and reading under the changed value in the same statement (`SELECT set_tenant('x'),
 (SELECT ... FROM docs)`), nor the same client's later statements in that checkout from running
 under it. The next checkout sets the client's tenant again.
+
+### shard_by_tenant
+```
+path: pools.<pool_name>.shard_by_tenant
+default: false
+```
+
+Send a client's queries to the shard of the tenant of its identity (`SET PGCAT_IDENTITY`, verified
+by a plugin). Turn it on only if tenants are the pool's sharding keys: the tenant is read as a key
+of `sharding_key_type` and hashed with `sharding_function`. While the client's identity names such
+a tenant, pgcat doesn't look for a sharding key in its queries, and `SET SHARD`,
+`SET SHARDING KEY` and sharding comments don't move it. A tenant that isn't a key of that type
+(`acme` where keys are numbers) picks no shard.
+
+A client can't change shards while it holds a server: inside a transaction, or in session mode
+after its first query. If it sets an identity whose tenant is on another shard then, its next
+statement fails and its connection is closed. So set the identity between transactions, or in
+session mode before the first query.
 
 ### plugin_response_batch_rows
 ```
@@ -959,6 +980,21 @@ Current options:
 `pg_bigint_hash`: PARTITION BY HASH (Postgres hashing function)
 `sha1`: A hashing function based on SHA1
 
+### sharding_key_type
+```
+path: pools.<pool_name>.sharding_key_type
+default: "int"
+```
+
+The type of the pool's sharding keys: how a key is read from a query, a bound parameter,
+`SET SHARDING KEY`, `sharding_key_regex` and, with `shard_by_tenant`, an identity's tenant.
+`int`: a whole number (`smallint`, `integer`, `bigint`)
+`uuid`: a UUID
+`text`: text (`text`, `varchar`), hashed as UTF-8, so the database has to use that encoding
+
+With `pg_bigint_hash`, a key lands where Postgres puts it in a table partitioned by hash on a
+column of that type. Changing the type moves keys to other shards.
+
 ### auth_query
 ```
 path: pools.<pool_name>.auth_query
@@ -1000,6 +1036,19 @@ example: "data.id"
 ```
 
 Automatically parse this from queries and route queries to the right shard!
+`table.column` is the sharding key of one table, `*.column` of every table that has the column.
+
+Key inference needs `query_parser_enabled` and `query_parser_read_write_splitting`.
+
+A key is read as the pool's `sharding_key_type`.
+
+At startup, and again at every reload (the admin command `RELOAD`, `SIGHUP`, or an `autoreload`
+that finds the configuration changed), pgcat reads the tables of the pool's first shard from
+`pg_catalog`. A table with the column is sharded; one without it is omnisharded (every shard holds
+all of it). pgcat logs how many tables it found of each kind, and warns about sharded tables whose
+column isn't of `sharding_key_type`. This doesn't change where queries go yet.
+
+Tables created or changed on the database afterwards aren't seen until the next reload.
 
 ### idle_timeout
 ```

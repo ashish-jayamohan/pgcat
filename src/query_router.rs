@@ -18,7 +18,7 @@ use crate::plugins::{
     Intercept, Plugin, PluginContext, PluginOutput, PluginResult, QueryLogger, TableAccess,
 };
 use crate::pool::PoolSettings;
-use crate::sharding::{Key, Sharder};
+use crate::sharding::{Key, KeyType, Sharder};
 use crate::sql::{self, ast, Statement, Visitor};
 
 use std::collections::BTreeSet;
@@ -28,7 +28,7 @@ use std::{cmp, mem};
 
 /// Regexes used to parse custom commands.
 const CUSTOM_SQL_REGEXES: [&str; 7] = [
-    r"(?i)^ *SET SHARDING KEY TO '?([0-9]+)'? *;? *$",
+    r"(?i)^ *SET SHARDING KEY TO '?([^']+?)'? *;? *$",
     r"(?i)^ *SET SHARD TO '?([0-9]+|ANY)'? *;? *$",
     r"(?i)^ *SHOW SHARD *;? *$",
     r"(?i)^ *SET SERVER ROLE TO '(PRIMARY|REPLICA|ANY|AUTO|DEFAULT)' *;? *$",
@@ -51,16 +51,9 @@ pub enum Command {
 
 #[derive(PartialEq, Debug)]
 pub enum ShardingKey {
-    Value(i64),
+    /// The key as the query writes it.
+    Value(String),
     Placeholder(i16),
-}
-
-#[derive(Clone, Debug)]
-enum ParameterFormat {
-    Text,
-    Binary,
-    Uniform(Box<ParameterFormat>),
-    Specified(Vec<ParameterFormat>),
 }
 
 /// Statements the parser doesn't understand that can't reference a table.
@@ -237,6 +230,9 @@ pub struct QueryRouter {
     /// Which shard we should be talking to right now.
     active_shard: Option<usize>,
 
+    /// The shard of the client's tenant (`pin`), which comes first.
+    tenant_shard: Option<usize>,
+
     /// Which server should we be talking to.
     active_role: Option<Role>,
 
@@ -406,15 +402,17 @@ fn sharding_keys(
     }
 }
 
-/// A sharding key's value: a whole number, or a placeholder (`$1`) for one.
+/// A sharding key's value: a number or a string, or a placeholder (`$1`)
+/// for one.
 fn sharding_key(value: &Statement) -> Option<ShardingKey> {
     use ast::a_const::Val;
 
     match value {
         Statement::AConst(constant) => match constant.val.as_ref()? {
-            Val::Ival(number) => Some(ShardingKey::Value(number.ival.into())),
-            // A whole number too big for 32 bits.
-            Val::Fval(number) => number.fval.parse().ok().map(ShardingKey::Value),
+            Val::Ival(number) => Some(ShardingKey::Value(number.ival.to_string())),
+            // A number too big for 32 bits.
+            Val::Fval(number) => Some(ShardingKey::Value(number.fval.clone())),
+            Val::Sval(string) => Some(ShardingKey::Value(string.sval.clone())),
             _ => None,
         },
         Statement::ParamRef(placeholder) => placeholder
@@ -489,6 +487,7 @@ impl QueryRouter {
     pub fn with_plugins(registered_plugins: Arc<PluginRegistry>) -> QueryRouter {
         let mut router = QueryRouter {
             active_shard: None,
+            tenant_shard: None,
             active_role: None,
             query_parser_enabled: None,
             primary_reads_enabled: None,
@@ -551,18 +550,13 @@ impl QueryRouter {
 
                     // Check for a sharding_key included in the query
                     if let Some(sharding_key_regex) = &self.pool_settings.sharding_key_regex {
-                        let sharding_key =
-                            sharding_key_regex
-                                .captures(&initial_segment)
-                                .and_then(|cap| {
-                                    cap.get(1).and_then(|id| id.as_str().parse::<i64>().ok())
-                                });
-                        if let Some(sharding_key) = sharding_key {
-                            // The key is a value from the query's text.
-                            if !self.redact_queries() {
-                                debug!("Setting sharding_key to {:?}", sharding_key);
-                            }
-                            self.set_sharding_key(sharding_key);
+                        let shard = sharding_key_regex
+                            .captures(&initial_segment)
+                            .and_then(|cap| cap.get(1))
+                            .and_then(|key| self.shard_of(self.key_type().key(key.as_str())));
+                        if let Some(shard) = shard {
+                            debug!("Setting shard to {:?}, from the sharding key", shard);
+                            self.set_shard(Some(shard));
                             // Skip other command processing since a sharding command was found
                             return None;
                         }
@@ -652,11 +646,11 @@ impl QueryRouter {
 
         match command {
             Command::SetShardingKey => {
-                // TODO: some error handling here
-                value = self
-                    .set_sharding_key(value.parse::<i64>().unwrap())
-                    .unwrap()
-                    .to_string();
+                // What isn't a key with a shard is left to the server, which
+                // refuses the query.
+                let shard = self.shard_of(self.key_type().key(&value))?;
+                self.set_shard(Some(shard));
+                value = shard.to_string();
             }
 
             Command::SetShard => {
@@ -947,19 +941,15 @@ impl QueryRouter {
                         }
                     }
 
-                    match &self.pool_settings.automatic_sharding_key {
-                        Some(_) => {
-                            // TODO: if we have multiple queries in the same message,
-                            // we can either split them and execute them individually
-                            // or discard shard selection. If they point to the same shard though,
-                            // we can let them through as-is.
-                            // This is basically building a database now :)
-                            let inferred_shard = self.infer_shard(q)?;
-                            self.handle_inferred_shard(inferred_shard, &mut prev_inferred_shard)?;
-                        }
-
-                        None => (),
-                    };
+                    if self.infers_shard() {
+                        // TODO: if we have multiple queries in the same message,
+                        // we can either split them and execute them individually
+                        // or discard shard selection. If they point to the same shard though,
+                        // we can let them through as-is.
+                        // This is basically building a database now :)
+                        let inferred_shard = self.infer_shard(q)?;
+                        self.handle_inferred_shard(inferred_shard, &mut prev_inferred_shard)?;
+                    }
 
                     if writes(query) {
                         visited_write_statement = true;
@@ -979,18 +969,14 @@ impl QueryRouter {
                         self.update_mutation_cache_on_write(q);
                     }
 
-                    match &self.pool_settings.automatic_sharding_key {
-                        Some(_) => {
-                            // TODO: similar to the above, if we have multiple queries in the
-                            // same message, we can either split them and execute them individually
-                            // or discard shard selection. If they point to the same shard though,
-                            // we can let them through as-is.
-                            let inferred_shard = self.infer_shard(q)?;
-                            self.handle_inferred_shard(inferred_shard, &mut prev_inferred_shard)?;
-                        }
-
-                        None => (),
-                    };
+                    if self.infers_shard() {
+                        // TODO: similar to the above, if we have multiple queries in the
+                        // same message, we can either split them and execute them individually
+                        // or discard shard selection. If they point to the same shard though,
+                        // we can let them through as-is.
+                        let inferred_shard = self.infer_shard(q)?;
+                        self.handle_inferred_shard(inferred_shard, &mut prev_inferred_shard)?;
+                    }
                     visited_write_statement = true;
                     self.active_role = Some(Role::Primary);
                 }
@@ -1104,14 +1090,11 @@ impl QueryRouter {
             debug!("Sharding keys found: {:?}", keys);
         }
 
-        let sharder = Sharder::new(
-            self.pool_settings.shards,
-            self.pool_settings.sharding_function,
-        );
+        let key_type = self.key_type();
         let mut shards = BTreeSet::new();
         for key in keys {
             match key {
-                ShardingKey::Value(value) => shards.extend(sharder.shard(&Key::Int(value))),
+                ShardingKey::Value(value) => shards.extend(self.shard_of(key_type.key(&value))),
                 ShardingKey::Placeholder(position) => self.placeholders.push(position),
             }
         }
@@ -1185,93 +1168,45 @@ impl QueryRouter {
             return false;
         }
 
-        let sharder = Sharder::new(
-            self.pool_settings.shards,
-            self.pool_settings.sharding_function,
-        );
-
+        let key_type = self.key_type();
         let mut shards = BTreeSet::new();
 
         let _portal = message_cursor.read_string();
         let _name = message_cursor.read_string();
 
-        let num_params = message_cursor.get_i16();
-        let parameter_format = match num_params {
-            0 => ParameterFormat::Text, // Text
-            1 => {
-                let param_format = message_cursor.get_i16();
-                ParameterFormat::Uniform(match param_format {
-                    0 => Box::new(ParameterFormat::Text),
-                    1 => Box::new(ParameterFormat::Binary),
-                    _ => unreachable!(),
-                })
-            }
-            n => {
-                let mut v = Vec::with_capacity(n as usize);
-                for _ in 0..n {
-                    let param_format = message_cursor.get_i16();
-                    v.push(match param_format {
-                        0 => ParameterFormat::Text,
-                        1 => ParameterFormat::Binary,
-                        _ => unreachable!(),
-                    });
-                }
-                ParameterFormat::Specified(v)
-            }
-        };
+        // The parameters' formats, 1 for binary: none if all are text, one
+        // if all are the same, or one for each.
+        let formats: Vec<i16> = (0..message_cursor.get_i16())
+            .map(|_| message_cursor.get_i16())
+            .collect();
 
         let num_parameters = message_cursor.get_i16();
 
         for i in 0..num_parameters {
-            let mut len = message_cursor.get_i32() as usize;
-            let format = match &parameter_format {
-                ParameterFormat::Text => ParameterFormat::Text,
-                ParameterFormat::Uniform(format) => *format.clone(),
-                ParameterFormat::Specified(formats) => formats[i as usize].clone(),
-                _ => unreachable!(),
+            // -1 for NULL, which has no value.
+            let Ok(len) = usize::try_from(message_cursor.get_i32()) else {
+                continue;
             };
-
-            debug!("Parameter {} (len: {}): {:?}", i, len, format);
+            if len > message_cursor.remaining() {
+                debug!("Parameter {} is longer than the message", i + 1);
+                break;
+            }
+            let value = message_cursor.copy_to_bytes(len);
 
             // Postgres counts placeholders starting at 1
-            let placeholder = i + 1;
-
-            if self.placeholders.contains(&placeholder) {
-                let value = match format {
-                    ParameterFormat::Text => {
-                        let mut value = String::new();
-                        while len > 0 {
-                            value.push(message_cursor.get_u8() as char);
-                            len -= 1;
-                        }
-
-                        match value.parse::<i64>() {
-                            Ok(value) => value,
-                            Err(_) => {
-                                debug!("Bind value of parameter {} isn't an integer", placeholder);
-                                continue;
-                            }
-                        }
-                    }
-
-                    ParameterFormat::Binary => match len {
-                        2 => message_cursor.get_i16() as i64,
-                        4 => message_cursor.get_i32() as i64,
-                        8 => message_cursor.get_i64(),
-                        _ => {
-                            error!(
-                                "Got wrong length for integer type parameter in bind: {}",
-                                len
-                            );
-                            continue;
-                        }
-                    },
-
-                    _ => unreachable!(),
-                };
-
-                shards.extend(sharder.shard(&Key::Int(value)));
+            if !self.placeholders.contains(&(i + 1)) {
+                continue;
             }
+
+            let format = match formats[..] {
+                [format] => Some(format),
+                _ => formats.get(i as usize).copied(),
+            };
+            let key = key_type.parameter(&value, format == Some(1));
+            if key.is_none() {
+                debug!("Bind value of parameter {} isn't a sharding key", i + 1);
+            }
+            shards.extend(self.shard_of(key));
         }
 
         self.placeholders.clear();
@@ -1968,13 +1903,27 @@ impl QueryRouter {
         tables
     }
 
-    fn set_sharding_key(&mut self, sharding_key: i64) -> Option<usize> {
-        let sharder = Sharder::new(
-            self.pool_settings.shards,
-            self.pool_settings.sharding_function,
-        );
-        self.set_shard(sharder.shard(&Key::Int(sharding_key)));
-        self.active_shard
+    /// The type of the pool's sharding keys.
+    fn key_type(&self) -> KeyType {
+        self.pool_settings.sharding_key_type
+    }
+
+    /// The shard a sharding key lives on.
+    fn shard_of(&self, key: Option<Key>) -> Option<usize> {
+        let settings = &self.pool_settings;
+        Sharder::new(settings.shards, settings.sharding_function).shard(&key?)
+    }
+
+    /// Send the client's queries to the shard of its tenant, the tenant of
+    /// the identity it set, if the pool shards by it. That needs no SQL read,
+    /// and nothing else moves the client to another shard.
+    pub fn pin(&mut self, tenant: Option<&str>) {
+        self.tenant_shard = self.pool_settings.tenant_shard(tenant);
+    }
+
+    /// Whether a query's shard is read from the sharding key in it.
+    fn infers_shard(&self) -> bool {
+        self.pool_settings.automatic_sharding_key.is_some() && self.tenant_shard.is_none()
     }
 
     /// Set active_role as the default_role specified in the pool.
@@ -1989,7 +1938,7 @@ impl QueryRouter {
 
     /// Get desired shard we should be talking to.
     pub fn shard(&self) -> Option<usize> {
-        self.active_shard
+        self.tenant_shard.or(self.active_shard)
     }
 
     pub fn set_shard(&mut self, shard: Option<usize>) {
@@ -3117,6 +3066,200 @@ mod test {
         assert!(qr.infer_shard_from_bind(&bind));
         assert_eq!(qr.shard().unwrap(), 2);
         assert!(qr.placeholders.is_empty());
+    }
+
+    /// A router of a pool with 3 shards and tables sharded by an `id` of
+    /// type `key`.
+    fn sharded_by(key: KeyType) -> QueryRouter {
+        let mut qr = splitting();
+        qr.pool_settings.automatic_sharding_key = Some("data.id".to_string());
+        qr.pool_settings.shards = 3;
+        qr.pool_settings.sharding_key_type = key;
+        qr
+    }
+
+    /// The shard a query is sent to.
+    fn shard_for(qr: &mut QueryRouter, sql: &str) -> Option<usize> {
+        qr.set_shard(None);
+        qr.infer(&qr.parse(&simple_query(sql)).unwrap()).unwrap();
+        qr.shard()
+    }
+
+    /// The shard of a key on 3 shards.
+    fn shard_of(key: Key) -> Option<usize> {
+        Sharder::new(3, ShardingFunction::PgBigintHash).shard(&key)
+    }
+
+    /// A Bind message with these parameters: whether each is in the binary
+    /// format, and its value, None for NULL.
+    fn bind_message(parameters: &[(bool, Option<&[u8]>)]) -> BytesMut {
+        let mut payload = BytesMut::from(&b"\0\0"[..]);
+        payload.put_i16(parameters.len() as i16);
+        for (binary, _) in parameters {
+            payload.put_i16(*binary as i16);
+        }
+        payload.put_i16(parameters.len() as i16);
+        for (_, value) in parameters {
+            match value {
+                Some(value) => {
+                    payload.put_i32(value.len() as i32);
+                    payload.put(*value);
+                }
+                None => payload.put_i32(-1),
+            }
+        }
+        payload.put_i16(0);
+
+        let mut bind = BytesMut::from(&b"B"[..]);
+        bind.put_i32(payload.len() as i32 + 4);
+        bind.put(payload);
+        bind
+    }
+
+    const ID: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    #[test]
+    fn test_a_sharding_key_is_read_as_its_type() {
+        let id = shard_of(Key::Uuid(ID.parse().unwrap()));
+        let acme = shard_of(Key::Text("acme".into()));
+        let text = shard_of(Key::Text("5".into()));
+        let number = shard_of(Key::Int(5));
+        let big = shard_of(Key::Int(5000000000));
+        assert_ne!(text, number);
+
+        for (key_type, value, shard) in [
+            (KeyType::Uuid, format!("'{ID}'"), id),
+            (KeyType::Uuid, "'acme'".into(), None),
+            (KeyType::Uuid, "5".into(), None),
+            (KeyType::Text, "'acme'".into(), acme),
+            (KeyType::Text, "'5'".into(), text),
+            (KeyType::Int, "'5'".into(), number),
+            (KeyType::Int, "5".into(), number),
+            (KeyType::Int, "5000000000".into(), big),
+            (KeyType::Int, "5.5".into(), None),
+            (KeyType::Int, "'acme'".into(), None),
+        ] {
+            let mut qr = sharded_by(key_type);
+            let sql = format!("SELECT * FROM data WHERE id = {value}");
+            assert_eq!(shard_for(&mut qr, &sql), shard, "{key_type:?} {sql}");
+        }
+    }
+
+    #[test]
+    fn test_a_bound_sharding_key_is_read_as_its_type() {
+        let id: uuid::Uuid = ID.parse().unwrap();
+        let (id, uuid) = (&id.as_bytes()[..], shard_of(Key::Uuid(id)));
+        let text = shard_of(Key::Text("né".into()));
+        let five = shard_of(Key::Int(5));
+
+        for (key_type, binary, value, shard) in [
+            (KeyType::Uuid, true, id, uuid),
+            (KeyType::Uuid, false, ID.as_bytes(), uuid),
+            (KeyType::Uuid, true, b"short", None),
+            (KeyType::Text, true, "né".as_bytes(), text),
+            (KeyType::Text, false, "né".as_bytes(), text),
+            (KeyType::Text, false, b"\xff", None),
+            (KeyType::Int, true, &5i16.to_be_bytes(), five),
+            (KeyType::Int, true, &5i32.to_be_bytes(), five),
+            (KeyType::Int, true, &5i64.to_be_bytes(), five),
+            (KeyType::Int, true, b"555", None),
+            (KeyType::Int, false, b"5", five),
+            (KeyType::Int, false, b"acme", None),
+        ] {
+            // The key comes after a NULL and a value in the other format.
+            let mut qr = sharded_by(key_type);
+            let sql = "SELECT * FROM data WHERE a = $1 AND b = $2 AND id = $3";
+            assert_eq!(shard_for(&mut qr, sql), None);
+            let bind = bind_message(&[
+                (false, None),
+                (!binary, Some(b"another value")),
+                (binary, Some(value)),
+            ]);
+
+            assert_eq!(qr.infer_shard_from_bind(&bind), shard.is_some());
+            assert_eq!(qr.shard(), shard, "{key_type:?} {binary} {value:?}");
+        }
+
+        // The key is NULL, or its length is past the end of the message:
+        // the message ends with the length, the value "5" and two more bytes.
+        let mut cut = bind_message(&[(false, Some(b"5"))]);
+        let length = cut.len() - 7;
+        cut[length..length + 4].copy_from_slice(&100i32.to_be_bytes());
+
+        for bind in [bind_message(&[(false, None)]), cut] {
+            let mut qr = sharded_by(KeyType::Text);
+            assert_eq!(shard_for(&mut qr, "SELECT * FROM data WHERE id = $1"), None);
+            assert!(!qr.infer_shard_from_bind(&bind));
+            assert_eq!(qr.shard(), None);
+        }
+    }
+
+    #[test]
+    fn test_set_sharding_key_of_the_keys_type() {
+        let new_york = shard_of(Key::Text("New York".into()));
+        let mut qr = sharded_by(KeyType::Text);
+        assert_eq!(
+            qr.try_execute_command(&simple_query("SET SHARDING KEY TO 'New York';")),
+            Some((Command::SetShardingKey, new_york.unwrap().to_string()))
+        );
+        assert_eq!(qr.shard(), new_york);
+
+        // The same in a comment.
+        let mut qr = sharded_by(KeyType::Text);
+        qr.pool_settings.sharding_key_regex =
+            Some(Regex::new(r"/\* sharding_key: (.+?) \*/").unwrap());
+        let query = simple_query("/* sharding_key: New York */ SELECT 1");
+        assert_eq!(qr.try_execute_command(&query), None);
+        assert_eq!(qr.shard(), new_york);
+
+        // What isn't a key is the server's to refuse.
+        let mut qr = sharded_by(KeyType::Int);
+        for query in [
+            "SET SHARDING KEY TO 'New York'",
+            "/* sharding_key: New York */ SELECT 1",
+        ] {
+            assert_eq!(qr.try_execute_command(&simple_query(query)), None);
+            assert_eq!(qr.shard(), None);
+        }
+    }
+
+    #[test]
+    fn test_a_tenant_pins_its_shard() {
+        let acme = shard_of(Key::Text("acme".into()));
+        let other = (0..3).find(|shard| Some(*shard) != acme).unwrap();
+        let elsewhere = ["a", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .find(|key| shard_of(Key::Text(key.to_string())) != acme)
+            .unwrap();
+        let query = format!("SELECT * FROM data WHERE id = '{elsewhere}'");
+
+        // Only a pool that shards by tenant pins.
+        let mut qr = sharded_by(KeyType::Text);
+        qr.pin(Some("acme"));
+        assert_eq!(qr.shard(), None);
+        assert_ne!(shard_for(&mut qr, &query), acme);
+
+        // Pinned, no query moves the client, and none is read for a shard.
+        qr.pool_settings.shard_by_tenant = true;
+        qr.pin(Some("acme"));
+        assert_eq!(qr.shard(), acme);
+        assert_eq!(shard_for(&mut qr, &query), acme);
+        assert_eq!(shard_for(&mut qr, "SELECT * FROM data WHERE id = $1"), acme);
+        assert!(qr.placeholders.is_empty());
+        qr.try_execute_command(&simple_query(&format!("SET SHARD TO '{other}'")));
+        assert_eq!(qr.shard(), acme);
+
+        // Without the tenant, the client is where it put itself.
+        qr.pin(None);
+        assert_eq!(qr.shard(), Some(other));
+
+        // A tenant that isn't a sharding key pins nothing.
+        let mut qr = sharded_by(KeyType::Int);
+        qr.pool_settings.shard_by_tenant = true;
+        qr.pin(Some("acme"));
+        assert_eq!(qr.shard(), None);
+        qr.pin(Some("5"));
+        assert_eq!(qr.shard(), shard_of(Key::Int(5)));
     }
 
     /// A router with the table_access plugin forbidding `secrets`, and

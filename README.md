@@ -261,7 +261,7 @@ Issuing queries to the pooler can cause additional latency. To reduce its impact
 ```
 
 #### Automatic query parsing
-PgCat can parse SQL queries with Postgres's own parser (the `pg_query` crate) and extract the sharding key. This is configurable with the `automatic_sharding_key` setting. This feature is still experimental, but it's the ideal implementation for sharding, requiring no client modifications.
+PgCat can parse SQL queries with Postgres's own parser (the `pg_query` crate) and extract the sharding key. This is configurable with the `automatic_sharding_key` setting. The key can be a whole number, a UUID or text (`sharding_key_type`). This feature is still experimental, but it's the ideal implementation for sharding, requiring no client modifications.
 
 ### Statistics reporting
 

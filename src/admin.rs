@@ -15,7 +15,7 @@ use crate::config::{get_config, reload_config, VERSION};
 use crate::errors::Error;
 use crate::messages::*;
 use crate::pool::ClientServerMap;
-use crate::pool::{get_all_pools, get_pool};
+use crate::pool::{get_all_pools, get_pool, load_schemas};
 use crate::stats::{get_client_stats, get_server_stats, ClientState, ServerState};
 
 pub fn generate_server_parameters_for_admin() -> ServerParameters {
@@ -570,6 +570,7 @@ where
     info!("Reloading config");
 
     reload_config(client_server_map).await?;
+    load_schemas();
 
     get_config().show();
 

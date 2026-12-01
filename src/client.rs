@@ -1484,6 +1484,9 @@ where
                 continue;
             }
 
+            // The identity is settled: its tenant's shard is the client's.
+            query_router.pin(self.identity.as_ref().and_then(Identity::tenant));
+
             // Handle all custom protocol commands, if any.
             if self
                 .handle_custom_protocol(&mut query_router, &message, &pool)
@@ -1617,6 +1620,8 @@ where
             pool_generation = self.pools_generation;
             pool = self.get_pool().await?;
             let mut replanned = self.plan_with(&mut query_router, &pool.settings);
+            // A reload since the pin may have moved the tenant's shard.
+            query_router.pin(self.identity.as_ref().and_then(Identity::tenant));
             // Whether the text of the server's replies is withheld on the pool
             // the server is checked out from.
             let checked_out_withholds = self.withhold_server_text;
@@ -2834,13 +2839,27 @@ where
         response
     }
 
-    /// Set the server connection's tenant parameter to the client's tenant, or
-    /// reset it, before the client's statements are sent.
+    /// Before the client's statements are sent: the server has to be on the
+    /// shard of the client's tenant, and its tenant parameter is set to the
+    /// tenant, or reset.
     async fn sync_tenant(
         &mut self,
         server: &mut Server,
         pool: &ConnectionPool,
     ) -> Result<(), Error> {
+        let tenant = self.identity.as_ref().and_then(Identity::tenant);
+
+        // The client set the identity while it held the server, in a
+        // transaction or in session mode: its statements can't move.
+        let shard = pool.settings.tenant_shard(tenant);
+        if shard.is_some_and(|shard| shard != server.shard()) {
+            let error = "the identity's tenant is on another shard: connect again";
+            server.mark_bad(error);
+            self.end_session_refused(&with_sqlstate(UNSUPPORTED, error))
+                .await?;
+            return Err(Error::ClientError(error.into()));
+        }
+
         let parameter = match pool.settings.tenant_guard {
             Some(ref guard) => guard.parameter(),
             None => return Ok(()),
@@ -2851,7 +2870,6 @@ where
             return Ok(());
         }
 
-        let tenant = self.identity.as_ref().and_then(Identity::tenant);
         server.sync_tenant(parameter, tenant).await
     }
 

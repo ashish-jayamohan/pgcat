@@ -28,6 +28,68 @@ impl std::fmt::Display for Key {
     }
 }
 
+/// The type of a pool's sharding keys (`sharding_key_type`): how a key is
+/// read from a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyType {
+    /// `smallint`, `integer` or `bigint`.
+    #[default]
+    Int,
+    Uuid,
+    /// `text` or `varchar`.
+    Text,
+}
+
+impl std::fmt::Display for KeyType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            KeyType::Int => "int",
+            KeyType::Uuid => "uuid",
+            KeyType::Text => "text",
+        })
+    }
+}
+
+impl KeyType {
+    /// The key type of a column, from its type's OID in `pg_type`.
+    pub fn of(oid: &str) -> Option<KeyType> {
+        match oid {
+            "20" | "21" | "23" => Some(KeyType::Int),
+            "2950" => Some(KeyType::Uuid),
+            "25" | "1043" => Some(KeyType::Text),
+            _ => None,
+        }
+    }
+
+    /// A key written as text.
+    pub fn key(self, text: &str) -> Option<Key> {
+        match self {
+            KeyType::Int => text.parse().ok().map(Key::Int),
+            KeyType::Uuid => text.parse().ok().map(Key::Uuid),
+            KeyType::Text => Some(Key::Text(text.to_string())),
+        }
+    }
+
+    /// A key sent as a parameter, in the binary format or as text.
+    pub fn parameter(self, bytes: &[u8], binary: bool) -> Option<Key> {
+        match (self, binary) {
+            (KeyType::Int, true) => {
+                let key = match bytes.len() {
+                    2 => i16::from_be_bytes(bytes.try_into().ok()?).into(),
+                    4 => i32::from_be_bytes(bytes.try_into().ok()?).into(),
+                    8 => i64::from_be_bytes(bytes.try_into().ok()?),
+                    _ => return None,
+                };
+                Some(Key::Int(key))
+            }
+            (KeyType::Uuid, true) => Uuid::from_slice(bytes).ok().map(Key::Uuid),
+            // Text is the same bytes in both formats.
+            _ => self.key(std::str::from_utf8(bytes).ok()?),
+        }
+    }
+}
+
 /// The sharding functions we support.
 #[derive(Debug, PartialEq, Copy, Clone, Serialize, Deserialize, Hash, std::cmp::Eq)]
 pub enum ShardingFunction {
@@ -383,6 +445,77 @@ mod test {
         ] {
             assert_eq!(sharder.shard(&key), shard, "{key}");
         }
+    }
+
+    #[test]
+    fn test_key_types() {
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+
+        // bigint, integer, smallint, uuid, text, varchar; numeric isn't one.
+        for (oid, key_type) in [
+            ("20", Some(KeyType::Int)),
+            ("23", Some(KeyType::Int)),
+            ("21", Some(KeyType::Int)),
+            ("2950", Some(KeyType::Uuid)),
+            ("25", Some(KeyType::Text)),
+            ("1043", Some(KeyType::Text)),
+            ("1700", None),
+        ] {
+            assert_eq!(KeyType::of(oid), key_type, "{oid}");
+        }
+
+        for (key_type, value, key) in [
+            (KeyType::Int, "42", Some(Key::Int(42))),
+            (KeyType::Int, "-42", Some(Key::Int(-42))),
+            (KeyType::Int, "acme", None),
+            (KeyType::Uuid, id, Some(uuid(id))),
+            (KeyType::Uuid, "42", None),
+            (KeyType::Text, "42", Some(text("42"))),
+        ] {
+            assert_eq!(key_type.key(value), key, "{key_type:?} {value}");
+        }
+
+        for (key_type, value, key) in [
+            (KeyType::Int, &[0xff, 0xfe][..], Some(Key::Int(-2))),
+            (KeyType::Int, &[0, 0, 1, 0], Some(Key::Int(256))),
+            (
+                KeyType::Int,
+                &i64::MIN.to_be_bytes(),
+                Some(Key::Int(i64::MIN)),
+            ),
+            (KeyType::Int, &[1, 2, 3], None),
+            (KeyType::Uuid, uuid(id).to_string().as_bytes(), None),
+            (KeyType::Text, "né".as_bytes(), Some(text("né"))),
+            (KeyType::Text, &[0xff], None),
+        ] {
+            assert_eq!(
+                key_type.parameter(value, true),
+                key,
+                "{key_type:?} {value:?}"
+            );
+        }
+        // As text, a parameter is read like a literal.
+        assert_eq!(KeyType::Int.parameter(b"42", false), Some(Key::Int(42)));
+        assert_eq!(
+            KeyType::Uuid.parameter(id.as_bytes(), false),
+            Some(uuid(id))
+        );
+        let bytes = [0x12, 0x3e, 0x45, 0x67, 0xe8, 0x9b, 0x12, 0xd3];
+        let bytes = [
+            &bytes[..],
+            &[0xa4, 0x56, 0x42, 0x66, 0x14, 0x17, 0x40, 0x00],
+        ]
+        .concat();
+        assert_eq!(KeyType::Uuid.parameter(&bytes, true), Some(uuid(id)));
+    }
+
+    #[test]
+    fn a_key_type_is_configured_by_its_name() {
+        for key_type in [KeyType::Int, KeyType::Uuid, KeyType::Text] {
+            let name = format!("\"{key_type}\"");
+            assert_eq!(serde_json::from_str::<KeyType>(&name).unwrap(), key_type);
+        }
+        assert_eq!(KeyType::Uuid.to_string(), "uuid");
     }
 
     fn text(key: &str) -> Key {

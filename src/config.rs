@@ -19,7 +19,7 @@ use crate::dns_cache::CachedResolver;
 use crate::errors::Error;
 use crate::plugins::registry::{self, PluginRegistry, PluginSection};
 use crate::pool::{ClientServerMap, ConnectionPool};
-use crate::sharding::ShardingFunction;
+use crate::sharding::{KeyType, ShardingFunction};
 use crate::sql;
 use crate::stats::AddressStats;
 use crate::tls::{load_certs, load_keys};
@@ -612,6 +612,10 @@ pub struct Pool {
     #[serde(default = "Pool::default_sharding_function")]
     pub sharding_function: ShardingFunction,
 
+    /// The type of the pool's sharding keys.
+    #[serde(default)]
+    pub sharding_key_type: KeyType,
+
     #[serde(default = "Pool::default_automatic_sharding_key")]
     pub automatic_sharding_key: Option<String>,
 
@@ -672,6 +676,11 @@ pub struct Pool {
     /// can't set it themselves.
     #[serde(default)]
     pub identity_tenant_parameter: Option<String>,
+
+    /// Send a client's queries to the shard of the tenant of its verified
+    /// identity: the tenant is a sharding key.
+    #[serde(default)]
+    pub shard_by_tenant: bool,
 
     /// Plugins that rewrite result rows get them in batches of up to this many rows...
     #[serde(default = "Pool::default_plugin_response_batch_rows")]
@@ -960,6 +969,7 @@ impl Default for Pool {
             idle_timeout: None,
             server_lifetime: None,
             sharding_function: ShardingFunction::PgBigintHash,
+            sharding_key_type: KeyType::Int,
             automatic_sharding_key: None,
             sharding_key_regex: None,
             shard_id_regex: None,
@@ -980,6 +990,7 @@ impl Default for Pool {
             plugin_hook_timeout: Self::default_plugin_hook_timeout(),
             identity_required_for_plugins: false,
             identity_tenant_parameter: None,
+            shard_by_tenant: false,
             plugin_response_batch_rows: Self::default_plugin_response_batch_rows(),
             plugin_response_batch_bytes: Self::default_plugin_response_batch_bytes(),
             sql_observer_enabled: false,
@@ -1430,6 +1441,10 @@ impl From<&Config> for std::collections::HashMap<String, String> {
                         pool.identity_tenant_parameter.clone().unwrap_or_default(),
                     ),
                     (
+                        format!("pools.{}.shard_by_tenant", pool_name),
+                        pool.shard_by_tenant.to_string(),
+                    ),
+                    (
                         format!("pools.{}.sql_observer_enabled", pool_name),
                         pool.sql_observer_enabled.to_string(),
                     ),
@@ -1448,6 +1463,10 @@ impl From<&Config> for std::collections::HashMap<String, String> {
                     (
                         format!("pools.{}.sharding_function", pool_name),
                         pool.sharding_function.to_string(),
+                    ),
+                    (
+                        format!("pools.{}.sharding_key_type", pool_name),
+                        pool.sharding_key_type.to_string(),
                     ),
                     (
                         format!("pools.{:?}.shard_count", pool_name),
@@ -1631,6 +1650,10 @@ impl Config {
                 "[pool: {}] Sharding function: {}",
                 pool_name,
                 pool_config.sharding_function.to_string()
+            );
+            info!(
+                "[pool: {}] Sharding key type: {}",
+                pool_name, pool_config.sharding_key_type
             );
             info!(
                 "[pool: {}] Primary reads: {}",

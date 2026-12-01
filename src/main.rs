@@ -66,7 +66,7 @@ use pgcat::config::{get_config, reload_config, VERSION};
 use pgcat::dns_cache;
 use pgcat::logger;
 use pgcat::messages::configure_socket;
-use pgcat::pool::{ClientServerMap, ConnectionPool};
+use pgcat::pool::{load_schemas, ClientServerMap, ConnectionPool};
 use pgcat::prometheus::start_metric_server;
 use pgcat::stats::{Collector, Reporter, REPORTER};
 
@@ -154,7 +154,7 @@ pub(crate) fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
         // Connection pool that allows to query all shards and replicas.
         match ConnectionPool::from_config(client_server_map.clone()).await {
-            Ok(_) => (),
+            Ok(_) => load_schemas(),
             Err(err) => {
                 error!("Pool error: {:?}", err);
                 std::process::exit(exitcode::CONFIG);
@@ -188,6 +188,7 @@ pub(crate) fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
                     if let Ok(changed) = reload_config(autoreload_client_server_map.clone()).await {
                         if changed {
+                            load_schemas();
                             get_config().show()
                         }
                     };
@@ -226,6 +227,7 @@ pub(crate) fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                     info!("Reloading config");
 
                     _ = reload_config(client_server_map.clone()).await;
+                    load_schemas();
 
                     get_config().show();
                 },

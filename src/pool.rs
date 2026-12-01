@@ -29,8 +29,9 @@ use crate::auth_passthrough::AuthPassthrough;
 use crate::messages::Parse;
 use crate::plugins::prewarmer;
 use crate::query_router::Routes;
+use crate::schema::Schema;
 use crate::server::{Server, ServerParameters};
-use crate::sharding::ShardingFunction;
+use crate::sharding::{KeyType, Sharder, ShardingFunction};
 use crate::sql_observer::SqlObserver;
 use crate::stats::{AddressStats, ClientStats, ServerStats};
 
@@ -207,6 +208,9 @@ pub struct PoolSettings {
     // Sharding function.
     pub sharding_function: ShardingFunction,
 
+    /// The type of the pool's sharding keys.
+    pub sharding_key_type: KeyType,
+
     // Sharding key
     pub automatic_sharding_key: Option<String>,
 
@@ -253,6 +257,10 @@ pub struct PoolSettings {
     /// the tenant of the client's verified identity (`identity_tenant_parameter`).
     pub tenant_guard: Option<TenantGuard>,
 
+    /// A client's queries go to the shard of the tenant of its verified
+    /// identity (`tenant_shard`).
+    pub shard_by_tenant: bool,
+
     /// Batch size (rows, bytes) for plugins that rewrite result rows.
     pub plugin_response_batch_rows: usize,
     pub plugin_response_batch_bytes: usize,
@@ -262,6 +270,9 @@ pub struct PoolSettings {
 
     /// How the pool's queries are routed, by shape.
     pub routes: Routes,
+
+    /// The tables of the pool's database (`ConnectionPool::load_schema`).
+    pub schema: Arc<ArcSwap<Schema>>,
 
     /// Plugins
     pub plugins: Option<Plugins>,
@@ -286,6 +297,7 @@ impl Default for PoolSettings {
             db_activity_ttl: 15 * 60,
             table_mutation_cache_ms_ttl: 50,
             sharding_function: ShardingFunction::PgBigintHash,
+            sharding_key_type: KeyType::Int,
             automatic_sharding_key: None,
             healthcheck_delay: General::default_healthcheck_delay(),
             healthcheck_timeout: General::default_healthcheck_timeout(),
@@ -304,12 +316,26 @@ impl Default for PoolSettings {
             ),
             identity_required_for_plugins: false,
             tenant_guard: None,
+            shard_by_tenant: false,
             plugin_response_batch_rows: crate::config::Pool::default_plugin_response_batch_rows(),
             plugin_response_batch_bytes: crate::config::Pool::default_plugin_response_batch_bytes(),
             sql_observer: SqlObserver::default(),
             routes: Routes::default(),
+            schema: Arc::default(),
             plugins: None,
         }
+    }
+}
+
+impl PoolSettings {
+    /// The shard of a client's tenant, if the pool shards by it and the
+    /// tenant is a sharding key.
+    pub fn tenant_shard(&self, tenant: Option<&str>) -> Option<usize> {
+        if !self.shard_by_tenant {
+            return None;
+        }
+        let key = self.sharding_key_type.key(tenant?)?;
+        Sharder::new(self.shards, self.sharding_function).shard(&key)
     }
 }
 
@@ -610,6 +636,7 @@ impl ConnectionPool {
                             .query_parser_read_write_splitting,
                         primary_reads_enabled: pool_config.primary_reads_enabled,
                         sharding_function: pool_config.sharding_function,
+                        sharding_key_type: pool_config.sharding_key_type,
                         db_activity_based_routing: pool_config.db_activity_based_routing,
                         db_activity_init_delay: pool_config.db_activity_init_delay,
                         db_activity_ttl: pool_config.db_activity_ttl,
@@ -641,6 +668,7 @@ impl ConnectionPool {
                             Some(ref parameter) => Some(TenantGuard::new(parameter)?),
                             None => None,
                         },
+                        shard_by_tenant: pool_config.shard_by_tenant,
                         plugin_response_batch_rows: pool_config.plugin_response_batch_rows,
                         plugin_response_batch_bytes: pool_config.plugin_response_batch_bytes,
                         sql_observer: SqlObserver::new(
@@ -652,6 +680,7 @@ impl ConnectionPool {
                             &identifier,
                         ),
                         routes: Routes::default(),
+                        schema: Arc::default(),
                         plugins: pool_config
                             .plugins_inheriting(config.plugins.as_ref())
                             .cloned(),
@@ -743,6 +772,53 @@ impl ConnectionPool {
         }
 
         Ok(())
+    }
+
+    /// Read the tables of the pool's database from its first shard: every
+    /// shard has the same ones. If they can't be read, the schema stays as
+    /// it was.
+    pub async fn load_schema(&self) {
+        let Some(key) = &self.settings.automatic_sharding_key else {
+            return;
+        };
+
+        let mut values = Err(Error::AllServersDown);
+        for server in self.databases.first().into_iter().flatten() {
+            if let Ok(mut server) = server.get().await {
+                values = server.rows(&Schema::query(key)).await;
+                break;
+            }
+        }
+
+        let (db, user) = (&self.settings.db, &self.settings.user.username);
+        let values = match values {
+            Ok(values) => values,
+            Err(err) => {
+                error!(
+                    "[pool: {}][user: {}] schema not loaded: {:?}",
+                    db, user, err
+                );
+                return;
+            }
+        };
+        let schema = Schema::new(&values);
+        info!(
+            "[pool: {}][user: {}] schema loaded: {} tables, {} sharded",
+            db,
+            user,
+            schema.sharded.len(),
+            schema.sharded.values().filter(|sharded| **sharded).count(),
+        );
+        self.settings.schema.store(Arc::new(schema));
+
+        let key_type = self.settings.sharding_key_type;
+        let mismatched = Schema::mismatched(&values, key_type);
+        if let Some(table) = mismatched.first() {
+            warn!(
+                "[pool: {}][user: {}] sharding_key_type is {}, but {} has another type in {} tables, {} for one",
+                db, user, key_type, key, mismatched.len(), table
+            );
+        }
     }
 
     /// The pool can be used by clients.
@@ -1336,6 +1412,14 @@ pub fn get_pool(db: &str, user: &str) -> Option<ConnectionPool> {
 /// Get a pointer to all configured pools.
 pub fn get_all_pools() -> HashMap<PoolIdentifier, ConnectionPool> {
     (*(*POOLS.load())).clone()
+}
+
+/// Read the tables of every pool: at startup, and at a reload, which is how
+/// pgcat hears that they changed.
+pub fn load_schemas() {
+    for pool in get_all_pools().into_values() {
+        tokio::task::spawn(async move { pool.load_schema().await });
+    }
 }
 
 #[cfg(test)]
