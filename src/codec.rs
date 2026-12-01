@@ -14,9 +14,12 @@ pub const INT4_OID: i32 = 23;
 pub const TEXT_OID: i32 = 25;
 pub const OID_OID: i32 = 26;
 pub const JSON_OID: i32 = 114;
+pub const FLOAT4_OID: i32 = 700;
+pub const FLOAT8_OID: i32 = 701;
 pub const UNKNOWN_OID: i32 = 705;
 pub const BPCHAR_OID: i32 = 1042;
 pub const VARCHAR_OID: i32 = 1043;
+pub const NUMERIC_OID: i32 = 1700;
 pub const UUID_OID: i32 = 2950;
 pub const JSONB_OID: i32 = 3802;
 
@@ -81,6 +84,22 @@ pub fn text_to_binary(type_oid: i32, text: &[u8]) -> Result<Vec<u8>, Error> {
             .map_err(|_| invalid(type_oid))?
             .to_be_bytes()
             .to_vec(),
+
+        FLOAT4_OID => as_str()?
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| invalid(type_oid))?
+            .to_be_bytes()
+            .to_vec(),
+
+        FLOAT8_OID => as_str()?
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| invalid(type_oid))?
+            .to_be_bytes()
+            .to_vec(),
+
+        NUMERIC_OID => numeric_binary(as_str()?).ok_or_else(|| invalid(type_oid))?,
 
         BYTEA_OID => {
             let hex = as_str()?
@@ -149,6 +168,14 @@ pub fn binary_to_text(type_oid: i32, binary: &[u8]) -> Result<Vec<u8>, Error> {
             .to_string()
             .into_bytes(),
 
+        FLOAT4_OID => float_text(f32::from_be_bytes(fixed(4)?.try_into().unwrap())).into_bytes(),
+
+        FLOAT8_OID => float_text(f64::from_be_bytes(fixed(8)?.try_into().unwrap())).into_bytes(),
+
+        NUMERIC_OID => numeric_text(binary)
+            .ok_or_else(|| invalid(type_oid))?
+            .into_bytes(),
+
         BYTEA_OID => format!("\\x{}", encode_hex(binary)).into_bytes(),
 
         UUID_OID => {
@@ -165,6 +192,107 @@ pub fn binary_to_text(type_oid: i32, binary: &[u8]) -> Result<Vec<u8>, Error> {
         }
 
         _ => return Err(unsupported(type_oid)),
+    })
+}
+
+/// The text of a float. Postgres reads it, but writes some floats in
+/// another notation: `1e+20` is all its digits here.
+pub fn float_text(float: impl ToString) -> String {
+    float.to_string().replace("inf", "Infinity")
+}
+
+/// The signs of a numeric in binary form. A positive one's is 0.
+const NUMERIC_NEGATIVE: u16 = 0x4000;
+const NUMERIC_NAN: u16 = 0xC000;
+const NUMERIC_INFINITY: u16 = 0xD000;
+const NUMERIC_NEGATIVE_INFINITY: u16 = 0xF000;
+
+/// The text of a numeric in binary form: 16-bit words, which are a count of
+/// digits, the weight of the first digit, a sign, a count of decimals, and
+/// the digits. A digit is four decimal digits, and counts 10000 to the power
+/// of its weight: one less than the weight of the digit before it.
+fn numeric_text(binary: &[u8]) -> Option<String> {
+    let words: Vec<u16> = binary
+        .chunks(2)
+        .map(|word| Some(u16::from_be_bytes(word.try_into().ok()?)))
+        .collect::<Option<_>>()?;
+    let [count, weight, sign, decimals, digits @ ..] = &words[..] else {
+        return None;
+    };
+    if digits.len() != usize::from(*count) || digits.iter().any(|digit| *digit >= 10000) {
+        return None;
+    }
+    let (weight, decimals) = (i32::from(*weight as i16), usize::from(*decimals));
+
+    let sign = match *sign {
+        0 => "",
+        NUMERIC_NEGATIVE => "-",
+        NUMERIC_NAN => return Some("NaN".into()),
+        NUMERIC_INFINITY => return Some("Infinity".into()),
+        NUMERIC_NEGATIVE_INFINITY => return Some("-Infinity".into()),
+        _ => return None,
+    };
+    // The digit of a weight, in decimal: zeros if the numeric has none.
+    let digit = |of: i32| {
+        let at = usize::try_from(weight - of).ok();
+        format!("{:04}", at.and_then(|at| digits.get(at)).unwrap_or(&0))
+    };
+    let whole: String = (0..=weight.max(0)).rev().map(digit).collect();
+    let fraction: String = (1..=decimals.div_ceil(4) as i32)
+        .map(|below| digit(-below))
+        .collect();
+
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    Some(match decimals {
+        0 => format!("{sign}{whole}"),
+        _ => format!("{sign}{whole}.{}", &fraction[..decimals]),
+    })
+}
+
+/// The binary form of a numeric in text, as Postgres writes it: `-12.50`,
+/// without an exponent.
+fn numeric_binary(text: &str) -> Option<Vec<u8>> {
+    let words = |sign: u16, weight: i16, decimals: i16, digits: &[u16]| {
+        let header = [digits.len() as u16, weight as u16, sign, decimals as u16];
+        let words = header.iter().chain(digits);
+        words.flat_map(|word| word.to_be_bytes()).collect()
+    };
+    let (sign, text) = match text {
+        "NaN" => return Some(words(NUMERIC_NAN, 0, 0, &[])),
+        "Infinity" => return Some(words(NUMERIC_INFINITY, 0, 0, &[])),
+        "-Infinity" => return Some(words(NUMERIC_NEGATIVE_INFINITY, 0, 0, &[])),
+        _ => match text.strip_prefix('-') {
+            Some(text) => (NUMERIC_NEGATIVE, text),
+            None => (0, text),
+        },
+    };
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let mut decimal_digits = whole.bytes().chain(fraction.bytes());
+    if whole.len() + fraction.len() == 0 || !decimal_digits.all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+
+    // Four decimal digits to a digit, and the point between two digits.
+    let zeros = |digits: &str| "0".repeat(digits.len().next_multiple_of(4) - digits.len());
+    let decimal_digits = format!("{}{whole}{fraction}{}", zeros(whole), zeros(fraction));
+    let mut digits: Vec<u16> = decimal_digits
+        .as_bytes()
+        .chunks(4)
+        .map(|digit| std::str::from_utf8(digit).ok()?.parse().ok())
+        .collect::<Option<_>>()?;
+
+    // Postgres writes no zero digit at either end.
+    let leading = digits.iter().take_while(|digit| **digit == 0).count();
+    digits.drain(..leading);
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    let weight = i16::try_from(whole.len().div_ceil(4) as isize - 1 - leading as isize).ok()?;
+    let decimals = i16::try_from(fraction.len()).ok()?;
+    Some(match digits.is_empty() {
+        true => words(0, 0, decimals, &[]),
+        false => words(sign, weight, decimals, &digits),
     })
 }
 
@@ -274,6 +402,96 @@ mod tests {
     }
 
     #[test]
+    fn floats_round_trip() {
+        round_trip(FLOAT4_OID, "0.1", &0.1_f32.to_be_bytes());
+        round_trip(FLOAT8_OID, "-1.5", &(-1.5_f64).to_be_bytes());
+        round_trip(FLOAT8_OID, "3", &3_f64.to_be_bytes());
+        round_trip(FLOAT8_OID, "Infinity", &f64::INFINITY.to_be_bytes());
+        round_trip(FLOAT8_OID, "-Infinity", &f64::NEG_INFINITY.to_be_bytes());
+        round_trip(FLOAT8_OID, "NaN", &f64::NAN.to_be_bytes());
+
+        // Postgres writes it `1e+20`.
+        assert_eq!(
+            binary_to_text(FLOAT8_OID, &1e20_f64.to_be_bytes()).unwrap(),
+            b"100000000000000000000"
+        );
+        assert_eq!(
+            text_to_binary(FLOAT8_OID, b"1e+20").unwrap(),
+            1e20_f64.to_be_bytes()
+        );
+    }
+
+    /// A numeric in binary form.
+    fn numeric(words: &[u16]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_be_bytes()).collect()
+    }
+
+    #[test]
+    fn numerics_round_trip() {
+        for (text, words) in [
+            // Words: digits, weight, sign, decimals, then the digits.
+            ("0", &[0, 0, 0, 0][..]),
+            ("0.00", &[0, 0, 0, 2]),
+            ("1", &[1, 0, 0, 0, 1]),
+            ("-1", &[1, 0, 0x4000, 0, 1]),
+            ("9999", &[1, 0, 0, 0, 9999]),
+            ("10000", &[1, 1, 0, 0, 1]),
+            ("100000000", &[1, 2, 0, 0, 1]),
+            ("12345.678", &[3, 1, 0, 3, 1, 2345, 6780]),
+            ("-12.50", &[2, 0, 0x4000, 2, 12, 5000]),
+            ("1.0000", &[1, 0, 0, 4, 1]),
+            ("0.5", &[1, 0xffff, 0, 1, 5000]),
+            ("0.00000001", &[1, 0xfffe, 0, 8, 1]),
+            ("100020003.00040005", &[5, 2, 0, 8, 1, 2, 3, 4, 5]),
+            ("NaN", &[0, 0, 0xC000, 0]),
+            ("Infinity", &[0, 0, 0xD000, 0]),
+            ("-Infinity", &[0, 0, 0xF000, 0]),
+        ] {
+            round_trip(NUMERIC_OID, text, &numeric(words));
+        }
+
+        // Postgres 14 writes an infinity with decimals.
+        assert_eq!(
+            binary_to_text(NUMERIC_OID, &numeric(&[0, 0, 0xD000, 0x20])).unwrap(),
+            b"Infinity"
+        );
+
+        // As long as a numeric gets.
+        let long = format!("{}.{}", "9".repeat(131072), "9".repeat(16383));
+        let binary = text_to_binary(NUMERIC_OID, long.as_bytes()).unwrap();
+        assert_eq!(
+            binary_to_text(NUMERIC_OID, &binary).unwrap(),
+            long.as_bytes()
+        );
+    }
+
+    #[test]
+    fn numerics_that_are_not_are_invalid() {
+        for text in ["", ".", "-", "1e5", "1.2.3", "+1", " 1", "1,5", "abc"] {
+            assert!(
+                text_to_binary(NUMERIC_OID, text.as_bytes()).is_err(),
+                "{text}"
+            );
+        }
+        for words in [
+            &[][..],
+            &[0, 0, 0],
+            // Fewer digits than it says, and more.
+            &[2, 0, 0, 0, 1],
+            &[0, 0, 0, 0, 1],
+            // A digit over 9999, and a sign that isn't one.
+            &[1, 0, 0, 0, 10000],
+            &[1, 0, 0x1234, 0, 1],
+        ] {
+            assert!(
+                binary_to_text(NUMERIC_OID, &numeric(words)).is_err(),
+                "{words:?}"
+            );
+        }
+        assert!(binary_to_text(NUMERIC_OID, &[0; 9]).is_err());
+    }
+
+    #[test]
     fn test_uuid_spellings() {
         let canonical = b"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".to_vec();
         for spelling in [
@@ -303,10 +521,10 @@ mod tests {
         assert!(binary_to_text(JSONB_OID, b"{}").is_err());
 
         // Unknown types are never guessed.
-        assert!(text_to_binary(1700, b"1.5").is_err());
-        assert!(binary_to_text(1700, &[0]).is_err());
+        assert!(text_to_binary(1114, b"2026-01-01").is_err());
+        assert!(binary_to_text(1114, &[0]).is_err());
 
         // Same format: nothing to convert, even for unknown types.
-        assert_eq!(convert(1700, b"1.5", 0, 0).unwrap(), b"1.5");
+        assert_eq!(convert(1114, b"2026-01-01", 0, 0).unwrap(), b"2026-01-01");
     }
 }

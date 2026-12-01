@@ -60,6 +60,8 @@ pub const UNSUPPORTED: &str = "0A000";
 pub const PROTOCOL_VIOLATION: &str = "08P01";
 /// Too many parameters, or another limit: program_limit_exceeded.
 pub const LIMIT_EXCEEDED: &str = "54000";
+/// A number is too large: numeric_value_out_of_range.
+pub const OUT_OF_RANGE: &str = "22003";
 /// `SET PGCAT_IDENTITY` with a token pgcat refused:
 /// invalid_authorization_specification.
 pub const IDENTITY_REFUSED: &str = "28000";

@@ -1,7 +1,12 @@
 //! Statements that no one shard can answer. Every shard runs such a
 //! statement, and pgcat merges their replies into one.
 //!
-//! `plan` says how, for a statement the query router found no shard for.
+//! `plan` says how, for a statement the query router found no shard for,
+//! and a `Gather` does the merging.
+
+mod gather;
+
+pub use gather::Gather;
 
 use crate::query_router::writes;
 use crate::schema::Schema;
