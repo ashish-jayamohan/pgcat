@@ -132,6 +132,7 @@ impl CachedClient {
                 hash,
                 rewritten,
                 label: label.map(Box::new),
+                lists: None,
             }),
         );
     }
@@ -154,6 +155,7 @@ impl CachedClient {
                 hash,
                 rewritten,
                 label: None,
+                lists: None,
             }),
         );
     }
@@ -198,7 +200,7 @@ impl CachedClient {
         let parse = parse_message(name, cached);
         let hash = parse.get_hash();
         let shared = cache.get_or_insert(&parse, hash);
-        let replanned = Cached::replanned(self.map.cached(name), shared, hash, rewritten);
+        let replanned = Cached::replanned(self.map.cached(name), shared, hash, rewritten, None);
         self.map.cache(name.to_string(), Some(replanned));
     }
 
@@ -877,10 +879,11 @@ fn layout() {
     let shared = std::mem::size_of::<SharedSnap>();
     assert!(shared <= 56, "{}", shared);
     // The map's entry per statement (each hash bucket), with the observer's
-    // boxed label: was the renamed Parse's Arc and its hash, 16 B.
-    // 32 B on x86_64; the 44 B `Snap` is allocated only for a labelled one.
+    // boxed label and the statement's IN lists: was the renamed Parse's Arc
+    // and its hash, 16 B. 40 B on x86_64; the 44 B `Snap` is allocated only
+    // for a labelled one.
     let cached = std::mem::size_of::<Cached>();
-    assert!(cached <= 32, "{}", cached);
+    assert!(cached <= 40, "{}", cached);
     println!(
         "layout: header {} B, statement entry {} B, portal entry {} B; \
          cache off {} B; cache on fresh {} B, with the unnamed statement {} B, \

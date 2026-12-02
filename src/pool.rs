@@ -1,6 +1,4 @@
 use arc_swap::ArcSwap;
-use async_trait::async_trait;
-use bb8::{ManageConnection, Pool, PooledConnection, QueueStrategy};
 use chrono::naive::NaiveDateTime;
 use log::{debug, error, info, warn};
 use lru::LruCache;
@@ -16,7 +14,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::config::{
@@ -24,6 +22,7 @@ use crate::config::{
 };
 use crate::errors::Error;
 use crate::identity::TenantGuard;
+use crate::in_lists::{self, InLists};
 
 use crate::auth_passthrough::AuthPassthrough;
 use crate::messages::Parse;
@@ -34,6 +33,9 @@ use crate::server::{Server, ServerParameters};
 use crate::sharding::{KeyType, Sharder, ShardingFunction};
 use crate::sql_observer::SqlObserver;
 use crate::stats::{AddressStats, ClientStats, ServerStats};
+
+pub(crate) mod connections;
+pub use connections::{Options, Pool, PooledConnection, State};
 
 pub type ProcessId = i32;
 pub type SecretKey = i32;
@@ -243,6 +245,12 @@ pub struct PoolSettings {
     /// Send the client's `application_name` to the server at checkout.
     pub sync_application_name: bool,
 
+    /// Send IN lists of parameters as arrays (`in_lists`).
+    pub normalize_in_lists: bool,
+
+    /// Shards that write for one statement commit in two phases (`two_phase`).
+    pub two_phase_commit: bool,
+
     /// Reject unparseable queries when plugins are configured.
     pub plugins_require_parse: bool,
 
@@ -313,6 +321,8 @@ impl Default for PoolSettings {
             auth_query_user: None,
             auth_query_password: None,
             sync_application_name: crate::config::Pool::default_sync_application_name(),
+            normalize_in_lists: false,
+            two_phase_commit: false,
             plugins_require_parse: false,
             plugin_hook_timeout: std::time::Duration::from_millis(
                 crate::config::Pool::default_plugin_hook_timeout(),
@@ -346,8 +356,8 @@ impl PoolSettings {
 /// The globally accessible connection pool.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectionPool {
-    /// The pools handled internally by bb8.
-    databases: Arc<Vec<Vec<Pool<ServerPool>>>>,
+    /// The pool of each server, by shard.
+    databases: Arc<Vec<Vec<Pool>>>,
 
     /// The addresses (host, port, role) to handle
     /// failover and load balancing deterministically.
@@ -403,7 +413,7 @@ impl ConnectionPool {
 
                 if let Some(pool) = &old_pool_ref {
                     // If the pool hasn't changed, get existing reference and insert it into the new_pools.
-                    // We replace all pools at the end, but if the reference is kept, the pool won't get re-created (bb8).
+                    // We replace all pools at the end, but if the reference is kept, the pool won't get re-created.
                     if pool.config_hash == new_pool_hash_value {
                         info!(
                             "[pool: {}][user: {}] has not changed",
@@ -567,31 +577,28 @@ impl ConnectionPool {
                             .min()
                             .unwrap();
 
-                        let queue_strategy = match config.general.server_round_robin {
-                            true => QueueStrategy::Fifo,
-                            false => QueueStrategy::Lifo,
-                        };
-
                         debug!(
                             "[pool: {}][user: {}] Pool reaper rate: {}ms",
                             pool_name, user.username, reaper_rate
                         );
 
-                        let pool = Pool::builder()
-                            .max_size(user.pool_size)
-                            .min_idle(user.min_pool_size)
-                            .connection_timeout(std::time::Duration::from_millis(connect_timeout))
-                            .idle_timeout(Some(std::time::Duration::from_millis(idle_timeout)))
-                            .max_lifetime(Some(std::time::Duration::from_millis(server_lifetime)))
-                            .reaper_rate(std::time::Duration::from_millis(reaper_rate))
-                            .queue_strategy(queue_strategy)
-                            .test_on_check_out(false);
+                        let pool = Pool::new(
+                            manager,
+                            Options {
+                                max_size: user.pool_size,
+                                reserve_size: user.reserve_pool_size,
+                                min_idle: user.min_pool_size.unwrap_or(0),
+                                connect_timeout: Duration::from_millis(connect_timeout),
+                                idle_timeout: Duration::from_millis(idle_timeout),
+                                max_lifetime: Duration::from_millis(server_lifetime),
+                                reaper_rate: Duration::from_millis(reaper_rate),
+                                round_robin: config.general.server_round_robin,
+                            },
+                        );
 
-                        let pool = if config.general.validate_config {
-                            pool.build(manager).await?
-                        } else {
-                            pool.build_unchecked(manager)
-                        };
+                        if config.general.validate_config {
+                            pool.fill().await?;
+                        }
 
                         pools.push(pool);
                         servers.push(address);
@@ -663,6 +670,8 @@ impl ConnectionPool {
                         auth_query_user: pool_config.auth_query_user.clone(),
                         auth_query_password: pool_config.auth_query_password.clone(),
                         sync_application_name: pool_config.sync_application_name,
+                        normalize_in_lists: pool_config.normalize_in_lists,
+                        two_phase_commit: pool_config.two_phase_commit,
                         plugins_require_parse: pool_config.plugins_require_parse,
                         plugin_hook_timeout: std::time::Duration::from_millis(
                             pool_config.plugin_hook_timeout,
@@ -868,7 +877,7 @@ impl ConnectionPool {
         shard: Option<usize>,       // shard number
         role: Option<Role>,         // primary or replica
         client_stats: &ClientStats, // client id
-    ) -> Result<(PooledConnection<'_, ServerPool>, Address), Error> {
+    ) -> Result<(PooledConnection, Address), Error> {
         let effective_shard_id = if self.shards() == 1 {
             // The base, unsharded case
             Some(0)
@@ -1216,8 +1225,8 @@ impl ConnectionPool {
         databases
     }
 
-    /// Get pool state for a particular shard server as reported by bb8.
-    pub fn pool_state(&self, shard: usize, server: usize) -> bb8::State {
+    /// Get pool state for a particular shard server.
+    pub fn pool_state(&self, shard: usize, server: usize) -> State {
         self.databases[shard][server].state()
     }
 
@@ -1229,6 +1238,18 @@ impl ConnectionPool {
         self.databases
             .iter()
             .all(|shard| shard.iter().any(|server| server.state().connections >= min))
+    }
+
+    /// A connection to the primary of `shard`, for a statement of pgcat's own.
+    pub async fn primary(&self, shard: usize) -> Result<PooledConnection, Error> {
+        let addresses = self.addresses.get(shard).into_iter().flatten();
+        let servers = self.databases.get(shard).into_iter().flatten();
+        for (address, server) in addresses.zip(servers) {
+            if address.role == Role::Primary {
+                return server.get().await;
+            }
+        }
+        Err(Error::InvalidShardId(shard))
     }
 
     /// Get the address information for a shard server.
@@ -1262,18 +1283,31 @@ impl ConnectionPool {
         }
     }
 
-    /// Register a parse statement to the pool's cache and return the rewritten parse
+    /// Register a parse statement to the pool's cache and return the rewritten
+    /// parse with its hash. Where the pool sends IN lists as arrays
+    /// (`normalize_in_lists`), the statement is cached so, and the client's
+    /// lists are returned too.
     ///
     /// Do not pass an anonymous parse statement to this function
-    pub fn register_parse_to_cache(&self, hash: u64, parse: &Parse) -> Option<Arc<Parse>> {
+    pub fn register_parse_to_cache(
+        &self,
+        parse: Parse,
+    ) -> Option<(Arc<Parse>, u64, Option<Arc<InLists>>)> {
         // We should only be calling this function if the cache is enabled
-        match self.prepared_statement_cache {
-            Some(ref prepared_statement_cache) => {
-                let mut cache = prepared_statement_cache.lock();
-                Some(cache.get_or_insert(parse, hash))
+        let cache = self.prepared_statement_cache.as_ref()?;
+        let lists = match self.settings.normalize_in_lists {
+            true => in_lists::normalize(parse.query(), parse.param_types()),
+            false => None,
+        };
+        let (parse, lists) = match lists {
+            Some((query, types, lists)) => {
+                let parse = parse.with_query(query).with_appended_params(0, &types);
+                (parse, Some(Arc::new(lists)))
             }
-            None => None,
-        }
+            None => (parse, None),
+        };
+        let hash = parse.get_hash();
+        Some((cache.lock().get_or_insert(&parse, hash), hash, lists))
     }
 
     /// Promote a prepared statement hash in the LRU
@@ -1286,7 +1320,7 @@ impl ConnectionPool {
     }
 }
 
-/// Wrapper for the bb8 connection pool.
+/// Opens the connections of a pool.
 pub struct ServerPool {
     /// Server address.
     address: Address,
@@ -1343,13 +1377,9 @@ impl ServerPool {
     }
 }
 
-#[async_trait]
-impl ManageConnection for ServerPool {
-    type Connection = Server;
-    type Error = Error;
-
-    /// Attempts to create a new connection.
-    async fn connect(&self) -> Result<Self::Connection, Self::Error> {
+impl ServerPool {
+    /// Opens a connection to the server, ready for a client.
+    pub async fn connect(&self) -> Result<Server, Error> {
         info!("Creating a new server connection {:?}", self.address);
 
         let stats = Arc::new(ServerStats::new(
@@ -1357,10 +1387,7 @@ impl ManageConnection for ServerPool {
             tokio::time::Instant::now(),
         ));
 
-        stats.register(stats.clone());
-
-        // Connect to the PostgreSQL server.
-        match Server::startup(
+        let mut conn = Server::startup(
             &self.address,
             &self.user,
             &self.database,
@@ -1371,41 +1398,24 @@ impl ManageConnection for ServerPool {
             self.log_client_parameter_status_changes,
             self.prepared_statement_cache_size,
         )
-        .await
-        {
-            Ok(mut conn) => {
-                if let Some(ref plugins) = self.plugins {
-                    if let Some(ref prewarmer) = plugins.prewarmer {
-                        let mut prewarmer = prewarmer::Prewarmer {
-                            enabled: prewarmer.enabled,
-                            server: &mut conn,
-                            queries: &prewarmer.queries,
-                        };
+        .await?;
 
-                        prewarmer.run().await?;
-                    }
-                }
+        // Registered once there's a server to drop: it's what reports the
+        // disconnect, also when the client that waits for it gives up.
+        stats.register(stats.clone());
 
-                stats.idle();
-                Ok(conn)
-            }
-            Err(err) => {
-                stats.disconnect();
-                Err(err)
-            }
+        if let Some(prewarmer) = self.plugins.as_ref().and_then(|p| p.prewarmer.as_ref()) {
+            let mut prewarmer = prewarmer::Prewarmer {
+                enabled: prewarmer.enabled,
+                server: &mut conn,
+                queries: &prewarmer.queries,
+            };
+
+            prewarmer.run().await?;
         }
-    }
 
-    /// Determines if the connection is still connected to the database.
-    async fn is_valid(&self, _conn: &mut Self::Connection) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    /// Synchronously determine if the connection is no longer usable, if possible.
-    fn has_broken(&self, conn: &mut Self::Connection) -> bool {
-        // A transaction left open, by an error on the way, ends with its
-        // connection: it's rolled back.
-        conn.is_bad() || conn.in_transaction()
+        stats.idle();
+        Ok(conn)
     }
 }
 

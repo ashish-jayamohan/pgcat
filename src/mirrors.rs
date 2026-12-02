@@ -1,13 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A mirrored PostgreSQL client.
 /// Packets arrive to us through a channel from the main client and we send them to the server.
-use bb8::Pool;
 use bytes::{Bytes, BytesMut};
 use parking_lot::RwLock;
 
 use crate::config::{get_config, Address, Role, User};
-use crate::pool::{ClientServerMap, ServerPool};
+use crate::pool::{ClientServerMap, Options, Pool, ServerPool};
 use log::{error, info, trace, warn};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
@@ -20,7 +20,7 @@ pub struct MirroredClient {
 }
 
 impl MirroredClient {
-    async fn create_pool(&self) -> Pool<ServerPool> {
+    fn create_pool(&self) -> Pool {
         let config = get_config();
         let default = std::time::Duration::from_millis(10_000).as_millis() as u64;
         let (connection_timeout, idle_timeout, _cfg, prepared_statement_cache_size) =
@@ -46,19 +46,24 @@ impl MirroredClient {
             prepared_statement_cache_size,
         );
 
-        Pool::builder()
-            .max_size(1)
-            .connection_timeout(std::time::Duration::from_millis(connection_timeout))
-            .idle_timeout(Some(std::time::Duration::from_millis(idle_timeout)))
-            .test_on_check_out(false)
-            .build(manager)
-            .await
-            .unwrap()
+        Pool::new(
+            manager,
+            Options {
+                max_size: 1,
+                reserve_size: 0,
+                min_idle: 0,
+                connect_timeout: Duration::from_millis(connection_timeout),
+                idle_timeout: Duration::from_millis(idle_timeout),
+                max_lifetime: Duration::from_secs(30 * 60),
+                reaper_rate: Duration::from_secs(30),
+                round_robin: true,
+            },
+        )
     }
 
     pub fn start(mut self) {
         tokio::spawn(async move {
-            let pool = self.create_pool().await;
+            let pool = self.create_pool();
             let address = self.address.clone();
             loop {
                 let mut server = match pool.get().await {

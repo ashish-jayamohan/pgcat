@@ -175,6 +175,34 @@ default: 5
 
 Number of worker threads the Runtime will use (4 by default).
 
+### node_id
+```
+path: general.node_id
+default: 0
+```
+
+This instance's number, from 0 to 63, in the ids of `pgcat.next_id()`. Give each PgCat instance
+in front of the same databases its own: two with the same number can return the same id.
+
+`SELECT pgcat.next_id()` is answered by PgCat, not by a server, with a new `bigint` for a row of
+a sharded table. A sequence of each shard's gives the same numbers on every shard; these ids are
+the same on none. An id is the milliseconds since 2020 (41 bits), a sequence number within the
+millisecond, and the `node_id` (6 bits), so an instance's later ids are greater.
+
+- `SELECT pgcat.next_id()`, or `pgcat.next_id(64)`: 16 bits of sequence number, 63 bits in all.
+- `SELECT pgcat.next_id(53)`: 6 bits of sequence number, 53 bits in all, which a JavaScript
+  `Number` holds exactly.
+
+What to know:
+
+- The statement has to be on its own, as a simple query or a prepared statement. PgCat doesn't
+  see a call inside another statement (`INSERT ... VALUES (pgcat.next_id())`): the server gets it,
+  and has no such function.
+- An id says nothing of the shard its row is on.
+- More ids in a millisecond than its sequence numbers (65536, or 64 of the 53 bit ids) take the
+  next millisecond's, so a long burst runs ahead of the clock. An instance restarted within that
+  lead, or after its clock was set back, could return an id again.
+
 ### plugin_hook_concurrency
 ```
 path: general.plugin_hook_concurrency
@@ -514,6 +542,76 @@ default: 0
 
 Size of the prepared statements cache. 0 means disabled.
 TODO: update documentation
+
+### normalize_in_lists
+```
+path: pools.<pool_name>.normalize_in_lists
+default: false
+```
+
+Send a prepared statement's `column IN ($1, $2, $3)` to the server as `column = ANY($1)` (`NOT IN` as
+`<> ALL`), so the statement is one entry of the prepared statements cache however long its lists are.
+Needs [`prepared_statements_cache_size`](#prepared_statements_cache_size). The client keeps its own
+parameters: pgcat packs a Bind's values into the array, and answers a Describe with one type for
+each value.
+
+Only a list of this shape is rewritten: two or more parameters and nothing else,
+numbered in order, each used once in the statement, declared as one type or as none, after a column's
+name that starts a condition (after `WHERE`, `AND`, `OR`, `NOT`, `ON`, `HAVING`, `WHEN` or `(`). Any
+other is sent as it is.
+
+What a client may see differently:
+
+- Binary values need their type: one the client declared in its Parse, or was told by a Describe of
+  the statement. Without it, or with text and binary values in one list, the Bind is an error
+  (`0A000`). Text values need nothing.
+- A Describe says `text` for the values of a list whose type pgcat has no array type for: any but
+  the common built-in ones, such as an enum. They are sent to the server as text.
+- A type the client declared for a list is declared for the array, and Postgres doesn't always
+  pick the same comparison for it as for `IN`: a `char(n)` column and values declared `text` are
+  compared as text, so a value's trailing spaces count. Types the client leaves to the server are
+  the column's, as for `IN`.
+- A column of an array type can't be compared so: its statement fails (`could not find array
+  type`). A cast on one of the values (`IN ($1::int[], $2)`) has the list sent as it is.
+- The position in a server's error counts in the rewritten statement.
+- An INSERT for several shards (see [`default_shard`](#default_shard)) can't have such a list.
+
+Text values are packed as they are, so the client's encoding has to be one where the bytes of `"`
+and `\` are only ever those characters, as in UTF8.
+
+### two_phase_commit
+```
+path: pools.<pool_name>.two_phase_commit
+default: false
+```
+
+The shards that write for one statement (an `INSERT` or a `COPY` that pgcat splits, see
+[`default_shard`](#default_shard)) commit in two phases, so that all of them commit or none does.
+Every primary needs `max_prepared_transactions` above 0, at least the pool's connections to it.
+
+How it goes: every shard but the last prepares its transaction (`PREPARE TRANSACTION`), which
+keeps it ready to commit whatever happens to pgcat or to the shard. Then the last shard commits,
+and that decides: the prepared transactions are committed after it. If a shard can't prepare, or
+the last one can't commit, all are rolled back, and the client gets that shard's error.
+
+A prepared transaction is named `pgcat_<shard>_<cluster>_<transaction>_<its shard>`, after the last
+shard's transaction: its shard number, its cluster's `system_identifier` and its transaction id.
+Every 10 seconds, and when it starts, pgcat looks on the pool's primaries for prepared
+transactions with such names (`pg_prepared_xacts`), asks the shard each one names how that
+transaction ended (`txid_status`), and ends them the same way. So a prepared transaction that a
+pgcat left, having stopped or lost a server, is ended by any pgcat with the pool.
+
+What to know:
+
+- Until its prepared transaction is ended, a shard's rows aren't there, and the rows it wrote stay
+  locked. A client that was told of the commit can find some shards' rows missing for that long.
+- pgcat only ends the prepared transactions of the pool's user, in the pool's databases, and only
+  while `two_phase_commit` is on. Before turning it off, or changing which cluster a shard number
+  is, see that `pg_prepared_xacts` has none left whose name starts with `pgcat_`: one that is left
+  has to be ended by hand (`COMMIT PREPARED`, `ROLLBACK PREPARED`).
+- A transaction that can't be prepared fails: one that used a temporary table, for one.
+- The last shard has to keep what it committed: with `synchronous_commit` off, or after a failover
+  to a replica that was behind, the other shards may have rows that it lost.
 
 ### sync_application_name
 ```
@@ -1004,8 +1102,9 @@ transaction, with no plugin hooks), and gets one reply:
 - Any other statement is refused with error `0A000`.
 
 The shards of an `INSERT` or a `COPY` each write in a transaction, and commit one after another
-once all have written. This isn't a two-phase commit: if a commit fails after another went
-through, the client gets error `XX000`, which says how many shards committed.
+once all have written. If a commit fails after another went through, the client gets error
+`XX000`, which says how many shards committed. With [`two_phase_commit`](#two_phase_commit), all
+of them commit or none does.
 
 A `SELECT` that pgcat runs itself is run by [DataFusion](https://datafusion.apache.org/), whose
 SQL isn't Postgres's in everything:
@@ -1195,6 +1294,16 @@ default: 0
 
 Minimum number of idle server connections to retain for this pool.
 
+### reserve_pool_size
+```
+path: pools.<pool_name>.users.<user_index>.reserve_pool_size
+default: 0
+```
+
+More server connections, over `pool_size`, for a client that has waited half its `connect_timeout`
+for one. They're closed like the others, at `idle_timeout`: until then `current_connections`
+can be up to `pool_size` + `reserve_pool_size`.
+
 ### statement_timeout
 ```
 path: pools.<pool_name>.users.<user_index>.statement_timeout
@@ -1223,6 +1332,10 @@ default: [["127.0.0.1", 5432, "primary"], ["localhost", 5432, "replica"]]
 ```
 
 Array of servers in the shard, each server entry is an array of `[host, port, role]`
+
+A host that starts with a slash is the directory of the server's UNIX socket, as for libpq:
+`["/var/run/postgresql", 5432, "primary"]` connects to `/var/run/postgresql/.s.PGSQL.5432`.
+There's no TLS over a UNIX socket.
 
 ### mirrors
 ```

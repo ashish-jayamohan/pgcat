@@ -7,7 +7,6 @@ use crate::identity::{
 };
 use crate::pool::BanReason;
 /// Handle clients by pretending to be a PostgreSQL server.
-use bb8::PooledConnection;
 use bytes::{Buf, BufMut, BytesMut};
 use futures::FutureExt;
 use log::{debug, error, info, trace, warn};
@@ -27,11 +26,12 @@ use crate::admin::{generate_server_parameters_for_admin, handle_admin};
 use crate::auth_passthrough::refetch_auth_hash;
 use crate::codec::{convert, TEXT_OID};
 use crate::config::{
-    get_config, get_idle_client_in_transaction_timeout, Address, AuthType, PoolMode,
+    get_config, get_idle_client_in_transaction_timeout, get_node_id, Address, AuthType, PoolMode,
 };
 use crate::constants::*;
 use crate::identity_label::{IdentityLapse, IdentityState};
 use crate::messages::*;
+use crate::next_id::{self, Ids};
 use crate::plugins::diagnostics::withhold_server_text;
 use crate::plugins::hook_errors::Hook;
 use crate::plugins::response::{PortalPlan, ResponseRewriter};
@@ -42,7 +42,7 @@ use crate::plugins::{
     PLUGIN_DENIED, PLUGIN_FAILED, PROTOCOL_VIOLATION, UNSUPPORTED,
 };
 use crate::pool::{
-    get_pool, pools_generation, ClientServerMap, ConnectionPool, PoolSettings, ServerPool,
+    get_pool, pools_generation, ClientServerMap, ConnectionPool, PoolSettings, PooledConnection,
 };
 use crate::query_router::{Command, QueryRouter, Route};
 use crate::relations::{Caller, RelationSnap};
@@ -53,6 +53,7 @@ use crate::sql_observer::{self, BindKey, ClientObserver, Gap, QueryAdmission, Sn
 use crate::stats::{ClientStats, ServerStats};
 use crate::tls::Tls;
 use crate::trace_context;
+use crate::two_phase;
 
 use tokio_rustls::server::TlsStream;
 
@@ -392,7 +393,7 @@ fn part_batch(
             response: parse_complete(),
         },
         ExtendedProtocolData::Bind { .. } => {
-            ExtendedProtocolData::create_new_bind(bind.clone(), None, None)
+            ExtendedProtocolData::create_new_bind(bind.clone(), None, None, None)
         }
         other => other.clone(),
     });
@@ -433,6 +434,9 @@ struct LocalStatement {
 
     /// Identity command run on Execute, instead of returning `execute_response`.
     identity_command: Option<IdentityAction>,
+
+    /// `pgcat.next_id()`: each Execute returns a new one of these.
+    ids: Option<&'static Ids>,
 
     /// The pool's plan generation when a plugin answered it, 0 for pgcat's
     /// own answers. Once the plugin configuration changed, its portals aren't
@@ -480,6 +484,18 @@ impl LocalStatement {
                 _ => None,
             },
             identity_command: Some(command),
+            ..Default::default()
+        }
+    }
+
+    fn next_id(ids: &'static Ids) -> LocalStatement {
+        LocalStatement {
+            row_description: Some(
+                next_id_row_description()[..]
+                    .try_into()
+                    .expect("valid RowDescription"),
+            ),
+            ids: Some(ids),
             ..Default::default()
         }
     }
@@ -2445,14 +2461,14 @@ where
     /// Check a server of `shard` out of the pool for the client's message
     /// with this `code`. `None` if there's none, or what was planned can't
     /// run anymore: the client was told.
-    async fn check_out<'a>(
+    async fn check_out(
         &mut self,
         query_router: &mut QueryRouter,
-        pool: &'a ConnectionPool,
+        pool: &ConnectionPool,
         shard: Option<usize>,
         code: u8,
         mut replanned: bool,
-    ) -> Result<Option<(PooledConnection<'a, ServerPool>, Address)>, Error> {
+    ) -> Result<Option<(PooledConnection, Address)>, Error> {
         debug!("Waiting for connection from pool");
         if !self.admin {
             self.stats.waiting();
@@ -2607,7 +2623,8 @@ where
 
     /// Run a statement on several shards, one after another, and send the
     /// client the one reply made of theirs. Shards that write commit once
-    /// all have written: an error before that rolls all of them back.
+    /// all have written: an error before that rolls all of them back, and
+    /// so does one of a commit, with `two_phase_commit`.
     async fn scatter(
         &mut self,
         Scatter {
@@ -2713,13 +2730,19 @@ where
         // A shard's COMMIT can fail too, as a deferred constraint does.
         let mut error = None;
         let mut committed = 0;
+        if pool.settings.two_phase_commit && writers.len() > 1 && !gather.failed() {
+            error = two_phase::commit(&mut writers).await?;
+        }
         for (mut writer, _) in writers {
             let server = &mut *writer;
-            if gather.failed() || error.is_some() {
-                server.query("ROLLBACK").await?;
-            } else {
-                error = server.run_statement("COMMIT").await?;
-                committed += usize::from(error.is_none());
+            // The two phases have ended every shard's.
+            if server.in_transaction() {
+                if gather.failed() || error.is_some() {
+                    server.query("ROLLBACK").await?;
+                } else {
+                    error = server.run_statement("COMMIT").await?;
+                    committed += usize::from(error.is_none());
+                }
             }
             self.check_in(server).await?;
         }
@@ -2804,7 +2827,7 @@ where
         mut rows: Rows,
         query_router: &QueryRouter,
         gather: &mut Gather,
-        writers: &mut [(PooledConnection<'_, ServerPool>, Address)],
+        writers: &mut [(PooledConnection, Address)],
         pool: &ConnectionPool,
     ) -> Result<BytesMut, Error> {
         write_all_flush(&mut self.write, &copy_in_response(rows.columns)).await?;
@@ -2959,9 +2982,9 @@ where
         }
     }
 
-    /// Answer identity commands sent as a simple Query, refuse queries that set
-    /// the tenant parameter, and forget the identity on `DISCARD ALL` / `RESET ALL`.
-    /// Returns true if the client has been answered.
+    /// Answer `pgcat.next_id()` and identity commands sent as a simple Query,
+    /// refuse queries that set the tenant parameter, and forget the identity on
+    /// `DISCARD ALL` / `RESET ALL`. Returns true if the client has been answered.
     async fn handle_identity_query(
         &mut self,
         query_router: &QueryRouter,
@@ -2969,6 +2992,18 @@ where
         server: Option<&mut Server>,
     ) -> Result<bool, Error> {
         let text = query_text(message);
+
+        if let Some(ids) = next_id::asked(text) {
+            let mut response = next_id_row_description();
+            response.put(next_id_rows(ids));
+            response.put(ready_for_query_status(
+                server.map_or(b'I', |server| server.transaction_status()),
+            ));
+
+            write_all_flush(&mut self.write, &response).await?;
+            return Ok(true);
+        }
+
         let guard = query_router.pool_settings().tenant_guard.as_ref();
         let may_refuse = guard.is_some_and(|guard| guard.might_refuse(text));
 
@@ -3524,8 +3559,14 @@ where
 
         self.parse_meta = Snap::Unparsed;
 
-        // Identity commands are answered by pgcat and never reach the server.
+        // `pgcat.next_id()` and identity commands are answered by pgcat and
+        // never reach the server.
         let text = query_text(&message);
+        if let Some(ids) = next_id::asked(text) {
+            self.parse_meta = Snap::Excluded;
+            return self.buffer_local_parse(&message, LocalStatement::next_id(ids), 0);
+        }
+
         let guard = pool.settings.tenant_guard.as_ref();
         let mut effects = Effects::default();
         if might_concern_identity(text) || guard.is_some_and(|guard| guard.might_refuse(text)) {
@@ -3661,7 +3702,8 @@ where
                     data,
                     metadata: Some((_, parse, _)),
                     plan: None,
-                } => binds.push((index, data, parse)),
+                    lists,
+                } => binds.push((index, data, parse, lists.is_some())),
                 // Of the portal.
                 ExtendedProtocolData::Describe {
                     data, plan: None, ..
@@ -3673,7 +3715,7 @@ where
                 _ => return Err(NOT_ONE_EXECUTE),
             }
         }
-        let (&[(index, bound, parse)], &[fetch], true) =
+        let (&[(index, bound, parse, listed)], &[fetch], true) =
             (&binds[..], &fetches[..], alone && self.transaction_mode)
         else {
             return Err(NOT_ONE_EXECUTE);
@@ -3688,6 +3730,10 @@ where
         let gather = Gather::new(plan, bind.params().result_formats(), described)
             .ok_or(NEEDS_EVERY_ROW)?
             .fetching(fetch);
+        // The router has read the client's values.
+        if let Some(why) = self.pack_in_lists().map_err(|_| NOT_ONE_EXECUTE)? {
+            return Err(why);
+        }
         let batch = &mut self.extended_protocol_data_buffer;
         // Each shard says the types of the values to combine.
         if combines && !described {
@@ -3696,12 +3742,15 @@ where
             let describe = BytesMut::try_from(describe).map_err(|_| NOT_ONE_EXECUTE)?;
             batch.insert(
                 index + 1,
-                ExtendedProtocolData::create_new_describe(describe, None, None),
+                ExtendedProtocolData::create_new_describe(describe, None, None, None),
             );
         }
 
         let parts = shards.into_iter().map(|(shard, rows)| {
             let batch = match rows {
+                // A shard's rows are sent as the client's SQL, whose
+                // parameters aren't the cached statement's.
+                Some(_) if listed => return None,
                 Some(insert) => part_batch(batch, &insert, &bind, &parse)?,
                 None => batch.clone(),
             };
@@ -3996,6 +4045,8 @@ where
             None if coverage == 0 => return Ok(None),
             // Prepared before a plugin that plans statements was on: none rewrote it.
             None => match self.statements.cached(&name) {
+                // But for its IN lists: the client's own SQL isn't kept.
+                Some(Cached { lists: Some(_), .. }) => return Ok(stale()),
                 Some(Cached { parse, .. }) => {
                     parse.as_ref().clone().named(name.clone()).try_into()?
                 }
@@ -4027,15 +4078,14 @@ where
                 let effects = self.statements.effects(&name).unwrap_or_default();
                 self.remember_statement(&name, plan, effects, route, original, coverage);
 
-                let parse: Parse = (&message).try_into()?;
-                let hash = parse.get_hash();
-                match pool.register_parse_to_cache(hash, &parse) {
-                    Some(parse) => {
+                match pool.register_parse_to_cache((&message).try_into()?) {
+                    Some((parse, hash, lists)) => {
                         let cached = Cached::replanned(
                             self.statements.cached(&name),
                             parse,
                             hash,
                             rewritten,
+                            lists,
                         );
                         self.statements.cache(name, Some(cached));
                         Ok(None)
@@ -4165,11 +4215,44 @@ where
         server: &mut Server,
         sync: bool,
     ) -> Result<Option<String>, Error> {
-        let rejected = self.run_bind_hooks_inner(pool, server, sync).await?;
+        let rejected = match self.run_bind_hooks_inner(pool, server, sync).await? {
+            // The hooks have read the client's values, and added theirs.
+            None => self
+                .pack_in_lists()?
+                .map(|why| with_sqlstate(UNSUPPORTED, why)),
+            rejected => rejected,
+        };
         if rejected.is_some() {
             self.abandon_implicit_transaction(server).await?;
         }
         Ok(rejected)
+    }
+
+    /// Pack the values of the batch's Binds whose statements the server has
+    /// with their IN lists as arrays (`in_lists`). Last, as what reads a
+    /// Bind before it's sent reads the client's own values. Returns why a
+    /// Bind's can't be packed.
+    fn pack_in_lists(&mut self) -> Result<Option<&'static str>, Error> {
+        for data in self.extended_protocol_data_buffer.iter_mut() {
+            let ExtendedProtocolData::Bind {
+                data,
+                metadata: Some((_, parse, _)),
+                lists,
+                ..
+            } = data
+            else {
+                continue;
+            };
+            let Some(lists) = lists.take() else {
+                continue;
+            };
+            let bind: Bind = (&*data).try_into()?;
+            match lists.pack(&bind.params(), &parse.types()) {
+                Ok(params) => *data = bind.with_params(params).try_into()?,
+                Err(why) => return Ok(Some(why)),
+            }
+        }
+        Ok(None)
     }
 
     async fn run_bind_hooks_inner(
@@ -4831,7 +4914,11 @@ where
                     return Ok(());
                 }
 
-                let response = match statement.encode_rows(statement.execute_response.clone()) {
+                let rows = match statement.ids {
+                    Some(ids) => next_id_rows(ids),
+                    None => statement.execute_response.clone(),
+                };
+                let response = match statement.encode_rows(rows) {
                     Ok(response) => response,
                     Err(err) => {
                         self.extended_protocol_error = Some(err.to_string());
@@ -5028,14 +5115,10 @@ where
         }
 
         let client_given_name = Parse::get_name(&message)?;
-        let parse: Parse = (&message).try_into()?;
-
-        // Compute the hash of the parse statement
-        let hash = parse.get_hash();
 
         // Add the statement to the cache or check if we already have it
-        let new_parse = match pool.register_parse_to_cache(hash, &parse) {
-            Some(parse) => parse,
+        let (new_parse, hash, lists) = match pool.register_parse_to_cache((&message).try_into()?) {
+            Some(cached) => cached,
             None => {
                 return Err(Error::ClientError(format!(
                     "Could not store Prepared statement `{}`",
@@ -5050,6 +5133,8 @@ where
         );
 
         let rewritten: BytesMut = new_parse.as_ref().try_into()?;
+        // IN lists sent as arrays change the client's SQL text too.
+        let text_rewritten = text_rewritten || lists.is_some();
 
         // The client's name, from its own frame: not the rewritten one. The
         // observer's label is kept with the statement, so a dropped batch
@@ -5073,6 +5158,7 @@ where
                 hash,
                 rewritten: text_rewritten,
                 label: label.map(Box::new),
+                lists,
             }),
         );
         self.extended_protocol_data_buffer
@@ -5150,7 +5236,9 @@ where
             debug!("Anonymous bind message");
             self.stage_bind(key);
             self.extended_protocol_data_buffer
-                .push_back(ExtendedProtocolData::create_new_bind(message, None, plan));
+                .push_back(ExtendedProtocolData::create_new_bind(
+                    message, None, plan, None,
+                ));
             return Ok(());
         }
 
@@ -5177,8 +5265,9 @@ where
                 // The statement as of the Bind: a Close or Parse later in
                 // the batch may change what the name is before it's sent.
                 let statement = (client_given_name, rewritten_parse.clone(), cached.hash);
+                let lists = cached.lists.clone();
                 self.extended_protocol_data_buffer.push_back(
-                    ExtendedProtocolData::create_new_bind(message, Some(statement), plan),
+                    ExtendedProtocolData::create_new_bind(message, Some(statement), plan, lists),
                 );
 
                 Ok(())
@@ -5242,7 +5331,7 @@ where
         if !self.prepared_statements_enabled {
             debug!("Anonymous describe message");
             self.extended_protocol_data_buffer.push_back(
-                ExtendedProtocolData::create_new_describe(message, None, plan),
+                ExtendedProtocolData::create_new_describe(message, None, plan, None),
             );
 
             return Ok(());
@@ -5251,7 +5340,7 @@ where
         if describe.target == 'P' {
             debug!("Portal describe message");
             self.extended_protocol_data_buffer.push_back(
-                ExtendedProtocolData::create_new_describe(message, None, None),
+                ExtendedProtocolData::create_new_describe(message, None, None, None),
             );
 
             return Ok(());
@@ -5263,6 +5352,7 @@ where
             Some(Cached {
                 parse: rewritten_parse,
                 hash,
+                lists,
                 ..
             }) => {
                 let describe = describe.rename(&rewritten_parse.name);
@@ -5277,6 +5367,7 @@ where
                         describe.try_into()?,
                         Some((client_given_name, rewritten_parse.clone(), *hash)),
                         plan,
+                        lists.clone(),
                     ),
                 );
 
@@ -5323,7 +5414,8 @@ where
             self.reset_session();
         }
 
-        // Follow portals and results only if a plugin planned something. Decided from
+        // Follow portals and results only if a plugin planned something, or a
+        // described statement's IN lists are arrays on the server. Decided from
         // the batch itself: a later Parse or Close in it may already have replaced or
         // dropped the plan of a statement bound earlier.
         let track = !self.portal_plans.is_empty()
@@ -5332,6 +5424,7 @@ where
                     data,
                     ExtendedProtocolData::Bind { plan: Some(_), .. }
                         | ExtendedProtocolData::Describe { plan: Some(_), .. }
+                        | ExtendedProtocolData::Describe { lists: Some(_), .. }
                 )
             });
 
@@ -5375,6 +5468,7 @@ where
                     data,
                     metadata,
                     plan,
+                    ..
                 } => {
                     let mut describe = None;
                     if track {
@@ -5417,6 +5511,7 @@ where
                     data,
                     metadata,
                     plan,
+                    lists,
                 } => {
                     if track {
                         if data.get(5) == Some(&b'P') {
@@ -5425,7 +5520,9 @@ where
                                 self.portal_plans.get(&describe.statement_name).cloned(),
                             );
                         } else {
-                            self.response_rewriter.describe_statement(plan);
+                            let statement = metadata.as_ref().map(|(_, parse, _)| parse.clone());
+                            self.response_rewriter
+                                .describe_statement(plan, lists.zip(statement));
                         }
                     }
 
@@ -5785,6 +5882,18 @@ fn identity_row_description() -> BytesMut {
         ("identity_set", DataType::Bool),
         ("identity_fingerprint", DataType::Text),
     ])
+}
+
+/// RowDescription of `SELECT pgcat.next_id()`.
+fn next_id_row_description() -> BytesMut {
+    row_description(&vec![("next_id", DataType::Int8)])
+}
+
+/// A new id's DataRow and CommandComplete.
+fn next_id_rows(ids: &Ids) -> BytesMut {
+    let mut rows = data_row(&vec![ids.next(get_node_id()).to_string()]);
+    rows.put(command_complete("SELECT 1"));
+    rows
 }
 
 impl<S, T> Drop for Client<S, T> {

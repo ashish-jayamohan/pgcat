@@ -25,9 +25,11 @@ pub mod fuzz;
 pub mod held_replies;
 pub mod identity;
 pub mod identity_label;
+pub mod in_lists;
 pub mod logger;
 pub mod messages;
 pub mod mirrors;
+pub mod next_id;
 pub mod plugins;
 pub mod pool;
 pub mod prometheus;
@@ -47,6 +49,7 @@ pub mod stats;
 mod test_allocator;
 pub mod tls;
 pub mod trace_context;
+pub mod two_phase;
 
 /// Format chrono::Duration to be more human-friendly.
 ///

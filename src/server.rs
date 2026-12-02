@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufStream};
 use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio_rustls::rustls::{pki_types::ServerName, RootCertStore};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
@@ -42,6 +44,11 @@ pub enum StreamInner {
         #[pin]
         stream: TlsStream<TcpStream>,
     },
+    #[cfg(unix)]
+    Unix {
+        #[pin]
+        stream: UnixStream,
+    },
 }
 
 impl AsyncWrite for StreamInner {
@@ -54,6 +61,8 @@ impl AsyncWrite for StreamInner {
         match this {
             SteamInnerProj::Tls { stream } => stream.poll_write(cx, buf),
             SteamInnerProj::Plain { stream } => stream.poll_write(cx, buf),
+            #[cfg(unix)]
+            SteamInnerProj::Unix { stream } => stream.poll_write(cx, buf),
         }
     }
 
@@ -65,6 +74,8 @@ impl AsyncWrite for StreamInner {
         match this {
             SteamInnerProj::Tls { stream } => stream.poll_flush(cx),
             SteamInnerProj::Plain { stream } => stream.poll_flush(cx),
+            #[cfg(unix)]
+            SteamInnerProj::Unix { stream } => stream.poll_flush(cx),
         }
     }
 
@@ -76,6 +87,8 @@ impl AsyncWrite for StreamInner {
         match this {
             SteamInnerProj::Tls { stream } => stream.poll_shutdown(cx),
             SteamInnerProj::Plain { stream } => stream.poll_shutdown(cx),
+            #[cfg(unix)]
+            SteamInnerProj::Unix { stream } => stream.poll_shutdown(cx),
         }
     }
 }
@@ -90,6 +103,8 @@ impl AsyncRead for StreamInner {
         match this {
             SteamInnerProj::Tls { stream } => stream.poll_read(cx, buf),
             SteamInnerProj::Plain { stream } => stream.poll_read(cx, buf),
+            #[cfg(unix)]
+            SteamInnerProj::Unix { stream } => stream.poll_read(cx, buf),
         }
     }
 }
@@ -103,7 +118,24 @@ impl StreamInner {
                 w.write(buf)
             }
             StreamInner::Plain { stream } => stream.try_write(buf),
+            #[cfg(unix)]
+            StreamInner::Unix { stream } => stream.try_write(buf),
         }
+    }
+
+    /// Connects to the server at `host`. A `host` that starts with a slash
+    /// is the directory of the server's UNIX socket, as it is for libpq.
+    async fn connect(host: &str, port: u16) -> std::io::Result<StreamInner> {
+        #[cfg(unix)]
+        if host.starts_with('/') {
+            let stream = UnixStream::connect(format!("{host}/.s.PGSQL.{port}")).await?;
+            return Ok(StreamInner::Unix { stream });
+        }
+
+        let stream = TcpStream::connect(format!("{host}:{port}")).await?;
+        // TCP timeouts.
+        configure_socket(&stream);
+        Ok(StreamInner::Plain { stream })
     }
 }
 
@@ -403,8 +435,11 @@ impl Server {
         let cached_resolver = CACHED_RESOLVER.load();
         let mut addr_set: Option<AddrSet> = None;
 
-        // If we are caching addresses and hostname is not an IP
-        if cached_resolver.enabled() && address.host.parse::<IpAddr>().is_err() {
+        // If we are caching addresses and hostname is not an IP or a socket
+        if cached_resolver.enabled()
+            && address.host.parse::<IpAddr>().is_err()
+            && !address.host.starts_with('/')
+        {
             debug!("Resolving {}", &address.host);
             addr_set = match cached_resolver.lookup_ip(&address.host).await {
                 Ok(ok) => {
@@ -418,93 +453,94 @@ impl Server {
             }
         };
 
-        let mut stream =
-            match TcpStream::connect(&format!("{}:{}", &address.host, address.port)).await {
-                Ok(stream) => stream,
-                Err(err) => {
-                    error!("Could not connect to server: {}", err);
-                    return Err(Error::SocketError(format!(
-                        "Could not connect to server: {}",
-                        err
-                    )));
-                }
-            };
-
-        // TCP timeouts.
-        configure_socket(&stream);
+        let stream = match StreamInner::connect(&address.host, address.port).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                error!("Could not connect to server: {}", err);
+                return Err(Error::SocketError(format!(
+                    "Could not connect to server: {}",
+                    err
+                )));
+            }
+        };
 
         let config = get_config();
 
-        let mut stream = if config.general.server_tls {
-            // Request a TLS connection
-            ssl_request(&mut stream).await?;
+        let mut stream = match stream {
+            StreamInner::Plain { mut stream } if config.general.server_tls => {
+                // Request a TLS connection
+                ssl_request(&mut stream).await?;
 
-            let response = match stream.read_u8().await {
-                Ok(response) => response as char,
-                Err(err) => {
-                    return Err(Error::SocketError(format!(
-                        "Server socket error: {:?}",
-                        err
-                    )))
-                }
-            };
+                let response = match stream.read_u8().await {
+                    Ok(response) => response as char,
+                    Err(err) => {
+                        return Err(Error::SocketError(format!(
+                            "Server socket error: {:?}",
+                            err
+                        )))
+                    }
+                };
 
-            match response {
-                // Server supports TLS
-                'S' => {
-                    debug!("Connecting to server using TLS");
+                match response {
+                    // Server supports TLS
+                    'S' => {
+                        debug!("Connecting to server using TLS");
 
-                    let root_store = RootCertStore {
-                        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-                    };
+                        let root_store = RootCertStore {
+                            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+                        };
 
-                    let mut tls_config =
-                        rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
-                            .with_safe_default_protocol_versions()
-                            .map_err(|err| {
-                                Error::SocketError(format!("Server TLS error: {:?}", err))
-                            })?
-                            .with_root_certificates(root_store)
-                            .with_no_client_auth();
+                        let mut tls_config = rustls::ClientConfig::builder_with_provider(
+                            crate::tls::crypto_provider(),
+                        )
+                        .with_safe_default_protocol_versions()
+                        .map_err(|err| Error::SocketError(format!("Server TLS error: {:?}", err)))?
+                        .with_root_certificates(root_store)
+                        .with_no_client_auth();
 
-                    // Equivalent to sslmode=prefer which is fine most places.
-                    // If you want verify-full, change `verify_server_certificate` to true.
-                    if !config.general.verify_server_certificate {
-                        let mut dangerous = tls_config.dangerous();
-                        dangerous.set_certificate_verifier(Arc::new(
-                            crate::tls::NoCertificateVerification::new(),
-                        ));
+                        // Equivalent to sslmode=prefer which is fine most places.
+                        // If you want verify-full, change `verify_server_certificate` to true.
+                        if !config.general.verify_server_certificate {
+                            let mut dangerous = tls_config.dangerous();
+                            dangerous.set_certificate_verifier(Arc::new(
+                                crate::tls::NoCertificateVerification::new(),
+                            ));
+                        }
+
+                        let connector = TlsConnector::from(Arc::new(tls_config));
+                        let stream = match connector
+                            .connect(
+                                ServerName::try_from(address.host.as_str())
+                                    .unwrap()
+                                    .to_owned(),
+                                stream,
+                            )
+                            .await
+                        {
+                            Ok(stream) => stream,
+                            Err(err) => {
+                                return Err(Error::SocketError(format!(
+                                    "Server TLS error: {:?}",
+                                    err
+                                )))
+                            }
+                        };
+
+                        StreamInner::Tls { stream }
                     }
 
-                    let connector = TlsConnector::from(Arc::new(tls_config));
-                    let stream = match connector
-                        .connect(
-                            ServerName::try_from(address.host.as_str())
-                                .unwrap()
-                                .to_owned(),
-                            stream,
-                        )
-                        .await
-                    {
-                        Ok(stream) => stream,
-                        Err(err) => {
-                            return Err(Error::SocketError(format!("Server TLS error: {:?}", err)))
-                        }
-                    };
+                    // Server does not support TLS
+                    'N' => StreamInner::Plain { stream },
 
-                    StreamInner::Tls { stream }
-                }
-
-                // Server does not support TLS
-                'N' => StreamInner::Plain { stream },
-
-                // Something else?
-                m => {
-                    return Err(Error::SocketError(format!("Unknown message: {}", { m })));
+                    // Something else?
+                    m => {
+                        return Err(Error::SocketError(format!("Unknown message: {}", { m })));
+                    }
                 }
             }
-        } else {
-            StreamInner::Plain { stream }
+
+            // No TLS, and none over a UNIX socket.
+            stream => stream,
         };
 
         // let (read, write) = split(stream);
@@ -919,14 +955,13 @@ impl Server {
         process_id: i32,
         secret_key: i32,
     ) -> Result<(), Error> {
-        let mut stream = match TcpStream::connect(&format!("{}:{}", host, port)).await {
+        let mut stream = match StreamInner::connect(host, port).await {
             Ok(stream) => stream,
             Err(err) => {
                 error!("Could not connect to server: {}", err);
                 return Err(Error::SocketError("Error reading cancel message".into()));
             }
         };
-        configure_socket(&stream);
 
         debug!("Sending CancelRequest");
 

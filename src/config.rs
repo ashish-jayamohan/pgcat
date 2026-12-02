@@ -17,6 +17,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::dns_cache::CachedResolver;
 use crate::errors::Error;
+use crate::next_id;
 use crate::plugins::registry::{self, PluginRegistry, PluginSection};
 use crate::pool::{ClientServerMap, ConnectionPool};
 use crate::sharding::{KeyType, ShardingFunction};
@@ -223,6 +224,8 @@ pub struct User {
     pub server_password: Option<String>,
     pub pool_size: u32,
     pub min_pool_size: Option<u32>,
+    #[serde(default)] // 0
+    pub reserve_pool_size: u32,
     pub pool_mode: Option<PoolMode>,
     pub server_lifetime: Option<u64>,
     #[serde(default)] // 0
@@ -241,6 +244,7 @@ impl Default for User {
             server_password: None,
             pool_size: 15,
             min_pool_size: None,
+            reserve_pool_size: 0,
             statement_timeout: 0,
             pool_mode: None,
             server_lifetime: None,
@@ -337,6 +341,11 @@ pub struct General {
 
     #[serde(default = "General::default_worker_threads")]
     pub worker_threads: usize,
+
+    /// This instance's number in the ids of `pgcat.next_id()`: each instance
+    /// of a deployment has its own.
+    #[serde(default)]
+    pub node_id: u64,
 
     /// Most plugin hooks running at once in the whole process. A hook waits
     /// for a slot within its pool's `plugin_hook_timeout`. Read at start.
@@ -499,6 +508,7 @@ impl Default for General {
             server_lifetime: Self::default_server_lifetime(),
             server_round_robin: Self::default_server_round_robin(),
             worker_threads: Self::default_worker_threads(),
+            node_id: 0,
             plugin_hook_concurrency: Self::default_plugin_hook_concurrency(),
             autoreload: None,
             trace_sample_ratio: 0.0,
@@ -641,6 +651,16 @@ pub struct Pool {
 
     #[serde(default = "Pool::default_prepared_statements_cache_size")]
     pub prepared_statements_cache_size: usize,
+
+    /// Send `col IN ($1, $2, ...)` as `col = ANY($1)`, so a prepared
+    /// statement is cached once however long its lists are.
+    #[serde(default)] // False
+    pub normalize_in_lists: bool,
+
+    /// The shards of a statement that writes on several commit in two
+    /// phases: all of them, or none.
+    #[serde(default)] // False
+    pub two_phase_commit: bool,
 
     // Support for query routing based on database activity
     #[serde(default = "Pool::default_db_activity_based_routing")]
@@ -1008,6 +1028,8 @@ impl Default for Pool {
             sync_application_name: Self::default_sync_application_name(),
             log_client_parameter_status_changes: false,
             prepared_statements_cache_size: Self::default_prepared_statements_cache_size(),
+            normalize_in_lists: false,
+            two_phase_commit: false,
             db_activity_based_routing: Self::default_db_activity_based_routing(),
             db_activity_init_delay: Self::default_db_activity_init_delay(),
             db_activity_ttl: Self::default_db_activity_ttl(),
@@ -1461,6 +1483,14 @@ impl From<&Config> for std::collections::HashMap<String, String> {
                         pool.query_parser_read_write_splitting.to_string(),
                     ),
                     (
+                        format!("pools.{}.normalize_in_lists", pool_name),
+                        pool.normalize_in_lists.to_string(),
+                    ),
+                    (
+                        format!("pools.{}.two_phase_commit", pool_name),
+                        pool.two_phase_commit.to_string(),
+                    ),
+                    (
                         format!("pools.{}.plugins_require_parse", pool_name),
                         pool.plugins_require_parse.to_string(),
                     ),
@@ -1577,6 +1607,7 @@ impl Config {
             self.general.idle_client_in_transaction_timeout
         );
         info!("Worker threads: {}", self.general.worker_threads);
+        info!("Node id: {}", self.general.node_id);
         info!(
             "Healthcheck timeout: {}ms",
             self.general.healthcheck_timeout
@@ -1763,6 +1794,14 @@ impl Config {
                 }
             );
             info!(
+                "[pool: {}] Normalize IN lists: {}",
+                pool_name, pool_config.normalize_in_lists
+            );
+            info!(
+                "[pool: {}] Two-phase commit: {}",
+                pool_name, pool_config.two_phase_commit
+            );
+            info!(
                 "[pool: {}] Plugins require parse: {}",
                 pool_name, pool_config.plugins_require_parse
             );
@@ -1781,6 +1820,10 @@ impl Config {
                     pool_name,
                     user.1.username,
                     user.1.min_pool_size.unwrap_or(0)
+                );
+                info!(
+                    "[pool: {}][user: {}] Reserve pool size: {}",
+                    pool_name, user.1.username, user.1.reserve_pool_size,
                 );
                 info!(
                     "[pool: {}][user: {}] Statement timeout: {}",
@@ -1843,6 +1886,16 @@ impl Config {
                 you need to provide a value \
                 for `auth_query_user`, \
                 `auth_query_password`"
+            );
+
+            return Err(Error::BadConfig);
+        }
+
+        if self.general.node_id >= next_id::NODES {
+            error!(
+                "node_id ({}) must be less than {}",
+                self.general.node_id,
+                next_id::NODES
             );
 
             return Err(Error::BadConfig);
@@ -1973,6 +2026,10 @@ pub fn get_config() -> Config {
 
 pub fn get_idle_client_in_transaction_timeout() -> u64 {
     CONFIG.load().general.idle_client_in_transaction_timeout
+}
+
+pub fn get_node_id() -> u64 {
+    CONFIG.load().general.node_id
 }
 
 /// Parse the configuration file located at the path.

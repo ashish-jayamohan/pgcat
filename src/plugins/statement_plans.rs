@@ -12,6 +12,7 @@ use std::sync::Arc;
 use bytes::BytesMut;
 
 use super::StatementPlan;
+use crate::in_lists::InLists;
 use crate::messages::Parse;
 use crate::query_router::Route;
 use crate::sql_observer::Snap;
@@ -35,19 +36,22 @@ pub struct Cached {
     /// buckets grow by 16 B, not 48, and the 44 B `Snap` is allocated only
     /// for a statement the observer labels.
     pub label: Option<Box<Snap>>,
+    /// The client's IN lists that the cached statement has as arrays.
+    pub lists: Option<Arc<InLists>>,
 }
 
 impl Cached {
     /// The entry of a statement planned again after a reload (`old` is the
     /// one it replaces), now cached as `parse`: `rewritten` if a plugin now
-    /// changes the client's SQL text. The client's SQL is the same, so the
-    /// observer's label stands; rewritten before or now, the statement is
-    /// never counted as the cached SQL.
+    /// changes the client's SQL text, or `lists` do. The client's SQL is the
+    /// same, so the observer's label stands; rewritten before or now, the
+    /// statement is never counted as the cached SQL.
     pub fn replanned(
         old: Option<&Cached>,
         parse: Arc<Parse>,
         hash: u64,
         rewritten: bool,
+        lists: Option<Arc<InLists>>,
     ) -> Cached {
         let (was_rewritten, label) = match old {
             Some(old) => (old.rewritten, old.label.clone()),
@@ -56,8 +60,9 @@ impl Cached {
         Cached {
             parse,
             hash,
-            rewritten: was_rewritten || rewritten,
+            rewritten: was_rewritten || rewritten || lists.is_some(),
             label,
+            lists,
         }
     }
 }
@@ -352,6 +357,7 @@ mod tests {
             hash: sql.len() as u64,
             rewritten,
             label: label.map(Box::new),
+            lists: None,
         }
     }
 

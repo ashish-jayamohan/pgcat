@@ -359,6 +359,8 @@ where
                 let pool_state = pool.pool_state(shard, server);
                 let banned = pool.is_banned(address);
                 let paused = pool.paused();
+                let max_connections =
+                    pool_config.user.pool_size + pool_config.user.reserve_pool_size;
 
                 res.put(data_row(&vec![
                     address.name(),                                          // name
@@ -368,9 +370,9 @@ where
                     pool_config.user.username.to_string(),                   // force_user
                     pool_config.user.pool_size.to_string(),                  // pool_size
                     pool_config.user.min_pool_size.unwrap_or(0).to_string(), // min_pool_size
-                    "0".to_string(),                                         // reserve_pool
+                    pool_config.user.reserve_pool_size.to_string(),          // reserve_pool
                     pool_config.pool_mode.to_string(),                       // pool_mode
-                    pool_config.user.pool_size.to_string(),                  // max_connections
+                    max_connections.to_string(),                             // max_connections
                     pool_state.connections.to_string(),                      // current_connections
                     match paused {
                         // paused

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::pool::{get_all_pools, pools_generation};
 
-/// Latched, so a pool dipping below its minimum while bb8 replaces
+/// Latched, so a pool dipping below its minimum while it replaces
 /// connections at `server_lifetime` doesn't flap the probe.
 static WARMED: AtomicBool = AtomicBool::new(false);
 static DRAINING: AtomicBool = AtomicBool::new(false);

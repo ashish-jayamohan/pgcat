@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 use crate::client::PREPARED_STATEMENT_COUNTER;
 use crate::config::get_config;
 use crate::errors::Error;
+use crate::in_lists::{Described, InLists};
 
 use crate::constants::MESSAGE_TERMINATOR;
 use crate::plugins::StatementPlan;
@@ -32,6 +33,7 @@ use std::time::Duration;
 pub enum DataType {
     Text,
     Int4,
+    Int8,
     Numeric,
     Bool,
     Oid,
@@ -44,6 +46,7 @@ impl From<&DataType> for i32 {
         match data_type {
             DataType::Text => 25,
             DataType::Int4 => 23,
+            DataType::Int8 => 20,
             DataType::Numeric => 1700,
             DataType::Bool => 16,
             DataType::Oid => 26,
@@ -549,6 +552,7 @@ pub fn row_description(columns: &Vec<(&str, DataType)>) -> BytesMut {
         let type_size = match data_type {
             DataType::Text => -1,
             DataType::Int4 => 4,
+            DataType::Int8 => 8,
             DataType::Numeric => -1,
             DataType::Bool => 1,
             DataType::Oid => 4,
@@ -1232,11 +1236,15 @@ pub enum ExtendedProtocolData {
         data: BytesMut,
         metadata: Option<(String, Arc<Parse>, u64)>,
         plan: Option<Arc<StatementPlan>>,
+        /// The IN lists of the client's statement that the server gets as
+        /// arrays, until the Bind's values are packed for it.
+        lists: Option<Arc<InLists>>,
     },
     Describe {
         data: BytesMut,
         metadata: Option<(String, Arc<Parse>, u64)>,
         plan: Option<Arc<StatementPlan>>,
+        lists: Option<Arc<InLists>>,
     },
     Execute {
         data: BytesMut,
@@ -1260,11 +1268,13 @@ impl ExtendedProtocolData {
         data: BytesMut,
         metadata: Option<(String, Arc<Parse>, u64)>,
         plan: Option<Arc<StatementPlan>>,
+        lists: Option<Arc<InLists>>,
     ) -> Self {
         Self::Bind {
             data,
             metadata,
             plan,
+            lists,
         }
     }
 
@@ -1272,11 +1282,13 @@ impl ExtendedProtocolData {
         data: BytesMut,
         metadata: Option<(String, Arc<Parse>, u64)>,
         plan: Option<Arc<StatementPlan>>,
+        lists: Option<Arc<InLists>>,
     ) -> Self {
         Self::Describe {
             data,
             metadata,
             plan,
+            lists,
         }
     }
 
@@ -1311,6 +1323,8 @@ pub struct Parse {
     /// The SQL observer's classification of `query`, shared by the clients
     /// holding this statement from the pool's cache. Never part of the frame.
     observed: SharedSnap,
+    /// A server's description of `param_types`, shared and kept alike.
+    described: Described,
 }
 
 impl TryFrom<&BytesMut> for Parse {
@@ -1338,6 +1352,7 @@ impl TryFrom<&BytesMut> for Parse {
             num_params: num_params as i16,
             param_types,
             observed: SharedSnap::default(),
+            described: Described::default(),
         })
     }
 }
@@ -1440,6 +1455,21 @@ impl Parse {
 
     pub fn param_types(&self) -> &[i32] {
         &self.param_types
+    }
+
+    /// The types of its parameters: as a server described them to a client
+    /// (see `in_lists::Described`), else as declared.
+    pub fn types(&self) -> Vec<i32> {
+        let described = self.described.0.lock();
+        match described.is_empty() {
+            true => self.param_types.clone(),
+            false => described.clone(),
+        }
+    }
+
+    /// A server's description of the types of its parameters.
+    pub fn describe(&self, types: Vec<i32>) {
+        *self.described.0.lock() = types;
     }
 
     /// The same statement under another name.

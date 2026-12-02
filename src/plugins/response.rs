@@ -13,9 +13,10 @@ use log::error;
 use parking_lot::Mutex;
 
 use crate::errors::Error;
+use crate::in_lists::InLists;
 use crate::messages::{
     column_formats, error_message, parameter_description, parameter_types, split_messages, DataRow,
-    RowDescription,
+    Parse, RowDescription,
 };
 use crate::plugins::hook_errors::Hook;
 use crate::plugins::{run_hook, ExecuteContext, RowsContext, StatementPlan};
@@ -49,10 +50,14 @@ impl PortalPlan {
     }
 }
 
+type Lists = (Arc<InLists>, Arc<Parse>);
+
 /// A message sent to the server whose reply hasn't been seen in full yet.
 enum Pending {
     /// Describe of a statement: ParameterDescription, then RowDescription or NoData.
-    DescribeStatement(Option<Arc<StatementPlan>>),
+    /// With the IN lists the server has as arrays, if the statement has any,
+    /// and the server's statement.
+    DescribeStatement(Option<Arc<StatementPlan>>, Option<Lists>),
 
     /// Describe of a portal: RowDescription or NoData.
     DescribePortal(Option<Arc<PortalPlan>>),
@@ -71,7 +76,7 @@ enum Pending {
 impl Pending {
     fn plan(&self) -> Option<&Arc<StatementPlan>> {
         match self {
-            Pending::DescribeStatement(plan) => plan.as_ref(),
+            Pending::DescribeStatement(plan, _) => plan.as_ref(),
             Pending::DescribePortal(portal) | Pending::Execute(portal) => {
                 portal.as_ref().map(|portal| &portal.plan)
             }
@@ -117,8 +122,9 @@ pub struct ResponseRewriter {
 
 impl ResponseRewriter {
     /// A Describe of a statement was sent to the server.
-    pub fn describe_statement(&mut self, plan: Option<Arc<StatementPlan>>) {
-        self.pending.push_back(Pending::DescribeStatement(plan));
+    pub fn describe_statement(&mut self, plan: Option<Arc<StatementPlan>>, lists: Option<Lists>) {
+        self.pending
+            .push_back(Pending::DescribeStatement(plan, lists));
     }
 
     /// A Describe of a portal was sent to the server.
@@ -155,10 +161,11 @@ impl ResponseRewriter {
     /// otherwise they can be forwarded as-is and nothing is tracked.
     pub fn start(&mut self) -> bool {
         self.active = self.pending.iter().any(|pending| {
-            pending
-                .plan()
-                .map(|plan| plan.rewrites_response())
-                .unwrap_or(false)
+            matches!(pending, Pending::DescribeStatement(_, Some(_)))
+                || pending
+                    .plan()
+                    .map(|plan| plan.rewrites_response())
+                    .unwrap_or(false)
         });
 
         if !self.active {
@@ -261,26 +268,39 @@ impl ResponseRewriter {
             match code {
                 // ParameterDescription
                 b't' => match self.pending.front() {
-                    Some(Pending::DescribeStatement(plan)) => match plan {
-                        Some(plan) if plan.rewrites_response() => {
-                            let mut types = parameter_types(&message)?;
-                            match plan.hooks.on_param_description(plan, &mut types) {
-                                Ok(()) => out.put(parameter_description(&types)),
-                                Err(err) => {
-                                    let plan = plan.clone();
-                                    self.fail(&plan, Hook::ParamDescription, err, &mut out)
+                    Some(Pending::DescribeStatement(plan, lists)) => {
+                        // The client's parameters, which a plugin's follow.
+                        let message = match lists {
+                            Some((lists, statement)) => {
+                                let types = parameter_types(&message)?;
+                                let expanded = parameter_description(&lists.expand(&types));
+                                // What binary values of the lists are packed by.
+                                statement.describe(types);
+                                expanded
+                            }
+                            None => message,
+                        };
+                        match plan {
+                            Some(plan) if plan.rewrites_response() => {
+                                let mut types = parameter_types(&message)?;
+                                match plan.hooks.on_param_description(plan, &mut types) {
+                                    Ok(()) => out.put(parameter_description(&types)),
+                                    Err(err) => {
+                                        let plan = plan.clone();
+                                        self.fail(&plan, Hook::ParamDescription, err, &mut out)
+                                    }
                                 }
                             }
+                            _ => out.put(message),
                         }
-                        _ => out.put(message),
-                    },
+                    }
                     _ => return Err(unexpected(code)),
                 },
 
                 // RowDescription
                 b'T' => {
                     let plan = match self.pending.front() {
-                        Some(Pending::DescribeStatement(plan)) => {
+                        Some(Pending::DescribeStatement(plan, _)) => {
                             let plan = plan.clone();
                             if let Some(ref plan) = plan {
                                 *plan.described.lock() = Some(message[..].try_into()?);
@@ -327,7 +347,7 @@ impl ResponseRewriter {
 
                 // NoData
                 b'n' => match self.pending.front() {
-                    Some(Pending::DescribeStatement(_)) | Some(Pending::DescribePortal(_)) => {
+                    Some(Pending::DescribeStatement(..)) | Some(Pending::DescribePortal(_)) => {
                         self.pending.pop_front();
                         out.put(message);
                     }
@@ -919,7 +939,7 @@ mod tests {
         );
 
         let mut rewriter = ResponseRewriter::default();
-        rewriter.describe_statement(Some(appended));
+        rewriter.describe_statement(Some(appended), None);
         assert!(rewriter.start());
 
         let settings = settings(500);
@@ -1013,7 +1033,7 @@ mod tests {
         let mut ctx = ExecuteContext::new(&settings, None);
         let mut rewriter = ResponseRewriter::default();
 
-        rewriter.describe_statement(Some(plan.clone()));
+        rewriter.describe_statement(Some(plan.clone()), None);
         let described = [
             parameter_description(&[25]),
             two_columns(),
@@ -1047,7 +1067,7 @@ mod tests {
     #[test]
     fn test_unplanned_batch_is_not_tracked() {
         let mut rewriter = ResponseRewriter::default();
-        rewriter.describe_statement(None);
+        rewriter.describe_statement(None, None);
         rewriter.execute(None);
         assert!(!rewriter.start());
         assert!(rewriter.pending.is_empty());

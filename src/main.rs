@@ -30,7 +30,6 @@ const _: fn() -> Result<(), Box<dyn std::error::Error>> = crate::upstream_main::
 
 extern crate arc_swap;
 extern crate async_trait;
-extern crate bb8;
 extern crate bytes;
 extern crate exitcode;
 extern crate hickory_resolver;
@@ -171,6 +170,8 @@ pub(crate) fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             let mut stats_collector = Collector::default();
             stats_collector.collect().await;
         });
+
+        pgcat::two_phase::start_recovery();
 
         info!("Config autoreloader: {}", match config.general.autoreload {
             Some(interval) => format!("{} ms", interval),
