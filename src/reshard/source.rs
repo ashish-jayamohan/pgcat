@@ -109,10 +109,12 @@ async fn follow(
     run(&mut source, &publish).await?;
 
     // The transaction sees the rows as they are where the slot's changes
-    // start: no change is in both, and none in neither. The source makes
+    // start: no change is in both, and none in neither. It's read only:
+    // Postgres 16 and later make the slot in no other. The source makes
     // the slot once every transaction open on it has ended.
     let slot = slot(&settings.db, shard);
-    run(&mut source, "BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
+    let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+    run(&mut source, begin).await?;
     let create = format!("CREATE_REPLICATION_SLOT {slot} TEMPORARY LOGICAL pgoutput USE_SNAPSHOT");
     run(&mut source, &create).await?;
     for table in &tables {
