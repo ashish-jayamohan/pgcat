@@ -32,7 +32,7 @@ use crate::plugins::prewarmer;
 use crate::query_router::Routes;
 use crate::schema::Schema;
 use crate::server::{Server, ServerParameters};
-use crate::sharding::{KeyType, Sharder, ShardingFunction};
+use crate::sharding::{Key, KeyType, ShardingFunction};
 use crate::sql_observer::SqlObserver;
 use crate::stats::{AddressStats, ClientStats, ServerStats};
 
@@ -343,15 +343,25 @@ impl Default for PoolSettings {
     }
 }
 
+/// The shard of a sharding key that isn't on any. No pool has it, so what's
+/// sent there is refused, like what's sent to any shard a pool doesn't have.
+pub const NOWHERE: usize = usize::MAX;
+
 impl PoolSettings {
+    /// The shard a sharding key lives on: `NOWHERE` if the pool's
+    /// `sharding_function` doesn't say.
+    pub fn shard_of(&self, key: &Key) -> usize {
+        let shard = self.sharding_function.shard(key, self.shards);
+        shard.unwrap_or(NOWHERE)
+    }
+
     /// The shard of a client's tenant, if the pool shards by it and the
     /// tenant is a sharding key.
     pub fn tenant_shard(&self, tenant: Option<&str>) -> Option<usize> {
         if !self.shard_by_tenant {
             return None;
         }
-        let key = self.sharding_key_type.key(tenant?)?;
-        Sharder::new(self.shards, self.sharding_function).shard(&key)
+        Some(self.shard_of(&self.sharding_key_type.key(tenant?)?))
     }
 }
 
@@ -412,9 +422,6 @@ impl ConnectionPool {
 
         // A database with a resharding keeps its pools as they are.
         let mut reshards = crate::reshard::RESHARDS.lock().await;
-        for refused in crate::reshard::reload(&mut reshards, &config) {
-            error!("{}", refused);
-        }
         let resharding = |db: &String| reshards.contains_key(db);
 
         let mut new_pools = get_all_pools();
@@ -465,6 +472,10 @@ impl ConnectionPool {
         }
 
         publish(new_pools);
+        // Only now: a reload that failed above has forgotten no resharding.
+        for refused in crate::reshard::reload(&mut reshards, &config) {
+            error!("{}", refused);
+        }
         Ok(())
     }
 
@@ -668,7 +679,7 @@ impl ConnectionPool {
                 query_parser_max_length: pool_config.query_parser_max_length,
                 query_parser_read_write_splitting: pool_config.query_parser_read_write_splitting,
                 primary_reads_enabled: pool_config.primary_reads_enabled,
-                sharding_function: pool_config.sharding_function,
+                sharding_function: pool_config.sharding_function.clone(),
                 sharding_key_type: pool_config.sharding_key_type,
                 db_activity_based_routing: pool_config.db_activity_based_routing,
                 db_activity_init_delay: pool_config.db_activity_init_delay,
@@ -1498,8 +1509,10 @@ fn publish(pools: PoolMap) {
         .map(|pool| &pool.settings.sql_observer)
         .collect();
     crate::sql_observer::publish(&candidates, || {
-        POOLS.store(published.clone());
-        POOLS_GENERATION.fetch_add(1, Ordering::Release);
+        crate::control::hold(&POOLS.load(), &published, || {
+            POOLS.store(published.clone());
+            POOLS_GENERATION.fetch_add(1, Ordering::Release);
+        });
     });
 }
 

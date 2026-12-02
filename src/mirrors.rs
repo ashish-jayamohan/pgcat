@@ -26,7 +26,7 @@ use crate::plugins::statement_plans::StatementPlans;
 use crate::pool::{get_all_pools, ConnectionPool};
 use crate::query_router::QueryRouter;
 use crate::server::Server;
-use crate::sharding::{Key, Sharder};
+use crate::sharding::Key;
 use crate::sql_observer::label;
 use crate::stats::ClientStats;
 use crate::trace_context::{self, Pending};
@@ -144,10 +144,9 @@ impl Read {
     /// the SQLSTATE of its error, or pgcat's SQLSTATE for no answer.
     async fn repeat(&self, sent: &BytesMut) -> Result<(Duration, Sqlstate), &'static str> {
         let target = &self.shadow.target;
-        let shard =
-            Sharder::new(target.shards(), target.settings.sharding_function).shard(&self.key);
+        let shard = target.settings.shard_of(&self.key);
         let (mut server, address) = target
-            .get(shard, None, &ClientStats::default())
+            .get(Some(shard), None, &ClientStats::default())
             .await
             .map_err(|_| NO_SERVER_CONNECTION)?;
         let server = &mut *server;

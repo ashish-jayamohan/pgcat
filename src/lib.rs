@@ -18,6 +18,7 @@ pub mod cmd_args;
 pub mod codec;
 pub mod config;
 pub mod constants;
+pub mod control;
 pub mod dns_cache;
 pub mod errors;
 #[cfg(test)]
@@ -51,6 +52,8 @@ mod test_allocator;
 pub mod tls;
 pub mod trace_context;
 pub mod two_phase;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 
 /// Format chrono::Duration to be more human-friendly.
 ///

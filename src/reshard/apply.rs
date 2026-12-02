@@ -173,7 +173,7 @@ impl Changes {
 
 /// A sharded table's row that doesn't say which shard is its own.
 pub fn no_key(table: &Relation) -> Error {
-    refused(table, "a row has no sharding key")
+    refused(table, "a row has no sharding key that says its shard")
 }
 
 /// Why a resharding can't go on, because of a table.
@@ -431,7 +431,7 @@ mod tests {
         for tenant in ["-", "~", "x", ""] {
             assert_eq!(
                 reason(statements(vec![insert(tenant)])),
-                "\"public\".\"orders\": a row has no sharding key"
+                "\"public\".\"orders\": a row has no sharding key that says its shard"
             );
         }
         // The source didn't send a value: nothing stands for it.
@@ -503,7 +503,7 @@ mod tests {
         );
         assert_eq!(
             reason(statements(vec![update(None, &["7", "-", "a"])])),
-            "\"public\".\"orders\": a row has no sharding key"
+            "\"public\".\"orders\": a row has no sharding key that says its shard"
         );
     }
 
@@ -517,7 +517,7 @@ mod tests {
         // Its old row says where it is, though.
         assert_eq!(
             reason(statements(vec![update])),
-            "\"public\".\"logs\": a row has no sharding key"
+            "\"public\".\"logs\": a row has no sharding key that says its shard"
         );
 
         let mut changes = changes();

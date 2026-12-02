@@ -91,12 +91,16 @@ impl KeyType {
 }
 
 /// The sharding functions we support.
-#[derive(Debug, PartialEq, Copy, Clone, Serialize, Deserialize, Hash, std::cmp::Eq)]
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Hash, std::cmp::Eq)]
 pub enum ShardingFunction {
     #[serde(alias = "pg_bigint_hash", alias = "PgBigintHash")]
     PgBigintHash,
     #[serde(alias = "sha1", alias = "Sha1")]
     Sha1,
+    /// A module's `shard` function: `[pools.<name>.sharding_function.wasm]`.
+    #[cfg(feature = "wasm")]
+    #[serde(rename = "wasm")]
+    Wasm(crate::wasm::Router),
 }
 
 impl std::fmt::Display for ShardingFunction {
@@ -104,14 +108,30 @@ impl std::fmt::Display for ShardingFunction {
         match self {
             ShardingFunction::PgBigintHash => write!(f, "pg_bigint_hash"),
             ShardingFunction::Sha1 => write!(f, "sha1"),
+            #[cfg(feature = "wasm")]
+            ShardingFunction::Wasm(_) => write!(f, "wasm"),
         }
+    }
+}
+
+impl ShardingFunction {
+    /// The one of `shards` shards `key` lives on. A hash always has one; a
+    /// module may not.
+    pub fn shard(&self, key: &Key, shards: usize) -> Option<usize> {
+        let hash = match self {
+            ShardingFunction::PgBigintHash => Sharder::pg_hash(key),
+            ShardingFunction::Sha1 => Sharder::sha1(key),
+            #[cfg(feature = "wasm")]
+            ShardingFunction::Wasm(router) => return router.shard(key, shards),
+        };
+        Some(hash as usize % shards)
     }
 }
 
 /// Maps sharding keys to shards.
 pub enum Sharder {
-    /// The key's hash picks one of `shards` shards.
-    Hash {
+    /// The pool's `sharding_function` picks one of `shards` shards.
+    Function {
         shards: usize,
         function: ShardingFunction,
     },
@@ -125,24 +145,15 @@ pub enum Sharder {
 }
 
 impl Sharder {
-    /// Create a sharder that hashes keys.
-    pub fn new(shards: usize, sharding_function: ShardingFunction) -> Sharder {
-        Sharder::Hash {
-            shards,
-            function: sharding_function,
-        }
+    /// Create a sharder of a pool's `sharding_function`.
+    pub fn new(shards: usize, function: ShardingFunction) -> Sharder {
+        Sharder::Function { shards, function }
     }
 
-    /// The shard `key` lives on. A hash always has one; a list or a range may not.
+    /// The shard `key` lives on. A list, a range or a module may have none.
     pub fn shard(&self, key: &Key) -> Option<usize> {
         match self {
-            Sharder::Hash { shards, function } => {
-                let hash = match function {
-                    ShardingFunction::PgBigintHash => Self::pg_hash(key),
-                    ShardingFunction::Sha1 => Self::sha1(key),
-                };
-                Some(hash as usize % shards)
-            }
+            Sharder::Function { shards, function } => function.shard(key, *shards),
 
             Sharder::List(shards) => shards.get(key).copied(),
 

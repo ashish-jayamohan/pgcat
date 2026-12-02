@@ -1,0 +1,25 @@
+# The module the wasm tests load: built for wasm32-unknown-unknown by
+# tests/fixtures/wasm_guest_build.rs, never as part of pgcat.
+[package]
+name = "wasm_guest"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.63", default-features = false, features = ["macros", "realloc"] }
+
+[features]
+# Another build of the plugin, to tell a swapped module from the first.
+v2 = []
+# The `router` world instead of `plugin`.
+router = []
+
+[profile.release]
+opt-level = "s"
+
+# Its own workspace: pgcat's `cargo` commands leave it alone.
+[workspace]

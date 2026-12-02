@@ -44,8 +44,9 @@ use crate::plugins::{
 };
 use crate::pool::{
     get_pool, pools_generation, ClientServerMap, ConnectionPool, PoolSettings, PooledConnection,
+    NOWHERE,
 };
-use crate::query_router::{Command, QueryRouter, Route};
+use crate::query_router::{Chose, Command, QueryRouter, Route};
 use crate::relations::{Caller, RelationSnap};
 use crate::scatter::{placeholders, Gather, Plan, Rows};
 use crate::server::{Server, ServerParameters};
@@ -69,6 +70,10 @@ const SYNC_BYTES: [u8; 5] = [b'S', 0, 0, 0, 4];
 
 /// Size of a ReadyForQuery message: 'Z' (1) + length (4) + transaction status (1) = 6 bytes.
 const READY_FOR_QUERY_SIZE: usize = 6;
+
+/// What a client is told of a sharding key the pool's sharding function
+/// puts on no shard.
+const NO_SHARD: &str = "the sharding function has no shard for the sharding key";
 
 /// Type of connection received from client.
 enum ClientConnectionType {
@@ -2499,10 +2504,21 @@ where
                 self.response_rewriter.reset();
                 self.query_plan = None;
 
-                let error = with_sqlstate(
-                    NO_SERVER_CONNECTION,
-                    &format!("could not get connection from the pool - {}", err),
-                );
+                // A key on no shard isn't a server pgcat couldn't get: the
+                // client has nothing to try again, and it isn't counted.
+                let nowhere = matches!(err, Error::InvalidShardId(NOWHERE));
+                if nowhere {
+                    // The statements after it without a key would stay on
+                    // the key's shard, and it has none.
+                    query_router.set_shard(None, Chose::Nothing);
+                }
+                let error = match nowhere {
+                    true => with_sqlstate(UNSUPPORTED, NO_SHARD),
+                    false => with_sqlstate(
+                        NO_SERVER_CONNECTION,
+                        &format!("could not get connection from the pool - {}", err),
+                    ),
+                };
                 match code {
                     // The buffered batch was not sent, so it is dropped: a
                     // later Sync must not run it. On Flush, as the server
@@ -2545,7 +2561,7 @@ where
                     query_router.role(),
                     err
                 );
-                self.checkout_failures += 1;
+                self.checkout_failures += u64::from(!nowhere);
                 if let Some(limit) = pool.settings.checkout_failure_limit {
                     if self.checkout_failures >= limit {
                         error!(
@@ -3103,6 +3119,11 @@ where
                     }
 
                     // SET SHARDING KEY TO
+                    (Command::SetShardingKey, _) if query_router.shard() == Some(NOWHERE) => {
+                        query_router.set_shard(current_shard, chose_shard);
+                        let error = format!("{NO_SHARD}, staying on shard {current_shard:?}");
+                        error_response(&mut self.write, &error).await?;
+                    }
                     (Command::SetShardingKey, _) => {
                         custom_protocol_response_ok(&mut self.write, "SET SHARDING KEY").await?;
                     }
@@ -4096,8 +4117,10 @@ where
             .then(|| query_router.verifier_key());
         let before = query_router.plan_generation();
         // A statement routed among other shards is stale too.
-        let shards = |settings: &PoolSettings| (settings.shards, settings.sharding_function);
-        let moved = shards(settings) != shards(query_router.pool_settings());
+        let moved = (settings.shards, &settings.sharding_function) != {
+            let settings = query_router.pool_settings();
+            (settings.shards, &settings.sharding_function)
+        };
         query_router.update_pool_settings(settings);
         if verifier.is_some_and(|verifier| verifier != query_router.verifier_key()) {
             self.verifier_generation += 1;

@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 use crate::config::{get_config, reload_config, VERSION};
+use crate::control;
 use crate::errors::Error;
 use crate::messages::*;
 use crate::pool::ClientServerMap;
@@ -573,11 +574,10 @@ where
     write_all_half(stream, &res).await
 }
 
-/// Reload the configuration file without restarting the process.
-async fn reload<T>(stream: &mut T, client_server_map: ClientServerMap) -> Result<(), Error>
-where
-    T: tokio::io::AsyncWrite + std::marker::Unpin,
-{
+/// Reload the configuration file without restarting the process. A database
+/// with a resharding keeps its pools: returned is why, for each that leaves
+/// a change of the file unapplied.
+pub(crate) async fn reload_now(client_server_map: ClientServerMap) -> Result<Vec<String>, Error> {
     info!("Reloading config");
 
     reload_config(client_server_map).await?;
@@ -585,9 +585,18 @@ where
 
     get_config().show();
 
-    // A database with a resharding keeps its pools: the admin is told if
-    // that leaves a change of the file unapplied.
-    let kept = reshard::reload(&mut *reshard::RESHARDS.lock().await, &get_config());
+    Ok(reshard::reload(
+        &mut *reshard::RESHARDS.lock().await,
+        &get_config(),
+    ))
+}
+
+/// `RELOAD`: the admin is told what the reload left unapplied.
+async fn reload<T>(stream: &mut T, client_server_map: ClientServerMap) -> Result<(), Error>
+where
+    T: tokio::io::AsyncWrite + std::marker::Unpin,
+{
+    let kept = reload_now(client_server_map).await?;
     if !kept.is_empty() {
         return error_response(stream, &kept.join("\n")).await;
     }
@@ -875,7 +884,12 @@ where
     let done = match Reshard::parse(&tokens) {
         Some(Reshard::Start { db, user }) => reshard::start(db, user, client_server_map).await,
         Some(Reshard::Status) => return show_reshards(stream).await,
-        Some(Reshard::Cutover { db }) => reshard::cutover(db, client_server_map).await,
+        // Alone, it would leave the other instances' clients on the old shards.
+        Some(Reshard::Cutover { .. }) if get_config().general.control_port.is_some() => {
+            let why = "control_port is set: cut over with `pgcatctl cutover`, on every instance";
+            Err(Error::Reshard(why.into()))
+        }
+        Some(Reshard::Cutover { db }) => reshard::cutover(db, client_server_map, |_| Ok(())).await,
         Some(Reshard::Abort { db }) => reshard::abort(db, client_server_map).await,
         None => Err(Error::Reshard(Reshard::USAGE.into())),
     };
@@ -1004,8 +1018,8 @@ where
 
     match parts.len() {
         0 => {
-            for (_, pool) in get_all_pools() {
-                pool.resume();
+            for (identifier, pool) in get_all_pools() {
+                control::resume(&identifier.db, &pool);
             }
 
             let mut res = BytesMut::new();
@@ -1024,9 +1038,12 @@ where
             let user = parts[1];
 
             match get_pool(database, user) {
-                Some(pool) => {
-                    pool.resume();
+                Some(pool) if !control::resume(database, &pool) => {
+                    let why = format!("{database} is fenced: the control plane lifts that");
+                    error_response(stream, &why).await
+                }
 
+                Some(_) => {
                     let mut res = BytesMut::new();
 
                     res.put(command_complete(&format!("RESUME {},{}", database, user)));

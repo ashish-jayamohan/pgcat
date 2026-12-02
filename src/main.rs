@@ -80,6 +80,10 @@ pub(crate) fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(exitcode::CONFIG);
     }
 
+    if let Some(node_id) = args.node_id {
+        let _ = pgcat::config::NODE_ID.set(node_id);
+    }
+
     // Create a transient runtime for loading the config for the first time.
     {
         let runtime = Builder::new_multi_thread().worker_threads(1).build()?;
@@ -151,6 +155,20 @@ pub(crate) fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                 Err(err) => error!("DNS cache initialization error: {:?}", err),
         };
 
+        // The databases that were fenced when pgcat stopped still are: their
+        // pools are made paused. Only the control plane lifts a fence.
+        match pgcat::control::restore_fences() {
+            Ok(fenced) if fenced && config.general.control_port.is_none() => {
+                error!("Databases are fenced and control_port isn't set: nothing lifts a fence");
+                std::process::exit(exitcode::CONFIG);
+            }
+            Ok(_) => (),
+            Err(err) => {
+                error!("The fenced databases can't be read: {}", err);
+                std::process::exit(exitcode::CONFIG);
+            }
+        }
+
         // Connection pool that allows to query all shards and replicas.
         match ConnectionPool::from_config(client_server_map.clone()).await {
             Ok(_) => load_schemas(),
@@ -159,6 +177,10 @@ pub(crate) fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(exitcode::CONFIG);
             }
         };
+
+        if let Some(port) = config.general.control_port {
+            tokio::task::spawn(pgcat::control::serve(port, client_server_map.clone()));
+        }
 
         // The configured plugins, which a reload never starts.
         let started_plugins = match pgcat::plugins::lifecycle::start(&config).await {

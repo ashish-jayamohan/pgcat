@@ -22,6 +22,11 @@ pub struct Args {
         help = "disable colors in the log output"
     )]
     pub no_color: bool,
+
+    /// This instance's `node_id`, whatever the config file says: for
+    /// instances that are sent one config file, by `pgcatctl`.
+    #[arg(long, env, value_parser = clap::value_parser!(u64).range(..crate::next_id::NODES))]
+    pub node_id: Option<u64>,
 }
 
 pub fn parse() -> Args {

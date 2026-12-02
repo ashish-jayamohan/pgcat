@@ -6,14 +6,13 @@ use regex::Regex;
 use serde::{Deserializer, Serializer};
 use serde_derive::{Deserialize, Serialize};
 
+use sha2::{Digest, Sha256};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use tokio::fs::File;
-use tokio::io::AsyncReadExt;
+use std::sync::{Arc, OnceLock};
 
 use crate::dns_cache::CachedResolver;
 use crate::errors::Error;
@@ -364,6 +363,17 @@ pub struct General {
     pub admin_username: String,
     pub admin_password: String,
 
+    /// The port of the control plane (`src/control.rs`), which takes config
+    /// files and `.wasm` bundles and moves a resharded database's clients
+    /// together with the other instances. Off unless set. Read at start.
+    pub control_port: Option<u16>,
+
+    /// What its requests carry as `Authorization: Bearer <token>`.
+    pub control_token: Option<String>,
+
+    /// Where it keeps the `.wasm` bundles it is sent, as `<sha256>.wasm`.
+    pub control_bundle_dir: Option<String>,
+
     #[serde(default = "General::default_admin_auth_type")]
     pub admin_auth_type: AuthType,
 
@@ -506,6 +516,9 @@ impl Default for General {
             verify_server_certificate: false,
             admin_username: String::from("admin"),
             admin_password: String::from("admin"),
+            control_port: None,
+            control_token: None,
+            control_bundle_dir: None,
             admin_auth_type: AuthType::MD5,
             validate_config: true,
             auth_query: None,
@@ -1418,6 +1431,11 @@ pub struct Config {
     #[serde(default = "Config::default_path")]
     pub path: String,
 
+    /// The SHA-256 of the file it was read from: what the control plane
+    /// calls it (`src/control.rs`).
+    #[serde(skip)]
+    pub sha256: String,
+
     // General and global settings.
     pub general: General,
 
@@ -1462,6 +1480,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             path: Self::default_path(),
+            sha256: String::new(),
             general: General::default(),
             plugins: None,
             pools: HashMap::default(),
@@ -1935,6 +1954,19 @@ impl Config {
 
         crate::trace_context::validate(&self.general)?;
 
+        // Whoever can reach the control plane can replace this file.
+        if self.general.control_port.is_some()
+            && self
+                .general
+                .control_token
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+        {
+            error!("control_port is set, but control_token is not");
+            return Err(Error::BadConfig);
+        }
+
         for (name, pool) in self.pools.iter() {
             if pool.auth_query.is_some()
                 && (pool.auth_query_user.is_none() || pool.auth_query_password.is_none())
@@ -2053,41 +2085,55 @@ pub fn get_node_id() -> u64 {
     CONFIG.load().general.node_id
 }
 
-/// Parse the configuration file located at the path.
-pub async fn parse(path: &str) -> Result<(), Error> {
-    let mut contents = String::new();
-    let mut file = match File::open(path).await {
-        Ok(file) => file,
-        Err(err) => {
-            error!("Could not open '{}': {}", path, err.to_string());
-            return Err(Error::BadConfig);
-        }
-    };
+/// The `--node-id` pgcat was started with: every config it reads has it as
+/// its `node_id`.
+pub static NODE_ID: OnceLock<u64> = OnceLock::new();
 
-    match file.read_to_string(&mut contents).await {
-        Ok(_) => (),
+/// Read and check the configuration file at `path`, without making it the
+/// one pgcat runs.
+pub async fn load(path: &str) -> Result<Config, Error> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(contents) => check(path, contents).await,
         Err(err) => {
-            error!("Could not read config file: {}", err.to_string());
-            return Err(Error::BadConfig);
+            error!("Could not read '{}': {}", path, err);
+            Err(Error::BadConfig)
         }
-    };
+    }
+}
 
-    let mut config: Config = match toml::from_str(&contents) {
+/// The configuration the file at `path` holds when its contents are
+/// `contents`, if pgcat can run it.
+pub async fn check(path: &str, contents: String) -> Result<Config, Error> {
+    let sha256 = format!("{:x}", Sha256::digest(&contents));
+    // Parsing compiles the modules the config names, which takes a while:
+    // not on a thread that serves clients.
+    let parsed = tokio::task::spawn_blocking(move || {
+        toml::from_str::<Config>(&contents).map_err(|err| err.to_string())
+    });
+    let mut config = match parsed.await.unwrap_or_else(|err| Err(err.to_string())) {
         Ok(config) => config,
         Err(err) => {
-            error!("Could not parse config file: {}", err.to_string());
+            error!("Could not parse config file: {}", err);
             return Err(Error::BadConfig);
         }
     };
 
+    if let Some(node_id) = NODE_ID.get() {
+        config.general.node_id = *node_id;
+    }
     config.fill_up_auth_query_config();
     config.validate()?;
 
     config.path = path.to_string();
+    config.sha256 = sha256;
 
-    // Update the configuration globally.
-    CONFIG.store(Arc::new(config.clone()));
+    Ok(config)
+}
 
+/// Parse the configuration file located at the path, and make it the one
+/// pgcat runs.
+pub async fn parse(path: &str) -> Result<(), Error> {
+    CONFIG.store(Arc::new(load(path).await?));
     Ok(())
 }
 
@@ -2112,7 +2158,12 @@ pub async fn reload_config(client_server_map: ClientServerMap) -> Result<bool, E
 
     if old_config != new_config {
         info!("Config changed, reloading");
-        ConnectionPool::from_config(client_server_map).await?;
+        // Pools that can't be made leave pgcat as it was: the next reload
+        // finds the file changed again.
+        if let Err(err) = ConnectionPool::from_config(client_server_map).await {
+            CONFIG.store(Arc::new(old_config));
+            return Err(err);
+        }
         Ok(true)
     } else {
         Ok(false)

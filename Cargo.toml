@@ -14,6 +14,10 @@ autobins = false
 name = "pgcat"
 path = "src/bin/pgcat.rs"
 
+[[bin]]
+name = "pgcatctl"
+path = "src/bin/pgcatctl.rs"
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
@@ -97,6 +101,14 @@ datafusion = { version = "=56.0.0", optional = true, default-features = false, f
     "unicode_expressions",
     "recursive_protection",
 ] }
+# Runs `.wasm` plugins and shard routers (src/wasm.rs). Only with the `wasm`
+# feature. No WASI, GC, threads or async: modules get no host functions.
+wasmtime = { version = "50.0.3", optional = true, default-features = false, features = [
+    "runtime",
+    "cranelift",
+    "component-model",
+    "std",
+] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 jemallocator = "0.5.0"
@@ -105,6 +117,8 @@ jemallocator = "0.5.0"
 serial_test = "*"
 # Paused clocks for timer tests; never a production feature.
 tokio = { version = "1", features = ["full", "test-util"] }
+# Turns the test module (tests/fixtures/wasm_guest) into a component.
+wit-component = "0.261"
 
 [[example]]
 name = "registered_plugin"
@@ -116,6 +130,10 @@ name = "configured_plugin"
 path = "tests/fixtures/configured_plugin.rs"
 required-features = ["test-plugins"]
 
+[[example]]
+name = "wasm_guest"
+path = "tests/fixtures/wasm_guest_build.rs"
+
 [features]
 # Compiles in `plugins::testing`, a plugin used by the integration tests to
 # exercise the plugin hooks. Never enable it in production builds.
@@ -123,3 +141,6 @@ test-plugins = []
 # Compiles in DataFusion, which answers the statements for every shard that
 # the shards' replies don't add up to: joins, GROUP BY, ORDER BY, windows.
 datafusion = ["dep:datafusion"]
+# Compiles in Wasmtime, which runs `.wasm` modules as `[plugins.wasm]` and as
+# a pool's `sharding_function`.
+wasm = ["dep:wasmtime"]

@@ -3,11 +3,18 @@
 
 use crate::plugins::registry::PluginRegistry;
 
-/// Run the standalone server without externally registered plugins.
+/// Run the standalone server without externally registered plugins: with
+/// the `wasm` feature, `[plugins.wasm]` is the one it has.
 ///
 /// This has the same process-owning contract as [`run_with_plugins`].
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    run_with_plugins(PluginRegistry::default())
+    #[allow(unused_mut)]
+    let mut plugins = PluginRegistry::default();
+    #[cfg(feature = "wasm")]
+    plugins
+        .register_configured("wasm", crate::plugins::wasm::Wasm)
+        .map_err(|_| "the wasm plugin can't be registered")?;
+    run_with_plugins(plugins)
 }
 
 /// Own PgCat's process-level startup. Call once on the main thread, outside a

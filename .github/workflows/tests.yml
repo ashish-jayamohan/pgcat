@@ -41,9 +41,10 @@ jobs:
             -e POSTGRES_INITDB_ARGS="--auth-local=md5 --auth-host=md5" \
             postgres:14 -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=all
 
+      # The wasm tests build their module for wasm32-unknown-unknown.
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
           rustup default "$RUST_TOOLCHAIN"
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -72,7 +73,7 @@ jobs:
             psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres < tests/sharding/query_routing_setup.sql
 
       - name: Rust tests
-        run: cargo test --features test-plugins
+        run: cargo test --features test-plugins,wasm
 
       # Before the Python tests, so a Python failure doesn't skip them. They
       # need only Postgres and target/debug/pgcat.

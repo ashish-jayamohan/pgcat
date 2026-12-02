@@ -75,7 +75,7 @@ async fn follow(
     let key = key.ok_or_else(|| Error::Reshard("the pool has no automatic_sharding_key".into()))?;
     let shards = NewShards::new(
         target.shards(),
-        target.settings.sharding_function,
+        target.settings.sharding_function.clone(),
         target.settings.sharding_key_type,
         key,
     );

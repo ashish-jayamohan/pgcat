@@ -1,0 +1,123 @@
+/// What a `.wasm` module implements to run inside pgcat. A module is a
+/// component (the WebAssembly Component Model) that exports one of the worlds
+/// below and imports nothing: it gets no clock, files or network.
+///
+/// pgcat makes a new instance for every call, with the fuel and memory its
+/// config section allows, so a module keeps nothing between calls. What it
+/// needs for a statement's Binds and rows goes in `plan.state`.
+package pgcat:plugin@0.1.0;
+
+interface types {
+    /// Who the statement is for.
+    record session {
+        database: string,
+        user: string,
+        /// The tenant of the client's verified identity. Always none in
+        /// `on-parse`: a prepared statement outlives the identity it was
+        /// prepared under.
+        tenant: option<string>,
+    }
+
+    record statement {
+        /// The statements as pgcat's parser prints them, `; ` between them.
+        sql: string,
+        /// The parameter types the client's Parse declared: type OIDs, 0 for
+        /// one it left to the server. Empty for a simple query.
+        param-types: list<u32>,
+        /// How many parameters the client sends: a rewrite's own are numbered
+        /// after them.
+        client-params: u32,
+    }
+
+    /// The calls a statement's plan asks for.
+    flags hooks {
+        before-checkout,
+        bind,
+        rows,
+    }
+
+    record plan {
+        /// Passed back to each hook of the statement.
+        state: list<u8>,
+        hooks: hooks,
+        /// Types of the parameters a rewrite adds after the client's.
+        /// `on-bind` supplies their values.
+        appended-param-types: list<u32>,
+    }
+
+    variant decision {
+        allow,
+        /// Refuse the statement with this message.
+        deny(string),
+        /// Send this SQL instead.
+        rewrite(string),
+    }
+
+    record verdict {
+        decision: decision,
+        plan: option<plan>,
+    }
+
+    /// A Bind parameter: `format` is 0 for text, 1 for binary; no value is NULL.
+    record param {
+        format: s16,
+        value: option<list<u8>>,
+    }
+
+    record column {
+        name: string,
+        type-oid: u32,
+    }
+
+    /// A row's values; none is NULL.
+    type row = list<option<list<u8>>>;
+
+    record batch {
+        /// The format of each column: 0 for text, 1 for binary.
+        formats: list<s16>,
+        /// The columns, if the client had the statement described.
+        columns: option<list<column>>,
+        rows: list<row>,
+    }
+
+    /// A sharding key.
+    variant key {
+        int(s64),
+        /// 16 bytes.
+        uuid(list<u8>),
+        text(string),
+    }
+}
+
+/// Statement hooks: `[plugins.wasm]`. A hook's error refuses its statement
+/// with the error as the message.
+world plugin {
+    use types.{session, statement, verdict, param, batch, row};
+
+    /// A simple Query.
+    export on-query: func(session: session, statement: statement) -> verdict;
+
+    /// A Parse.
+    export on-parse: func(session: session, statement: statement) -> verdict;
+
+    /// A Bind, before pgcat takes a server connection for it.
+    export before-checkout: func(session: session, state: list<u8>, params: list<param>) -> result<_, string>;
+
+    /// A Bind, as it's sent. Returns every parameter to send, the appended
+    /// ones last, or none to send the client's as they are.
+    export on-bind: func(session: session, state: list<u8>, params: list<param>) -> result<option<list<param>>, string>;
+
+    /// Rows of the statement's result. Returns the rows to send, each with
+    /// as many values as the batch has columns.
+    export on-rows: func(session: session, state: list<u8>, batch: batch) -> result<list<row>, string>;
+}
+
+/// Shard routing: `sharding_function = "wasm"`.
+world router {
+    use types.{key};
+
+    /// The shard, below `shards`, that `key` lives on, or none if it has
+    /// none. It must depend on nothing else: every pgcat, and every call,
+    /// has to send a key to the same shard.
+    export shard: func(key: key, shards: u32) -> option<u32>;
+}

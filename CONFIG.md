@@ -184,6 +184,9 @@ default: 0
 This instance's number, from 0 to 63, in the ids of `pgcat.next_id()`. Give each PgCat instance
 in front of the same databases its own: two with the same number can return the same id.
 
+`pgcat --node-id <n>` (or the environment variable `NODE_ID`) sets it instead of the file, for
+instances that share one config file: see [the control plane](docs/control-plane.md).
+
 `SELECT pgcat.next_id()` is answered by PgCat, not by a server, with a new `bigint` for a row of
 a sharded table. A sequence of each shard's gives the same numbers on every shard; these ids are
 the same on none. An id is the milliseconds since 2020 (41 bits), a sequence number within the
@@ -379,6 +382,36 @@ example: "server.key"
 ```
 
 Path to TLS private key file to use for TLS connections
+
+### control_port
+```
+path: general.control_port
+default: <UNSET>
+example: 9931
+```
+
+The port of [the control plane](docs/control-plane.md): an HTTP API through which `pgcatctl` has
+every pgcat instance run one config file, and cuts a resharded pool over on all of them. Off
+unless set, and it needs `control_token`. It listens on the loopback interface, or with
+`tls_certificate` set, as HTTPS on `host`. Read when pgcat starts.
+
+### control_token
+```
+path: general.control_token
+default: <UNSET>
+```
+
+What every request to the control plane carries. Whoever has it can replace the config file.
+
+### control_bundle_dir
+```
+path: general.control_bundle_dir
+default: <UNSET>
+example: "/var/lib/pgcat/bundles"
+```
+
+Where the control plane keeps the `.wasm` files it is sent, each as `<sha256>.wasm`. Without it,
+it takes none.
 
 ### admin_username
 ```
@@ -1172,6 +1205,18 @@ Current options:
 `pg_bigint_hash`: PARTITION BY HASH (Postgres hashing function)
 `sha1`: A hashing function based on SHA1
 
+Or your own, as a `.wasm` module, in a pgcat built with the `wasm` feature:
+
+```toml
+[pools.<pool_name>.sharding_function.wasm]
+path = "/etc/pgcat/router.wasm"
+sha256 = "eb4b391a..."   # of the file, in hex
+```
+
+The module is given a sharding key and the number of shards, and returns the shard. A key it
+returns no shard for is refused with SQLSTATE `0A000`. See [Wasm modules](docs/wasm-modules.md)
+for what the module has to export, and its limits (`fuel`, `memory_bytes`).
+
 ### sharding_key_type
 ```
 path: pools.<pool_name>.sharding_key_type
@@ -1430,7 +1475,9 @@ The new shards, written like the pool's [`shards`](#poolspool_nameshardsshard_in
 
 ### Moving a pool to new shards
 
-All of it is done in the admin database, on a pool in transaction mode.
+All of it is done in the admin database, on a pool in transaction mode. With several pgcat
+instances in front of the pool, steps 5 and 6 are `pgcatctl cutover`, which moves the clients of
+all of them at once: see [the control plane](docs/control-plane.md).
 
 1. Create the new shards' databases with every table the old shards have, empty, and the pool's
    users. The old shards need `wal_level = logical`, and a free replication slot and WAL sender
@@ -1491,7 +1538,11 @@ What to know:
 - The pool is on the new shards only in this pgcat's memory until step 6: a pgcat restarted with
   the old file uses the old shards, and other pgcat instances in front of the same shards are not
   cut over. All of the pool's traffic has to go through this one pgcat, from `RESHARD START` until
-  the file says the new shards everywhere.
+  the file says the new shards everywhere. `pgcatctl cutover` has neither limit: it cuts every
+  instance over and writes the file, and an instance with `control_port` set refuses
+  `RESHARD CUTOVER`.
+- With a wasm `sharding_function`, a row whose key the module gives no shard among the new ones
+  fails the move.
 - The new shards' tables have to exist and be empty at `RESHARD START`. Rows left there by a move
   that was aborted or failed aren't removed.
 - A move that was aborted or failed, or whose pgcat stopped, starts over: the replication slots
@@ -1528,8 +1579,9 @@ Besides the built-in plugins, an executable embedding pgcat can register plugins
 on and configures in its own `[pools.<pool_name>.plugins.<name>]` section, or inherits from a global
 `[plugins.<name>]` one (see `docs/plugin-registration.md`). The plugin registered under that name
 defines the section's settings. pgcat refuses to start, and a reload keeps the previous config, if
-no plugin of that name is registered (the standalone `pgcat` binary registers none, so the images
-`Dockerfile` and `Dockerfile.dev` build and the deb package refuse every such section), if the plugin
+no plugin of that name is registered (the standalone `pgcat` binary registers one, `wasm`, when it
+is built with the `wasm` feature; the images `Dockerfile` and `Dockerfile.dev` build and the deb
+package are built without it, and refuse every such section), if the plugin
 refuses the section, or if an enabled section applies to a pool without `query_parser_enabled`.
 Such a plugin can verify the pool's `SET PGCAT_IDENTITY` tokens; a pool where more than one plugin
 would verify them is refused the same way. Each such plugin starts
@@ -1556,3 +1608,25 @@ Each label takes fixed values, never a message, a token or a tenant:
   refused a `SET PGCAT_IDENTITY` token), `0A000` (it refused, after a reload, the identity a client
   held, which ends the session), `42501` (a plugin's error denied the statement), `XX000`, or a code
   the plugin chose. A code that isn't five of `[0-9A-Z]` is counted as `XX000`.
+
+### wasm
+
+```
+path: pools.<pool_name>.plugins.wasm, or plugins.wasm for every pool
+default: <UNSET>
+```
+
+Runs a `.wasm` module on the pool's statements: it allows, refuses or rewrites each. The module
+can't reach anything outside itself, and a call that runs out of `fuel` or `memory_bytes`, or
+crashes, fails its statement only. The section turns it on: it has no `enabled`.
+
+```toml
+[plugins.wasm]
+path = "/etc/pgcat/policy.wasm"
+sha256 = "77a63f82..."     # of the file, in hex
+fuel = 10000000            # default: about one unit per instruction, for each call
+memory_bytes = 67108864    # default: 64 MiB, for each call
+```
+
+A `RELOAD` with another `path` or `sha256` swaps the module while sessions stay open. See
+[Wasm modules](docs/wasm-modules.md).

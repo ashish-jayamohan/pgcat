@@ -74,6 +74,13 @@ tcp_keepalives_interval = 5
 # Path to TLS private key file to use for TLS connections
 # tls_private_key = ".circleci/server.key"
 
+# The control plane, for `pgcatctl` to run several pgcat instances as one: off unless
+# control_port is set. See docs/control-plane.md.
+# control_port = 9931
+# control_token = "a long random string"
+# Where it keeps the .wasm files it is sent.
+# control_bundle_dir = "/var/lib/pgcat/bundles"
+
 # Enable/disable server TLS
 server_tls = false
 
@@ -100,6 +107,12 @@ queries = [
 # Log all queries to stdout.
 [plugins.query_logger]
 enabled = false
+
+# Run a .wasm module on every statement: it allows, refuses or rewrites each.
+# Needs a pgcat built with the `wasm` feature. The section turns it on. See docs/wasm-modules.md.
+# [plugins.wasm]
+# path = "/etc/pgcat/policy.wasm"
+# sha256 = "<the file's SHA-256, in hex>"
 
 # Block access to tables that Postgres does not allow us to control.
 [plugins.table_access]
@@ -203,6 +216,8 @@ primary_reads_enabled = true
 # Current options:
 # `pg_bigint_hash`: PARTITION BY HASH (Postgres hashing function)
 # `sha1`: A hashing function based on SHA1
+# Or your own, as a .wasm module: a [pools.<pool_name>.sharding_function.wasm] section with
+# `path` and `sha256`, instead of this line. See docs/wasm-modules.md.
 sharding_function = "pg_bigint_hash"
 
 # The type of the pool's sharding keys: `int`, `uuid` or `text`.

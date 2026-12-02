@@ -26,6 +26,8 @@ PostgreSQL pooler and proxy (like PgBouncer) with support for sharding, load bal
 | Sharding using comments parsing/Regex | **Experimental** | Clients can include shard information (sharding key, shard ID) in the query comments. |
 | Automatic sharding | **Experimental** | PgCat can parse queries, detect sharding keys automatically, and route queries to the correct shard. |
 | Online resharding | **Experimental** | Move a sharded pool's rows to new shards while clients keep using it, then switch the clients over. |
+| Wasm modules | **Experimental** | A sandboxed `.wasm` module allows, refuses or rewrites statements, or picks a key's shard. Swapped on reload, sessions stay open. |
+| Control plane | **Experimental** | `pgcatctl` has several PgCat instances run one config, and cuts a resharded pool over on all of them at once. |
 
 
 ## Status
@@ -284,6 +286,14 @@ The config can be reloaded by sending a `kill -s SIGHUP` to the process or by qu
 ### Online resharding
 
 A sharded pool can move to another set of shards without downtime: list the new shards in the pool's `reshard` section, `RESHARD START` copies the rows and follows the changes, and `RESHARD CUTOVER` moves the clients, which wait a moment. See [Moving a pool to new shards](CONFIG.md#moving-a-pool-to-new-shards) for the steps and the limits.
+
+### Wasm modules
+
+Built with `--features wasm`, PgCat runs `.wasm` modules: as a plugin (`[plugins.wasm]`) that allows, refuses or rewrites a pool's statements, and as a pool's `sharding_function`. A module can't reach files, the network or the clock, and one that loops or crashes fails its own statement only. See [Wasm modules](docs/wasm-modules.md).
+
+### Control plane
+
+With `control_port` set, each instance serves an API that the `pgcatctl` binary uses to run several instances as one: `pgcatctl push` has all of them run a config file (and the `.wasm` modules it names) once every one accepts it, and `pgcatctl cutover` moves a resharded pool's clients on all of them at once. See [the control plane](docs/control-plane.md).
 
 ## License
 

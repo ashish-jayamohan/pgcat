@@ -24,6 +24,8 @@ pub mod statement_plans;
 pub mod table_access;
 #[cfg(any(test, feature = "test-plugins"))]
 pub mod testing;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 
 use crate::{
     errors::Error,

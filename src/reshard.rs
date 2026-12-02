@@ -361,29 +361,46 @@ impl Resharding {
         *self.outcome.lock() == Outcome::Running && self.shards.iter().all(copied)
     }
 
+    /// Ends the resharding as done, if it still runs and `commit` agrees.
+    fn done(&self, commit: impl FnOnce(u64) -> Result<(), Error>) -> Result<(), Error> {
+        let mut outcome = self.outcome.lock();
+        if *outcome != Outcome::Running {
+            return Err(refused("it failed meanwhile"));
+        }
+        let (_, target) = &self.pools[0];
+        commit(target.config_hash)?;
+        *outcome = Outcome::Done;
+        self.ended.notify_one();
+        Ok(())
+    }
+
     /// Moves the database's clients to the new shards, once those have
     /// every change made on the old ones. Meanwhile the clients wait, and
     /// if that takes too long they go on, on the old shards.
-    async fn cutover(&self) -> Result<(), Error> {
+    ///
+    /// `commit` has the last word, before any client is on the new shards:
+    /// it's told the hash of the pool config they run.
+    async fn cutover(&self, commit: impl FnOnce(u64) -> Result<(), Error>) -> Result<(), Error> {
         if !self.streaming() {
             return Err(refused("not every shard is streaming: see RESHARD STATUS"));
         }
         let sources = || self.pools.iter().map(|(source, _)| source);
         let targets = self.pools.iter().map(|(_, target)| target.clone());
 
+        // Those paused already, by a fence or `PAUSE`, stay so if it fails.
+        let ours: Vec<&ConnectionPool> = sources().filter(|source| !source.paused()).collect();
         sources().for_each(ConnectionPool::pause);
-        let moved = match self.caught_up(Instant::now() + CUTOVER_DEADLINE).await {
-            Ok(()) if self.end(Outcome::Done) => {
-                // A client that still has an old pool finds the new one.
-                sources().for_each(ConnectionPool::retire);
-                pool::replace(targets);
-                Ok(())
-            }
-            Ok(()) => Err(refused("it failed meanwhile")),
-            Err(err) => Err(err),
-        };
+        let caught_up = self.caught_up(Instant::now() + CUTOVER_DEADLINE).await;
+        let moved = caught_up.and_then(|()| self.done(commit)).map(|()| {
+            // A client that still has an old pool finds the new one.
+            sources().for_each(ConnectionPool::retire);
+            pool::replace(targets);
+        });
         // Clients look their pool up when they wake: it's the new one now.
-        sources().for_each(ConnectionPool::resume);
+        match moved {
+            Ok(()) => sources().for_each(ConnectionPool::resume),
+            Err(_) => ours.into_iter().for_each(ConnectionPool::resume),
+        }
         moved
     }
 
@@ -432,6 +449,21 @@ impl Resharding {
             ))
         };
         timeout_at(deadline, applied).await.map_err(behind)?
+    }
+
+    /// Why a reload doesn't give the database the config `config` has for
+    /// it, if it's another than the one its pools run.
+    fn kept(&self, config: &Config) -> Option<String> {
+        let (source, target) = &self.pools[0];
+        let file = config.pools.get(&self.db);
+        let file = file.map(|pool| pool.hash_value_inheriting(config.plugins.as_ref()));
+        let outcome = self.outcome.lock();
+        let runs = match *outcome {
+            Outcome::Done => target.config_hash,
+            _ => source.config_hash,
+        };
+        let why = outcome.keeps(runs, file)?;
+        Some(format!("[pool: {}] not reloaded: {why}", self.db))
     }
 
     fn status(&self) -> impl Iterator<Item = Status> + '_ {
@@ -518,14 +550,19 @@ pub async fn start(db: &str, user: &str, client_server_map: ClientServerMap) -> 
     Ok(())
 }
 
-/// Moves the clients of the database `db` to its new shards.
-pub async fn cutover(db: &str, client_server_map: ClientServerMap) -> Result<(), Error> {
+/// Moves the clients of the database `db` to its new shards, if `commit`
+/// agrees once the new shards have every change: see `Resharding::cutover`.
+pub async fn cutover(
+    db: &str,
+    client_server_map: ClientServerMap,
+    commit: impl FnOnce(u64) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mut reshards = RESHARDS.lock().await;
     let Some((resharding, task)) = reshards.get_mut(db) else {
         return Err(refused(format!("pool {db} has no resharding")));
     };
     let paused = Instant::now();
-    resharding.cutover().await?;
+    resharding.cutover(commit).await?;
     info!(
         "[pool: {}] cut over to its new shards: its clients waited {:?}",
         db,
@@ -577,24 +614,21 @@ pub async fn status() -> Vec<Status> {
         .collect()
 }
 
+/// Why a reload to `config` would leave a database with a resharding as
+/// it is, for each that `config` would change.
+pub fn kept(reshards: &BTreeMap<String, Running>, config: &Config) -> Vec<String> {
+    let kept = |(resharding, _): &Running| resharding.kept(config);
+    reshards.values().filter_map(kept).collect()
+}
+
 /// What a reload does about the databases with a resharding. One that is
 /// cut over and has the config it runs in the file is like any other again:
 /// its resharding is forgotten. The others keep their pools as they are:
-/// returned is why, for each that the file would change.
+/// returned is why, as `kept` says it.
 pub fn reload(reshards: &mut BTreeMap<String, Running>, config: &Config) -> Vec<String> {
-    let mut kept = Vec::new();
-    reshards.retain(|db, (resharding, _)| {
-        let (source, target) = &resharding.pools[0];
-        let file = config.pools.get(db);
-        let file = file.map(|pool| pool.hash_value_inheriting(config.plugins.as_ref()));
-        let outcome = resharding.outcome.lock();
-        let runs = match *outcome {
-            Outcome::Done => target.config_hash,
-            _ => source.config_hash,
-        };
-        let why = outcome.keeps(runs, file);
-        kept.extend(why.map(|why| format!("[pool: {db}] not reloaded: {why}")));
-        why.is_some() || *outcome != Outcome::Done
+    let kept = kept(reshards, config);
+    reshards.retain(|_, (resharding, _)| {
+        *resharding.outcome.lock() != Outcome::Done || resharding.kept(config).is_some()
     });
     kept
 }
