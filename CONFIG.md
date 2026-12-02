@@ -1359,16 +1359,6 @@ A host that starts with a slash is the directory of the server's UNIX socket, as
 `["/var/run/postgresql", 5432, "primary"]` connects to `/var/run/postgresql/.s.PGSQL.5432`.
 There's no TLS over a UNIX socket.
 
-### mirrors
-```
-path: pools.<pool_name>.shards.<shard_index>.mirrors
-default: <UNSET>
-example: [["1.2.3.4", 5432, 0], ["1.2.3.4", 5432, 1]]
-```
-
-Array of mirrors for the shard, each mirror entry is an array of `[host, port, index of server in servers array]`
-Traffic hitting the server identified by the index will be sent to the mirror.
-
 ### database
 ```
 path: pools.<pool_name>.shards.<shard_index>.database
@@ -1376,6 +1366,161 @@ default: "shard0"
 ```
 
 Database name (e.g. "postgres")
+
+## `pools.<pool_name>.reshard` Section
+
+The shards the pool's rows move to, while its clients keep using it: see
+[Moving a pool to new shards](#moving-a-pool-to-new-shards). The pool needs
+[`automatic_sharding_key`](#automatic_sharding_key): it says which shard a row moves to.
+
+### max_wal_bytes
+```
+path: pools.<pool_name>.reshard.max_wal_bytes
+default: 1073741824
+```
+
+The most bytes of WAL an old shard may keep for the move. While rows move, each old shard keeps the
+WAL the new shards haven't applied yet. If they fall this far behind, the move is ended (as with
+`RESHARD ABORT`) before the old shard's disk fills. Set `max_slot_wal_keep_size` on the old shards
+too: it does the same when pgcat can't, and pgcat warns at `RESHARD START` if it is `-1`.
+
+### shadow_reads
+```
+path: pools.<pool_name>.reshard.shadow_reads
+default: 0
+```
+
+While the pool's rows are moving to the new shards, the SELECTs its clients send can also run on
+the new shards, to compare the two before the pool is cut over. This is how many of them may run at
+once, for each user of the pool; 0 runs none. They start once every old shard is `streaming`. A
+read that finds none free is dropped and counted, never queued.
+
+A read is repeated when one sharding key sent it to one shard (automatic sharding, or the tenant of
+`shard_by_tenant`) and it ran outside a transaction, in the simple or the extended protocol. Writes,
+`SELECT ... FOR UPDATE`, reads of every shard, reads of two keys and statements pgcat answers itself
+are not. It needs `query_parser_enabled` and `query_parser_read_write_splitting`, and for the
+extended protocol the prepared statement cache.
+
+The new shard is asked after the client has its answer, in a `BEGIN READ ONLY` transaction that is
+rolled back, and its rows are dropped unread: a shadow read can't delay, fail or change what the
+client gets. Rows are not compared, only how long each side took and how each failed. A shadow read
+costs pgcat and the new shard about what the read itself does, so start low.
+
+The new shard doesn't get the client's session: its `SET`s aren't applied (the tenant parameter of
+`identity_tenant_parameter` is), and a function that writes fails with `25006`.
+
+Metrics, on the Prometheus page while a pool has shadow reads:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `pgcat_shadow_read_duration_seconds` | `pool`, `user`, `side` | Histogram of how long the repeated reads took on the pool's shard (`side="source"`) and on the new one (`side="target"`). Only reads the new shard answered are counted, on both sides. |
+| `pgcat_shadow_reads_total` | `pool`, `user`, `source`, `target` | Repeated reads by how each side went: `ok` or the SQLSTATE of its error. For `target`, `08006` is a lost connection or the pool's `statement_timeout`, `53300` no connection. |
+| `pgcat_shadow_reads_dropped_total` | `pool`, `user` | Reads not repeated because `shadow_reads` were running. |
+
+A traced statement's shadow read is exported as a `pgcat.shadow_read` span in the same trace, next
+to its `pgcat.statement` span, with the new shard in `pgcat.shard`, its duration and its SQLSTATE.
+
+### shards
+```
+path: pools.<pool_name>.reshard.shards.<shard_index>
+```
+
+The new shards, written like the pool's [`shards`](#poolspool_nameshardsshard_index-section):
+`servers` and `database` for each.
+
+### Moving a pool to new shards
+
+All of it is done in the admin database, on a pool in transaction mode.
+
+1. Create the new shards' databases with every table the old shards have, empty, and the pool's
+   users. The old shards need `wal_level = logical`, and a free replication slot and WAL sender
+   each.
+2. Add the `reshard` section to the pool and `RELOAD`.
+3. `RESHARD START <pool>,<user>`: the user copies the rows, so it has to be allowed to replicate
+   (`REPLICATION`) and to read and write every table. It is refused if a new shard lacks a table
+   or has rows in one. Nothing is left behind by a refusal.
+4. `RESHARD STATUS` until every old shard is `streaming` with a small `lag_bytes`.
+5. `RESHARD CUTOVER <pool>`: the pool's clients move to the new shards.
+6. Make the new shards the pool's `shards` in the file, delete its `reshard` section, change
+   nothing else in the pool, and `RELOAD`. Until then a `RELOAD` leaves the pool as it is and says
+   so, and `RESHARD STATUS` shows it `done`.
+7. The old shards are left as they were at the cutover. Drop them when you are sure. A `RELOAD`
+   of the old file after step 6 puts the pool back on them, without the rows written since.
+
+`RESHARD STATUS` has a row for each old shard:
+
+| column | |
+|---|---|
+| `database`, `shard` | The pool and the old shard. |
+| `state` | `copying` the rows the shard had at the start, `streaming` the changes made since, `done` once the pool is cut over, or `failed`. |
+| `copied` | The rows copied so far. |
+| `lag_bytes` | The bytes of WAL the new shards are behind, once they follow the shard. |
+| `retained_wal_bytes` | The bytes of WAL the shard keeps for the move: see [`max_wal_bytes`](#max_wal_bytes). |
+| `error` | Why the move failed. |
+
+A shard that stays `copying` with nothing copied usually waits for a transaction someone holds open
+on its server, in any database: the copy starts once every transaction open at `RESHARD START` has
+ended.
+
+The same is reported for Prometheus as `pgcat_reshard_lag_bytes` and
+`pgcat_reshard_retained_wal_bytes`, with the labels `pool` and `shard`, while the move runs.
+
+**The cutover.** The pool is paused: clients wait instead of getting a server, and those in a
+transaction finish it. Once no client has a server of the old shards and the new shards have
+applied everything the old ones committed, the pool resumes on the new shards: a fraction of a
+second, when the new shards follow closely. If it takes more than 5 seconds (a client keeps a
+transaction open, or the new shards are behind), or an old shard has a prepared transaction, the
+pool resumes on the old shards and `RESHARD CUTOVER` says why: nothing is lost, try again. A
+statement that was already on its way to a shard when the pool paused may be refused with an error
+that says to send it again. `RESUME` and `RESHARD STATUS` wait while a cutover runs.
+
+**Ending a move.** `RESHARD ABORT <pool>` stops a move that isn't cut over: the pool stays on the
+old shards, which keep nothing of it (the replication slots and the publication `pgcat_reshard` are
+dropped), and `RELOAD` applies to the pool again. A move also ends, as `failed`, when a shard can't
+be copied or followed any more, or keeps more WAL than `max_wal_bytes`: `RESHARD STATUS` and the
+log say why, the clients go on, on the old shards, and `RESHARD ABORT` clears it. A move isn't
+resumed: empty the new shards' tables and `RESHARD START` again.
+
+**`RELOAD` during a move** applies to every other pool. For the pool that moves it is refused, with
+the reason, if the file has changed that pool: `RESHARD CUTOVER` or `RESHARD ABORT` first. That
+includes `max_wal_bytes` and `shadow_reads`. What the file says then is applied when the move is
+aborted.
+
+What to know:
+
+- The pool is on the new shards only in this pgcat's memory until step 6: a pgcat restarted with
+  the old file uses the old shards, and other pgcat instances in front of the same shards are not
+  cut over. All of the pool's traffic has to go through this one pgcat, from `RESHARD START` until
+  the file says the new shards everywhere.
+- The new shards' tables have to exist and be empty at `RESHARD START`. Rows left there by a move
+  that was aborted or failed aren't removed.
+- A move that was aborted or failed, or whose pgcat stopped, starts over: the replication slots
+  are temporary and go with it.
+- Every table needs a primary key or `REPLICA IDENTITY FULL`. With `REPLICA IDENTITY FULL` the
+  columns have to be comparable (`jsonb`, not `json`), and the table needs an index on the new
+  shards that finds its rows: without one every `UPDATE` and `DELETE` is a sequential scan there,
+  and the new shards fall behind a busy table.
+- `DDL` and `TRUNCATE` on the pool's tables have to wait until the move is over. A `TRUNCATE` on
+  an old shard ends the move.
+- A row's sharding key isn't `NULL`, and doesn't change unless it is part of the table's replica
+  identity. If it isn't part of it, a `DELETE` goes to every new shard, so a row deleted and
+  inserted again with the same primary key under another sharding key during the move can be lost:
+  put the sharding key in the primary key, or use `REPLICA IDENTITY FULL`.
+- Primary keys have to be unique across the old shards: two shards' rows can land on one new shard.
+- A text sharding key with a backslash, a tab or a newline can't be copied.
+- Sequences aren't moved: set them on the new shards before the cutover.
+- An old shard's transactions are applied on the new shards together, about 1 MB of SQL at a
+  time, held in memory. One transaction is never split: a huge one is held whole, and one that
+  takes longer to apply than the old shard's `wal_sender_timeout` ends the move.
+- Each user's `pool_size` is its pool size on the new shards too. The copy takes a connection to
+  each new shard for each old shard, so the user that replicates needs a `pool_size` above the
+  number of old shards.
+- A client that chooses its shard by number (`SET SHARD TO`, or a `shard_id` comment) chooses among
+  the old shards before the cutover and among the new ones after, and isn't told. Use sharding keys
+  for the pool while it moves.
+- What an old shard commits after the cutover isn't moved: a statement pgcat gave up on that the
+  server still runs, or a client that doesn't go through this pgcat.
+- pgcat keeps its connections to the old shards until step 6.
 
 ## `pools.<pool_name>.plugins.<name>` Sections
 

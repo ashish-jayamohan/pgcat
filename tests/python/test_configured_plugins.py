@@ -378,7 +378,7 @@ def test_reload_refuses_a_portal_the_plugin_answered():
         return frame(b"E", portal, tail=struct.pack("!i", 0))
 
     flush, sync = utils.frontend(b"H", b""), utils.frontend(b"S", b"")
-    stale = b"the plugin configuration changed after the statement was planned"
+    stale = b"the pool's configuration changed after the statement was planned"
 
     try:
         process.start()
@@ -1048,7 +1048,7 @@ def test_a_set_prepared_before_a_reload_is_verified_again():
 STALE_PORTAL_PORT = 6464
 STALE_PLAN = (
     "XX000",
-    "the plugin configuration changed after the statement was planned, send it again",
+    "the pool's configuration changed after the statement was planned, send it again",
 )
 
 

@@ -22,7 +22,7 @@ use crate::scatter::{self, Local, Plan, Rows};
 use crate::sharding::{Key, KeyType, Sharder};
 use crate::sql::{self, ast, Statement, Visitor};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::time::Duration;
 use std::{cmp, mem};
@@ -229,13 +229,28 @@ fn counted(
 /// Where the Binds of a statement go.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Route {
-    /// The shard of the sharding key written in the statement.
-    pub shard: Option<usize>,
     /// The parameters that are its sharding key.
     pub placeholders: Vec<i16>,
     /// How it runs on every shard, when no key says which and every shard is
     /// the pool's default, or why it can't.
     pub scatter: Option<Result<Plan, &'static str>>,
+    /// The sharding keys written in the statement.
+    pub keys: Vec<Key>,
+    /// Whether it only reads.
+    pub reads: bool,
+}
+
+/// How the client chose the shard it's on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Chose {
+    /// It didn't: a statement's sharding key said, if anything did.
+    #[default]
+    Nothing,
+    /// By number: SET SHARD, a `shard_id` comment.
+    Shard,
+    /// By sharding key: SET SHARDING KEY, a `sharding_key` comment. The
+    /// key's shard is found again when the pool's shards change.
+    Key(Key),
 }
 
 /// The query router.
@@ -243,9 +258,8 @@ pub struct QueryRouter {
     /// Which shard we should be talking to right now.
     active_shard: Option<usize>,
 
-    /// Whether the client chose `active_shard` (SET SHARD, SET SHARDING KEY,
-    /// a comment), rather than a statement's sharding key.
-    shard_chosen: bool,
+    /// How the client chose `active_shard`.
+    chose: Chose,
 
     /// The shard of the client's tenant (`pin`), which comes first.
     tenant_shard: Option<usize>,
@@ -462,6 +476,11 @@ fn sharding_key(value: &Statement) -> Option<ShardingKey> {
     }
 }
 
+/// Whether a statement only reads: a SELECT that neither writes nor locks.
+fn reads(statement: &Statement) -> bool {
+    matches!(statement, Statement::SelectStmt(select) if !writes(select))
+}
+
 /// Whether a query writes or locks rows, anywhere in it: in a CTE
 /// (`WITH x AS (DELETE ...)`), a subquery, or either side of a `UNION`.
 /// `SELECT ... INTO t` creates t.
@@ -525,7 +544,7 @@ impl QueryRouter {
     pub fn with_plugins(registered_plugins: Arc<PluginRegistry>) -> QueryRouter {
         let mut router = QueryRouter {
             active_shard: None,
-            shard_chosen: false,
+            chose: Chose::Nothing,
             tenant_shard: None,
             active_role: None,
             query_parser_enabled: None,
@@ -543,6 +562,10 @@ impl QueryRouter {
     pub fn update_pool_settings(&mut self, pool_settings: &PoolSettings) {
         self.pool_settings = pool_settings.clone();
         self.plan_generation = self.compute_plan_generation();
+        // The key the client chose may be on another shard now.
+        if let Chose::Key(key) = &self.chose {
+            self.active_shard = self.shard_of(key);
+        }
     }
 
     pub fn pool_settings(&self) -> &PoolSettings {
@@ -580,7 +603,7 @@ impl QueryRouter {
                         });
                         if let Some(shard_id) = shard_id {
                             debug!("Setting shard to {:?}", shard_id);
-                            self.set_shard(Some(shard_id), true);
+                            self.set_shard(Some(shard_id), Chose::Shard);
                             // Skip other command processing since a sharding command was found
                             return None;
                         }
@@ -588,13 +611,12 @@ impl QueryRouter {
 
                     // Check for a sharding_key included in the query
                     if let Some(sharding_key_regex) = &self.pool_settings.sharding_key_regex {
-                        let shard = sharding_key_regex
+                        let key = sharding_key_regex
                             .captures(&initial_segment)
                             .and_then(|cap| cap.get(1))
-                            .and_then(|key| self.shard_of(self.key_type().key(key.as_str())));
-                        if let Some(shard) = shard {
+                            .and_then(|key| self.key_type().key(key.as_str()));
+                        if let Some(shard) = key.and_then(|key| self.choose(key)) {
                             debug!("Setting shard to {:?}, from the sharding key", shard);
-                            self.set_shard(Some(shard), true);
                             // Skip other command processing since a sharding command was found
                             return None;
                         }
@@ -666,7 +688,6 @@ impl QueryRouter {
             Command::ShowServerRole => match self.active_role {
                 Some(Role::Primary) => Role::Primary.to_string(),
                 Some(Role::Replica) => Role::Replica.to_string(),
-                Some(Role::Mirror) => Role::Mirror.to_string(),
                 None => {
                     if self.query_parser_enabled() {
                         String::from("auto")
@@ -686,8 +707,7 @@ impl QueryRouter {
             Command::SetShardingKey => {
                 // What isn't a key with a shard is left to the server, which
                 // refuses the query.
-                let shard = self.shard_of(self.key_type().key(&value))?;
-                self.set_shard(Some(shard), true);
+                let shard = self.choose(self.key_type().key(&value)?)?;
                 value = shard.to_string();
             }
 
@@ -696,7 +716,7 @@ impl QueryRouter {
                     "ANY" => rand::random_range(0..self.pool_settings.shards),
                     _ => value.parse::<usize>().unwrap(),
                 };
-                self.set_shard(Some(shard), true);
+                self.set_shard(Some(shard), Chose::Shard);
             }
 
             Command::SetServerRole => {
@@ -1036,7 +1056,8 @@ impl QueryRouter {
         let schema = self.pool_settings.schema.load();
 
         for q in ast {
-            let (shard, placeholders) = self.infer_shard(q).unwrap_or_default();
+            let (keys, placeholders) = self.keys_of(q).unwrap_or_default();
+            let shard = self.one_shard(&keys);
             // The first statement that may have no one shard is the plan:
             // none is found for it, or a Bind's key may be on another.
             let unsure = shard.is_none() || !placeholders.is_empty();
@@ -1044,19 +1065,15 @@ impl QueryRouter {
                 route.scatter = scatter::plan(q, &schema).transpose();
             }
             route.placeholders.extend(placeholders);
-            route.shard = shard.or(route.shard);
+            route.keys.extend(keys);
         }
+        route.reads = !ast.is_empty() && ast.iter().all(reads);
         route
     }
 
-    /// How a query runs on every shard, if it has to, or why it can't.
-    pub fn scatter(&self, ast: &[Statement]) -> Option<Result<Plan, &'static str>> {
-        self.every_shard(&self.route_of(ast))
-    }
-
-    /// A statement no one shard is found for runs on every shard, unless the
-    /// client chose one.
-    fn every_shard(&self, route: &Route) -> Option<Result<Plan, &'static str>> {
+    /// How a statement runs on every shard, if it has to, or why it can't:
+    /// one no shard is found for does, unless the client chose a shard.
+    pub fn every_shard(&self, route: &Route) -> Option<Result<Plan, &'static str>> {
         match self.scatters() {
             true => route.scatter.clone(),
             false => None,
@@ -1066,7 +1083,7 @@ impl QueryRouter {
     /// Whether a statement no one shard is found for runs on every shard.
     fn scatters(&self) -> bool {
         self.pool_settings.default_shard == DefaultShard::All
-            && !self.shard_chosen
+            && self.chose == Chose::Nothing
             && self.infers_shard()
     }
 
@@ -1085,7 +1102,7 @@ impl QueryRouter {
                 }
             }
             *prev_inferred_shard = Some(shard);
-            self.set_shard(Some(shard), false);
+            self.set_shard(Some(shard), Chose::Nothing);
             debug!("Automatically using shard: {:?}", self.active_shard);
         };
         Ok(())
@@ -1114,9 +1131,23 @@ impl QueryRouter {
     }
 
     /// The shard of a statement, from the sharding key's value in it, and the
-    /// parameters that are its sharding key. An UPDATE can't set the key.
+    /// parameters that are its sharding key.
     fn infer_shard(&self, q: &Statement) -> Result<(Option<usize>, Vec<i16>), Error> {
-        let none = Ok((None, Vec::new()));
+        let (keys, placeholders) = self.keys_of(q)?;
+        Ok((self.one_shard(&keys), placeholders))
+    }
+
+    /// The shard the keys live on, if it's one: a statement runs on one shard.
+    fn one_shard(&self, keys: &[Key]) -> Option<usize> {
+        let mut shards = keys.iter().filter_map(|key| self.shard_of(key));
+        let shard = shards.next()?;
+        shards.all(|other| other == shard).then_some(shard)
+    }
+
+    /// The sharding key's values written in a statement, and the parameters
+    /// that are its sharding key. An UPDATE can't set the key.
+    fn keys_of(&self, q: &Statement) -> Result<(Vec<Key>, Vec<i16>), Error> {
+        let none = Ok((Vec::new(), Vec::new()));
         let Some(touched) = Touched::by(q) else {
             return none;
         };
@@ -1176,24 +1207,15 @@ impl QueryRouter {
         }
 
         let key_type = self.key_type();
-        let mut shards = BTreeSet::new();
+        let mut written = Vec::new();
         let mut placeholders = Vec::new();
         for key in keys {
             match key {
-                ShardingKey::Value(value) => shards.extend(self.shard_of(key_type.key(&value))),
+                ShardingKey::Value(value) => written.extend(key_type.key(&value)),
                 ShardingKey::Placeholder(position) => placeholders.push(position),
             }
         }
-        // We only support querying one shard at a time.
-        // TODO: support querying multiple shards (some day...)
-        let shard = match shards.len() {
-            1 => shards.first().copied(),
-            _ => {
-                debug!("Found {} shards for the query, need one", shards.len());
-                None
-            }
-        };
-        Ok((shard, placeholders))
+        Ok((written, placeholders))
     }
 
     fn update_mutation_cache_on_write(&self, q: &Statement) {
@@ -1294,7 +1316,7 @@ impl QueryRouter {
 
     /// The shard of a sharding key written as text.
     pub fn shard_of_text(&self, key: &[u8]) -> Option<usize> {
-        self.shard_of(self.key_type().parameter(key, false))
+        self.shard_of(&self.key_type().parameter(key, false)?)
     }
 
     /// Route a Bind of a statement: to the shard of the sharding key among
@@ -1312,16 +1334,19 @@ impl QueryRouter {
             return None;
         }
         let key = self.shard_of_bind(&route.placeholders, message);
-        let shard = match (key, route.shard) {
+        // Found now, not when the statement was parsed: the pool's shards
+        // may have changed since.
+        let written = self.one_shard(&route.keys);
+        let shard = match (key, written) {
             // A key among the parameters and another in the statement are
             // two shards, where a statement can run on every shard.
             (Some(key), Some(written)) if key != written => {
                 self.every_shard(route).is_none().then_some(key)
             }
-            _ => key.or(route.shard),
+            _ => key.or(written),
         };
         match shard {
-            Some(shard) if !holds => self.set_shard(Some(shard), false),
+            Some(shard) if !holds => self.set_shard(Some(shard), Chose::Nothing),
             Some(_) => (),
             None => return self.every_shard(route),
         }
@@ -1331,6 +1356,12 @@ impl QueryRouter {
     /// The shard of the sharding key among a Bind's parameters, of which
     /// `placeholders` are the key's.
     fn shard_of_bind(&self, placeholders: &[i16], message: &BytesMut) -> Option<usize> {
+        self.one_shard(&self.keys_of_bind(placeholders, message))
+    }
+
+    /// The sharding key's values among a Bind's parameters, of which
+    /// `placeholders` are the key's.
+    fn keys_of_bind(&self, placeholders: &[i16], message: &BytesMut) -> Vec<Key> {
         debug!("Parsing bind message");
 
         let mut message_cursor = Cursor::new(message);
@@ -1340,7 +1371,7 @@ impl QueryRouter {
 
         if code != 'B' {
             debug!("Not a bind packet");
-            return None;
+            return Vec::new();
         }
 
         // Check message length
@@ -1350,17 +1381,17 @@ impl QueryRouter {
                 len,
                 message.len()
             );
-            return None;
+            return Vec::new();
         }
 
         // There are no shard keys in the prepared statement.
         if placeholders.is_empty() {
             debug!("There are no placeholders in the prepared statement that matched the automatic sharding key");
-            return None;
+            return Vec::new();
         }
 
         let key_type = self.key_type();
-        let mut shards = BTreeSet::new();
+        let mut keys = Vec::new();
 
         let _portal = message_cursor.read_string();
         let _name = message_cursor.read_string();
@@ -1397,15 +1428,9 @@ impl QueryRouter {
             if key.is_none() {
                 debug!("Bind value of parameter {} isn't a sharding key", i + 1);
             }
-            shards.extend(self.shard_of(key));
+            keys.extend(key);
         }
-
-        // We only support querying one shard at a time.
-        // TODO: Support multi-shard queries some day.
-        match shards.len() {
-            1 => shards.first().copied(),
-            _ => None,
-        }
+        keys
     }
 
     /// Ask the plugins to verify an identity token the client set. With no
@@ -2094,9 +2119,34 @@ impl QueryRouter {
     }
 
     /// The shard a sharding key lives on.
-    fn shard_of(&self, key: Option<Key>) -> Option<usize> {
+    fn shard_of(&self, key: &Key) -> Option<usize> {
         let settings = &self.pool_settings;
-        Sharder::new(settings.shards, settings.sharding_function).shard(&key?)
+        Sharder::new(settings.shards, settings.sharding_function).shard(key)
+    }
+
+    /// The sharding key whose shard a statement that only reads was routed
+    /// to, with a `bind`'s parameters: the `tenant`'s for a client on its
+    /// tenant's shard, else the only one in the statement.
+    pub fn read_key(
+        &self,
+        route: &Route,
+        bind: Option<&BytesMut>,
+        tenant: Option<&str>,
+    ) -> Option<Key> {
+        if !route.reads {
+            return None;
+        }
+        let key = match self.tenant_shard {
+            Some(_) => self.key_type().key(tenant?)?,
+            None => {
+                let bound = bind.map(|bind| self.keys_of_bind(&route.placeholders, bind));
+                let mut keys = route.keys.iter().chain(bound.iter().flatten());
+                let key = keys.next()?;
+                keys.all(|other| other == key).then(|| key.clone())?
+            }
+        };
+        // Not if the client chose another shard than the key's.
+        (self.shard_of(&key) == self.shard()).then_some(key)
     }
 
     /// Send the client's queries to the shard of its tenant, the tenant of
@@ -2126,15 +2176,23 @@ impl QueryRouter {
         self.tenant_shard.or(self.active_shard)
     }
 
-    /// Go to a shard, which the client `chose` or a sharding key said.
-    pub fn set_shard(&mut self, shard: Option<usize>, chose: bool) {
+    /// Go to a shard, as the client `chose` or a statement's sharding key
+    /// said.
+    pub fn set_shard(&mut self, shard: Option<usize>, chose: Chose) {
         self.active_shard = shard;
-        self.shard_chosen = chose;
+        self.chose = chose;
     }
 
-    /// Whether the client chose the shard it's on.
-    pub fn chose_shard(&self) -> bool {
-        self.shard_chosen
+    /// Go to the shard of a sharding key the client chose, if it has one.
+    fn choose(&mut self, key: Key) -> Option<usize> {
+        let shard = self.shard_of(&key)?;
+        self.set_shard(Some(shard), Chose::Key(key));
+        Some(shard)
+    }
+
+    /// How the client chose the shard it's on.
+    pub fn chose_shard(&self) -> Chose {
+        self.chose.clone()
     }
 
     /// Should we attempt to parse queries?
@@ -3258,7 +3316,7 @@ mod test {
         assert_eq!(qr.bind(&route, &bind, false), None);
         assert_eq!(qr.shard().unwrap(), 2);
         // The client stays with the server it holds.
-        qr.set_shard(Some(0), false);
+        qr.set_shard(Some(0), Chose::Nothing);
         assert_eq!(qr.bind(&route, &bind, true), None);
         assert_eq!(qr.shard().unwrap(), 0);
     }
@@ -3275,14 +3333,14 @@ mod test {
 
     /// The shard a query is sent to.
     fn shard_for(qr: &mut QueryRouter, sql: &str) -> Option<usize> {
-        qr.set_shard(None, false);
+        qr.set_shard(None, Chose::Nothing);
         qr.infer(&qr.parse(&simple_query(sql)).unwrap()).unwrap();
         qr.shard()
     }
 
     /// The shard a Bind of a statement goes to.
     fn shard_bound(qr: &mut QueryRouter, sql: &str, bind: &BytesMut) -> Option<usize> {
-        qr.set_shard(None, false);
+        qr.set_shard(None, Chose::Nothing);
         let route = qr.route_of(&qr.parse(&simple_query(sql)).unwrap());
         qr.bind(&route, bind, false);
         qr.shard()
@@ -3465,6 +3523,136 @@ mod test {
         assert_eq!(qr.shard(), shard_of(Key::Int(5)));
     }
 
+    #[test]
+    fn test_a_key_finds_its_shard_again_when_the_pools_shards_change() {
+        let function = ShardingFunction::PgBigintHash;
+        let among = |shards, key: i64| Sharder::new(shards, function).shard(&Key::Int(key));
+        let key = (1..).find(|key| among(2, *key) != among(3, *key)).unwrap();
+        // A router of a pool with 2 shards, and the pool with 3.
+        let mut qr = sharded_by(KeyType::Int);
+        qr.pool_settings.sharding_key_regex =
+            Some(Regex::new(r"/\* sharding_key: (\d+) \*/").unwrap());
+        let moved = qr.pool_settings.clone();
+        let mut pool = moved.clone();
+        pool.shards = 2;
+        let before = |qr: &mut QueryRouter| {
+            qr.update_pool_settings(&pool);
+            qr.set_shard(None, Chose::Nothing);
+        };
+
+        // A key written in a statement, at each Bind of it.
+        before(&mut qr);
+        let written = format!("SELECT * FROM data WHERE id = {key}");
+        let route = qr.route_of(&qr.parse(&simple_query(&written)).unwrap());
+        let bind = bind_message(&[]);
+        qr.bind(&route, &bind, false);
+        assert_eq!(qr.shard(), among(2, key));
+        qr.update_pool_settings(&moved);
+        qr.bind(&route, &bind, false);
+        assert_eq!(qr.shard(), among(3, key));
+
+        // A key the client chose, as the client that restores its choice
+        // after a SET SHARD to no shard does.
+        for sql in [
+            format!("SET SHARDING KEY TO '{key}'"),
+            format!("/* sharding_key: {key} */ SELECT 1"),
+        ] {
+            before(&mut qr);
+            qr.try_execute_command(&simple_query(&sql));
+            assert_eq!(qr.shard(), among(2, key), "{sql}");
+            let chosen = (qr.shard(), qr.chose_shard());
+            qr.try_execute_command(&simple_query("SET SHARD TO '9'"));
+            qr.set_shard(chosen.0, chosen.1);
+            qr.update_pool_settings(&moved);
+            assert_eq!(qr.shard(), among(3, key), "{sql}");
+        }
+
+        // A number the client chose, or a statement's key left, stays.
+        before(&mut qr);
+        let number = among(2, key).unwrap();
+        qr.try_execute_command(&simple_query(&format!("SET SHARD TO '{number}'")));
+        qr.update_pool_settings(&moved);
+        assert_eq!(qr.shard(), Some(number));
+        before(&mut qr);
+        assert_eq!(shard_for(&mut qr, &written), among(2, key));
+        qr.update_pool_settings(&moved);
+        assert_eq!(qr.shard(), among(2, key));
+    }
+
+    #[test]
+    fn test_read_key_is_the_one_key_of_a_read_on_its_shard() {
+        let mut qr = sharded_by(KeyType::Int);
+        // The key a query routed by itself is read by, with a Bind's.
+        let mut read_key = |sql: &str, bind: Option<&BytesMut>| {
+            qr.set_shard(None, Chose::Nothing);
+            let ast = qr.parse(&simple_query(sql)).unwrap();
+            let _ = qr.infer(&ast);
+            let route = qr.route_of(&ast);
+            if let Some(bind) = bind {
+                qr.bind(&route, bind, false);
+            }
+            qr.read_key(&route, bind, None)
+        };
+        let five = Some(Key::Int(5));
+        let near = (6..).find(|key| shard_of(Key::Int(*key)) == shard_of(Key::Int(5)));
+        let near = near.unwrap().to_string();
+
+        assert_eq!(read_key("SELECT * FROM data WHERE id = 5", None), five);
+        let twice = "SELECT 1 FROM data WHERE id = 5; SELECT 2 FROM data WHERE id = 5";
+        assert_eq!(read_key(twice, None), five);
+
+        // Not a write, a lock, or no statement of the client's tables.
+        for sql in [
+            "INSERT INTO data (id) VALUES (5)",
+            "UPDATE data SET value = 1 WHERE id = 5",
+            "DELETE FROM data WHERE id = 5",
+            "SELECT * FROM data WHERE id = 5 FOR UPDATE",
+            "WITH old AS (DELETE FROM data WHERE id = 5 RETURNING id) SELECT * FROM old",
+            "SELECT * FROM data WHERE id = 5; DELETE FROM data WHERE id = 5",
+            "BEGIN",
+            "SET search_path TO public",
+        ] {
+            assert_eq!(read_key(sql, None), None, "{sql}");
+        }
+
+        // Not without a key, nor with two: their new shards may differ.
+        assert_eq!(read_key("SELECT * FROM data", None), None);
+        let two = format!("SELECT * FROM data WHERE id IN (5, {near})");
+        assert_eq!(read_key(&two, None), None);
+
+        // A Bind's key counts as one written in the statement does.
+        let bound = bind_message(&[(false, Some(b"5"))]);
+        let other = bind_message(&[(false, Some(near.as_bytes()))]);
+        let null = bind_message(&[(false, None)]);
+        let keyed = "SELECT * FROM data WHERE id = $1";
+        assert_eq!(read_key(keyed, Some(&bound)), five);
+        assert_eq!(read_key(keyed, Some(&null)), None);
+        assert_eq!(
+            read_key("DELETE FROM data WHERE id = $1", Some(&bound)),
+            None
+        );
+        let either = "SELECT * FROM data WHERE id = 5 OR id = $1";
+        assert_eq!(read_key(either, Some(&bound)), five);
+        assert_eq!(read_key(either, Some(&other)), None);
+
+        // Not where the client chose another shard than the key's.
+        let route = qr.route_of(&qr.parse(&simple_query(keyed)).unwrap());
+        let elsewhere = (0..3).find(|shard| Some(*shard) != shard_of(Key::Int(5)));
+        qr.set_shard(elsewhere, Chose::Nothing);
+        assert_eq!(qr.read_key(&route, Some(&bound), None), None);
+
+        // On its tenant's shard, a client reads by its tenant.
+        qr.pool_settings.shard_by_tenant = true;
+        qr.pin(Some("7"));
+        assert_eq!(
+            qr.read_key(&route, Some(&bound), Some("7")),
+            Some(Key::Int(7))
+        );
+        assert_eq!(qr.read_key(&route, Some(&bound), None), None);
+        let write = qr.route_of(&qr.parse(&simple_query("DELETE FROM data")).unwrap());
+        assert_eq!(qr.read_key(&write, None, Some("7")), None);
+    }
+
     /// A router of a pool whose default is every shard: `data` is sharded by
     /// `id`, and `countries` isn't sharded.
     fn scattering() -> QueryRouter {
@@ -3483,7 +3671,7 @@ mod test {
     fn scatter_of(qr: &mut QueryRouter, sql: &str) -> Option<Result<Plan, &'static str>> {
         let ast = qr.parse(&simple_query(sql)).unwrap();
         let _ = qr.infer(&ast);
-        qr.scatter(&ast)
+        qr.every_shard(&qr.route_of(&ast))
     }
 
     #[test]
@@ -3583,7 +3771,7 @@ mod test {
         // The key among the parameters says which shard, each time.
         let keyed = route(&qr, "SELECT count(*) FROM data WHERE id = $1");
         for _ in 0..2 {
-            qr.set_shard(None, false);
+            qr.set_shard(None, Chose::Nothing);
             assert_eq!(qr.bind(&keyed, &five, false), None);
             assert_eq!(qr.shard(), shard_of(Key::Int(5)));
         }

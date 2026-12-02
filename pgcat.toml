@@ -331,10 +331,6 @@ idle_timeout = 1000
 # Array of servers in the shard, each server entry is an array of `[host, port, role]`
 servers = [["127.0.0.1", 5432, "primary"], ["localhost", 5432, "replica"]]
 
-# Array of mirrors for the shard, each mirror entry is an array of `[host, port, index of server in servers array]`
-# Traffic hitting the server identified by the index will be sent to the mirror.
-# mirrors = [["1.2.3.4", 5432, 0], ["1.2.3.4", 5432, 1]]
-
 # Database name (e.g. "postgres")
 database = "shard0"
 
@@ -345,6 +341,22 @@ database = "shard1"
 [pools.sharded_db.shards.2]
 servers = [["127.0.0.1", 5432, "primary" ], ["localhost", 5432, "replica" ]]
 database = "shard2"
+
+# The shards the pool's rows move to with `RESHARD START sharded_db,sharding_user`,
+# while its clients keep using it: see "Moving a pool to new shards" in CONFIG.md.
+# [pools.sharded_db.reshard]
+# The most bytes of WAL an old shard may keep for the move, before the move is ended.
+# max_wal_bytes = 1073741824
+# How many of the clients' SELECTs also run on the new shards at once, to compare. 0 runs none.
+# shadow_reads = 0
+#
+# [pools.sharded_db.reshard.shards.0]
+# servers = [["127.0.0.1", 5432, "primary"]]
+# database = "new_shard0"
+#
+# [pools.sharded_db.reshard.shards.1]
+# servers = [["127.0.0.1", 5432, "primary"]]
+# database = "new_shard1"
 
 
 [pools.simple_db]

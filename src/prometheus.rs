@@ -204,6 +204,14 @@ static METRIC_HELP_AND_TYPES_LOOKUP: phf::Map<&'static str, MetricHelpType> = ph
         help: "Total connections created",
         ty: "counter",
     },
+    "reshard_lag_bytes" => MetricHelpType {
+        help: "Bytes of WAL of the source shard its changes on the new shards are behind, once it is streaming",
+        ty: "gauge",
+    },
+    "reshard_retained_wal_bytes" => MetricHelpType {
+        help: "Bytes of WAL the source shard keeps for the resharding",
+        ty: "gauge",
+    },
 };
 
 struct PrometheusMetric<Value: fmt::Display> {
@@ -342,8 +350,10 @@ async fn prometheus_stats(
             push_pool_stats(&mut lines);
             push_server_stats(&mut lines);
             push_database_stats(&mut lines);
+            push_reshard_stats(&mut lines).await;
             lines.extend(crate::sql_observer::prometheus_lines());
             lines.extend(crate::plugins::hook_errors::prometheus_lines());
+            lines.extend(crate::mirrors::prometheus_lines());
             crate::plugins::lifecycle::prometheus_lines(&mut lines);
             lines.push("".to_string()); // Ensure to end the stats with a line terminator as required by the specification.
 
@@ -609,4 +619,26 @@ pub async fn start_metric_server(http_addr: SocketAddr) {
             }
         });
     }
+}
+
+// Adds the metrics shown in a RESHARD STATUS admin command.
+async fn push_reshard_stats(lines: &mut Vec<String>) {
+    let shards = crate::reshard::status().await;
+    let mut push = |name, value: fn(&crate::reshard::Status) -> Option<u64>| {
+        let metrics = shards.iter().filter_map(|shard| {
+            let labels = HashMap::from([
+                ("pool", shard.database.clone()),
+                ("shard", shard.shard.to_string()),
+            ]);
+            PrometheusMetric::<u64>::from_name(name, value(shard)?, labels)
+        });
+        for (seen, metric) in metrics.enumerate() {
+            if seen == 0 {
+                lines.push(metric.get_header());
+            }
+            lines.push(metric.to_string());
+        }
+    };
+    push("reshard_lag_bytes", |shard| shard.lag);
+    push("reshard_retained_wal_bytes", |shard| shard.retained);
 }

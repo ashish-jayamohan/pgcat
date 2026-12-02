@@ -132,7 +132,12 @@ where
 
 /// Send the startup packet the server. We're pretending we're a Pg client.
 /// This tells the server which user we are and what database we want.
-pub async fn startup<S>(stream: &mut S, user: &str, database: &str) -> Result<(), Error>
+pub async fn startup<S>(
+    stream: &mut S,
+    user: &str,
+    database: &str,
+    replication: bool,
+) -> Result<(), Error>
 where
     S: tokio::io::AsyncWrite + std::marker::Unpin,
 {
@@ -154,6 +159,12 @@ where
     bytes.put(&b"database\0"[..]);
     bytes.put_slice(database.as_bytes());
     bytes.put_u8(0);
+
+    // The connection streams the changes of a replication slot, and runs
+    // simple queries too.
+    if replication {
+        bytes.put(&b"replication\0database\0"[..]);
+    }
     bytes.put_u8(0); // Null terminator
 
     let len = bytes.len() as i32 + 4i32;
@@ -645,6 +656,13 @@ pub fn copy_data(data: &[u8]) -> BytesMut {
     let mut res = BytesMut::from(&b"d"[..]);
     res.put_i32(data.len() as i32 + 4);
     res.put_slice(data);
+    res
+}
+
+/// A CopyDone message: the data of a COPY ends here.
+pub fn copy_done() -> BytesMut {
+    let mut res = BytesMut::from(&b"c"[..]);
+    res.put_i32(4);
     res
 }
 

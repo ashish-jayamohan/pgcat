@@ -5,7 +5,7 @@
     <img src="https://img.shields.io/discord/1013868243036930099" alt="Join our Discord!" />
 </a>
 
-PostgreSQL pooler and proxy (like PgBouncer) with support for sharding, load balancing, failover and mirroring.
+PostgreSQL pooler and proxy (like PgBouncer) with support for sharding, load balancing, failover and online resharding.
 
 ## Features
 
@@ -25,7 +25,7 @@ PostgreSQL pooler and proxy (like PgBouncer) with support for sharding, load bal
 | Sharding using extended SQL syntax | **Experimental** | Clients can dynamically configure the pooler to route queries to specific shards. |
 | Sharding using comments parsing/Regex | **Experimental** | Clients can include shard information (sharding key, shard ID) in the query comments. |
 | Automatic sharding | **Experimental** | PgCat can parse queries, detect sharding keys automatically, and route queries to the correct shard. |
-| Mirroring | **Experimental** | Mirror queries between multiple databases in order to test servers with realistic production traffic. |
+| Online resharding | **Experimental** | Move a sharded pool's rows to new shards while clients keep using it, then switch the clients over. |
 
 
 ## Status
@@ -281,9 +281,9 @@ We also have a [basic Grafana dashboard](https://github.com/postgresml/pgcat/blo
 
 The config can be reloaded by sending a `kill -s SIGHUP` to the process or by querying `RELOAD` to the admin database. All settings except the `host` and `port` can be reloaded without restarting the pooler, including sharding and replicas configurations.
 
-### Mirroring
+### Online resharding
 
-Mirroring allows to route queries to multiple databases at the same time. This is useful for prewarning replicas before placing them into the active configuration, or for testing different versions of Postgres with live traffic.
+A sharded pool can move to another set of shards without downtime: list the new shards in the pool's `reshard` section, `RESHARD START` copies the rows and follows the changes, and `RESHARD CUTOVER` moves the clients, which wait a moment. See [Moving a pool to new shards](CONFIG.md#moving-a-pool-to-new-shards) for the steps and the limits.
 
 ## License
 

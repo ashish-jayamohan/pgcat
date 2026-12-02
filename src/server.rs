@@ -12,11 +12,12 @@ use std::mem;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::SystemTime;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufStream};
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufStream};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+use tokio::time::timeout;
 use tokio_rustls::rustls::{pki_types::ServerName, RootCertStore};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
@@ -26,7 +27,6 @@ use crate::dns_cache::{AddrSet, CACHED_RESOLVER};
 use crate::errors::{Error, ServerIdentifier};
 use crate::messages::BytesMutReader;
 use crate::messages::*;
-use crate::mirrors::MirroringManager;
 use crate::pool::ClientServerMap;
 use crate::scram::ScramSha256;
 use crate::stats::ServerStats;
@@ -399,8 +399,6 @@ pub struct Server {
     /// Last time that a successful server send or response happened
     last_activity: SystemTime,
 
-    mirror_manager: Option<MirroringManager>,
-
     /// Associated addresses used
     addr_set: Option<AddrSet>,
 
@@ -425,6 +423,7 @@ impl Server {
         address: &Address,
         user: &User,
         database: &str,
+        replication: bool,
         client_server_map: ClientServerMap,
         stats: Arc<ServerStats>,
         auth_hash: Arc<RwLock<Option<String>>>,
@@ -559,7 +558,7 @@ impl Server {
             None => user.password.as_ref(),
         };
 
-        startup(&mut stream, username, database).await?;
+        startup(&mut stream, username, database, replication).await?;
 
         let mut process_id: i32 = 0;
         let mut secret_key: i32 = 0;
@@ -912,14 +911,6 @@ impl Server {
                         stats,
                         application_name: "pgcat".to_string(),
                         last_activity: SystemTime::now(),
-                        mirror_manager: match address.mirrors.len() {
-                            0 => None,
-                            _ => Some(MirroringManager::from_addresses(
-                                user.clone(),
-                                database.to_owned(),
-                                address.mirrors.clone(),
-                            )),
-                        },
                         cleanup_connections,
                         log_client_parameter_status_changes,
                         prepared_statement_cache: match prepared_statement_cache_size {
@@ -976,7 +967,6 @@ impl Server {
 
     /// Send messages to the server from the client.
     pub async fn send(&mut self, messages: &BytesMut) -> Result<(), Error> {
-        self.mirror_send(messages);
         self.stats().data_sent(messages.len());
 
         match write_all_flush(&mut self.stream, messages).await {
@@ -993,6 +983,41 @@ impl Server {
                 self.bad = true;
                 Err(err)
             }
+        }
+    }
+
+    /// A connection of its own to the database of `address`, for logical
+    /// replication: it streams the changes of a replication slot, and runs
+    /// simple queries too.
+    pub async fn replication(
+        address: &Address,
+        user: &User,
+        auth_hash: Arc<RwLock<Option<String>>>,
+    ) -> Result<Server, Error> {
+        let (map, stats) = (Arc::default(), Arc::default());
+        Server::startup(
+            address,
+            user,
+            &address.database,
+            true,
+            map,
+            stats,
+            auth_hash,
+            false,
+            false,
+            0,
+        )
+        .await
+    }
+
+    /// Reads the server's next message, whatever it is: `recv` waits for the
+    /// end of a reply, and the changes of a replication slot have none.
+    /// `None` if no message has started to come within `wait`.
+    pub async fn read(&mut self, wait: Duration) -> Result<Option<BytesMut>, Error> {
+        // Waiting takes nothing of a message: giving up loses none of it.
+        match timeout(wait, self.stream.fill_buf()).await {
+            Ok(_) => read_message(&mut self.stream).await.map(Some),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1538,6 +1563,9 @@ impl Server {
     /// Run a statement; the server's ErrorResponse if it failed. The query isn't
     /// logged.
     pub(crate) async fn run_statement(&mut self, query: &str) -> Result<Option<BytesMut>, Error> {
+        // Until the reply says how the statement left it, the server is in a
+        // transaction: a connection dropped before isn't used again.
+        self.in_transaction = true;
         self.send(&simple_query(query)).await?;
         self.reply().await
     }
@@ -1677,18 +1705,6 @@ impl Server {
         self.cleanup_state.set_true();
     }
 
-    pub fn mirror_send(&mut self, bytes: &BytesMut) {
-        if let Some(manager) = self.mirror_manager.as_mut() {
-            manager.send(bytes)
-        }
-    }
-
-    pub fn mirror_disconnect(&mut self) {
-        if let Some(manager) = self.mirror_manager.as_mut() {
-            manager.disconnect()
-        }
-    }
-
     // This is so we can execute out of band queries to the server.
     // The connection will be opened, the query executed and closed.
     pub async fn exec_simple_query(
@@ -1703,6 +1719,7 @@ impl Server {
             address,
             user,
             &address.database,
+            false,
             client_server_map,
             Arc::new(ServerStats::default()),
             Arc::new(RwLock::new(None)),
@@ -1813,8 +1830,6 @@ impl Drop for Server {
     /// the socket is in non-blocking mode, so it may not be ready
     /// for a write.
     fn drop(&mut self) {
-        self.mirror_disconnect();
-
         // Update statistics
         self.stats.disconnect();
 

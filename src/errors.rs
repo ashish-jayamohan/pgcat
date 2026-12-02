@@ -32,6 +32,8 @@ pub enum Error {
     PreparedStatementError,
     /// A plugin rejected the statement, the message is sent to the client.
     PluginError(String),
+    /// A resharding can't start or go on, the message says why.
+    Reshard(String),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -122,7 +124,7 @@ impl std::fmt::Display for Error {
                 write!(f, "{} for {}", error, server_identifier,)
             }
 
-            &Error::PluginError(error) => write!(f, "{}", error),
+            &Error::PluginError(error) | &Error::Reshard(error) => write!(f, "{}", error),
 
             // The rest can use Debug.
             err => write!(f, "{:?}", err),

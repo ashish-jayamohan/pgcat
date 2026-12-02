@@ -6,4 +6,4 @@ Architecture: ${ARCH}
 Maintainer: PostgresML <team@postgresml.org>
 Homepage: https://postgresml.org
 Description: PgCat - NextGen PostgreSQL Pooler
- PostgreSQL pooler and proxy (like PgBouncer) with support for sharding, load balancing, failover and mirroring.
+ PostgreSQL pooler and proxy (like PgBouncer) with support for sharding, load balancing, failover and online resharding.

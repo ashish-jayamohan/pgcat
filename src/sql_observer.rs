@@ -1230,7 +1230,7 @@ fn pool_labels(id: &PoolIdentifier) -> String {
     format!("pool=\"{}\",user=\"{}\"", label(&id.db), label(&id.user))
 }
 
-fn label(value: &str) -> String {
+pub(crate) fn label(value: &str) -> String {
     value
         .replace('\\', "\\\\")
         .replace('"', "\\\"")

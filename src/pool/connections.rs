@@ -141,6 +141,15 @@ impl Pool {
             .map_err(|_| Error::SocketError("no server connection within connect_timeout".into()))
     }
 
+    /// The slots taken: one by each client that has a connection or waits
+    /// to open it, and by `fill` while it opens one.
+    pub fn held(&self) -> usize {
+        let options = &self.0.options;
+        (options.max_size + options.reserve_size) as usize
+            - self.0.slots.available_permits()
+            - self.0.reserve.available_permits()
+    }
+
     pub fn state(&self) -> State {
         let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let statistics = Statistics {

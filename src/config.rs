@@ -37,8 +37,6 @@ pub enum Role {
     Primary,
     #[serde(alias = "replica", alias = "Replica")]
     Replica,
-    #[serde(alias = "mirror", alias = "Mirror")]
-    Mirror,
 }
 
 impl Role {
@@ -46,7 +44,6 @@ impl Role {
         match self {
             Role::Primary => "primary",
             Role::Replica => "replica",
-            Role::Mirror => "mirror",
         }
     }
 }
@@ -108,9 +105,6 @@ pub struct Address {
     /// The name of this pool (i.e. database name visible to the client).
     pub pool_name: String,
 
-    /// List of addresses to receive mirrored traffic.
-    pub mirrors: Vec<Address>,
-
     /// Address stats
     pub stats: Arc<AddressStats>,
 
@@ -131,7 +125,6 @@ impl Default for Address {
             address_index: 0,
             username: String::from("username"),
             pool_name: String::from("pool_name"),
-            mirrors: Vec::new(),
             stats: Arc::new(AddressStats::default()),
             error_count: Arc::new(AtomicU64::new(0)),
         }
@@ -161,7 +154,6 @@ impl PartialEq for Address {
             && self.role == other.role
             && self.username == other.username
             && self.pool_name == other.pool_name
-            && self.mirrors == other.mirrors
     }
 }
 impl Eq for Address {}
@@ -179,7 +171,6 @@ impl Hash for Address {
         self.role.hash(state);
         self.username.hash(state);
         self.pool_name.hash(state);
-        self.mirrors.hash(state);
     }
 }
 
@@ -190,10 +181,6 @@ impl Address {
             Role::Primary => format!("{}_shard_{}_primary", self.pool_name, self.shard),
             Role::Replica => format!(
                 "{}_shard_{}_replica_{}",
-                self.pool_name, self.shard, self.replica_number
-            ),
-            Role::Mirror => format!(
-                "{}_shard_{}_mirror_{}",
                 self.pool_name, self.shard, self.replica_number
             ),
         }
@@ -726,6 +713,8 @@ pub struct Pool {
     pub sql_observer_clients: Vec<String>,
 
     pub plugins: Option<Plugins>,
+    /// The shards the pool's rows move to, with `RESHARD START`.
+    pub reshard: Option<Reshard>,
     pub shards: BTreeMap<String, Shard>,
     pub users: BTreeMap<String, User>,
     // Note, don't put simple fields below these configs. There's a compatibility issue with TOML that makes it
@@ -766,6 +755,17 @@ impl Pool {
         self.auth_query_password.is_some()
             && self.auth_query_user.is_some()
             && self.auth_query_password.is_some()
+    }
+
+    /// The pool once it is on the shards of its `reshard` section: what the
+    /// config file is to say of it then.
+    pub fn resharded(&self) -> Option<Pool> {
+        let reshard = self.reshard.as_ref()?;
+        Some(Pool {
+            shards: reshard.shards.clone(),
+            reshard: None,
+            ..self.clone()
+        })
     }
 
     pub fn default_pool_mode() -> PoolMode {
@@ -891,7 +891,13 @@ impl Pool {
             }
         };
 
-        for (shard_idx, shard) in &self.shards {
+        if self.reshard.is_some() && self.automatic_sharding_key.is_none() {
+            error!("reshard needs automatic_sharding_key: it says which shard a row moves to");
+            return Err(Error::BadConfig);
+        }
+
+        let new_shards = self.reshard.iter().flat_map(|reshard| &reshard.shards);
+        for (shard_idx, shard) in self.shards.iter().chain(new_shards) {
             match shard_idx.parse::<usize>() {
                 Ok(_) => (),
                 Err(_) => {
@@ -1045,6 +1051,7 @@ impl Default for Pool {
             sql_observer_enabled: false,
             sql_observer_clients: Vec::new(),
             plugins: None,
+            reshard: None,
             shards: BTreeMap::from([(String::from("1"), Shard::default())]),
             users: BTreeMap::default(),
         }
@@ -1107,18 +1114,33 @@ impl<'de> serde::Deserialize<'de> for DefaultShard {
     }
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize, Debug, Hash, Eq)]
-pub struct MirrorServerConfig {
-    pub host: String,
-    pub port: u16,
-    pub mirroring_target_index: usize,
+/// The shards a pool's rows move to (`RESHARD START`), and how.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Hash, Eq)]
+pub struct Reshard {
+    /// The most bytes of WAL a shard may keep for the move. Past it the
+    /// move is aborted, before the shard's disk fills.
+    #[serde(default = "Reshard::default_max_wal_bytes")]
+    pub max_wal_bytes: u64,
+
+    /// How many of the clients' SELECTs also run on the new shards at once,
+    /// to compare the two. 0 runs none.
+    #[serde(default)]
+    pub shadow_reads: usize,
+
+    /// The new shards, like the pool's `shards`.
+    pub shards: BTreeMap<String, Shard>,
+}
+
+impl Reshard {
+    pub fn default_max_wal_bytes() -> u64 {
+        1 << 30
+    }
 }
 
 /// Shard configuration.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Hash, Eq)]
 pub struct Shard {
     pub database: String,
-    pub mirrors: Option<Vec<MirrorServerConfig>>,
     pub servers: Vec<ServerConfig>,
 }
 
@@ -1164,7 +1186,6 @@ impl Default for Shard {
     fn default() -> Shard {
         Shard {
             database: String::from("postgres"),
-            mirrors: None,
             servers: vec![ServerConfig {
                 host: String::from("localhost"),
                 port: 5432,
@@ -2103,6 +2124,40 @@ mod test {
     use super::*;
 
     #[test]
+    fn a_resharded_pool_is_the_pool_the_file_has_with_the_new_shards() {
+        let pool = |shards: &str| -> Pool {
+            let settings = r#"
+                automatic_sharding_key = "*.tenant_id"
+                [users.0]
+                username = "postgres"
+                password = "postgres"
+                pool_size = 5
+            "#;
+            toml::from_str(&format!("{settings}\n{shards}")).unwrap()
+        };
+        let shard = |section: &str, database: &str| {
+            format!(
+                "[{section}]\nservers = [[\"127.0.0.1\", 5432, \"primary\"]]\ndatabase = \"{database}\"\n"
+            )
+        };
+        let old = shard("shards.0", "old0");
+        let new = shard("shards.0", "new0") + &shard("shards.1", "new1");
+        let moving = old.clone()
+            + "[reshard]\nshadow_reads = 8\n"
+            + &shard("reshard.shards.0", "new0")
+            + &shard("reshard.shards.1", "new1");
+
+        assert_eq!(pool(&old).resharded(), None);
+        let resharded = pool(&moving).resharded().unwrap();
+        assert_eq!(resharded, pool(&new));
+        // What a reload compares.
+        let hash = |pool: &Pool| pool.hash_value_inheriting(None);
+        assert_eq!(hash(&resharded), hash(&pool(&new)));
+        assert_ne!(hash(&resharded), hash(&pool(&moving)));
+        assert_ne!(hash(&pool(&moving)), hash(&pool(&old)));
+    }
+
+    #[test]
     fn test_identity_tenant_parameter_is_validated() {
         let mut pool = Pool {
             identity_tenant_parameter: Some("app.tenant".into()),
@@ -2206,7 +2261,6 @@ mod test {
     fn test_role_display() {
         assert_eq!(format!("{}", Role::Primary), "primary");
         assert_eq!(format!("{}", Role::Replica), "replica");
-        assert_eq!(format!("{}", Role::Mirror), "mirror");
     }
 
     #[test]
@@ -2280,18 +2334,6 @@ mod test {
             ..Default::default()
         };
         assert_eq!(addr.name(), "mypool_shard_1_replica_2");
-    }
-
-    #[test]
-    fn test_address_name_mirror() {
-        let addr = Address {
-            pool_name: "mypool".to_string(),
-            shard: 0,
-            role: Role::Mirror,
-            replica_number: 0,
-            ..Default::default()
-        };
-        assert_eq!(addr.name(), "mypool_shard_0_mirror_0");
     }
 
     #[test]
@@ -2478,7 +2520,6 @@ mod test {
     fn test_shard_validate_empty_servers() {
         let shard = Shard {
             database: "test".to_string(),
-            mirrors: None,
             servers: vec![],
         };
         assert!(shard.validate().is_err());
@@ -2488,7 +2529,6 @@ mod test {
     fn test_shard_validate_multiple_primaries() {
         let shard = Shard {
             database: "test".to_string(),
-            mirrors: None,
             servers: vec![
                 ServerConfig {
                     host: "host1".to_string(),
@@ -2509,7 +2549,6 @@ mod test {
     fn test_shard_validate_duplicate_servers() {
         let shard = Shard {
             database: "test".to_string(),
-            mirrors: None,
             servers: vec![
                 ServerConfig {
                     host: "host1".to_string(),

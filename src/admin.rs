@@ -16,6 +16,7 @@ use crate::errors::Error;
 use crate::messages::*;
 use crate::pool::ClientServerMap;
 use crate::pool::{get_all_pools, get_pool, load_schemas};
+use crate::reshard;
 use crate::stats::{get_client_stats, get_server_stats, ClientState, ServerState};
 
 pub fn generate_server_parameters_for_admin() -> ServerParameters {
@@ -84,6 +85,10 @@ where
         "RESUME" => {
             trace!("RESUME");
             resume(stream, query_parts).await
+        }
+        "RESHARD" => {
+            trace!("RESHARD");
+            reshard(stream, query_parts, client_server_map).await
         }
         "SHUTDOWN" => {
             trace!("SHUTDOWN");
@@ -305,6 +310,10 @@ where
         "RELOAD",
         "PAUSE [<db>, <user>]",
         "RESUME [<db>, <user>]",
+        "RESHARD START <db>,<user>",
+        "RESHARD STATUS",
+        "RESHARD CUTOVER <db>",
+        "RESHARD ABORT <db>",
         // "DISABLE <db>", // missing
         // "ENABLE <db>", // missing
         // "RECONNECT [<db>]", missing
@@ -576,6 +585,13 @@ where
 
     get_config().show();
 
+    // A database with a resharding keeps its pools: the admin is told if
+    // that leaves a change of the file unapplied.
+    let kept = reshard::reload(&mut *reshard::RESHARDS.lock().await, &get_config());
+    if !kept.is_empty() {
+        return error_response(stream, &kept.join("\n")).await;
+    }
+
     let mut res = BytesMut::new();
 
     res.put(command_complete("RELOAD"));
@@ -818,6 +834,98 @@ where
     write_all_half(stream, &res).await
 }
 
+/// A `RESHARD` command.
+#[derive(Debug, PartialEq)]
+enum Reshard<'a> {
+    Start { db: &'a str, user: &'a str },
+    Status,
+    Cutover { db: &'a str },
+    Abort { db: &'a str },
+}
+
+impl<'a> Reshard<'a> {
+    const USAGE: &'static str =
+        "usage: RESHARD START db,user | RESHARD STATUS | RESHARD CUTOVER db | RESHARD ABORT db";
+
+    fn parse(tokens: &[&'a str]) -> Option<Self> {
+        let command = tokens.get(1)?.to_ascii_uppercase();
+        match (command.as_str(), &tokens[2..]) {
+            ("START", [pool]) => {
+                let (db, user) = pool.split_once(',')?;
+                Some(Reshard::Start { db, user })
+            }
+            ("STATUS", []) => Some(Reshard::Status),
+            ("CUTOVER", [db]) => Some(Reshard::Cutover { db }),
+            ("ABORT", [db]) => Some(Reshard::Abort { db }),
+            _ => None,
+        }
+    }
+}
+
+/// Starts, cuts over or aborts the resharding of a database, or shows how
+/// far each resharding is.
+async fn reshard<T>(
+    stream: &mut T,
+    tokens: Vec<&str>,
+    client_server_map: ClientServerMap,
+) -> Result<(), Error>
+where
+    T: tokio::io::AsyncWrite + std::marker::Unpin,
+{
+    let done = match Reshard::parse(&tokens) {
+        Some(Reshard::Start { db, user }) => reshard::start(db, user, client_server_map).await,
+        Some(Reshard::Status) => return show_reshards(stream).await,
+        Some(Reshard::Cutover { db }) => reshard::cutover(db, client_server_map).await,
+        Some(Reshard::Abort { db }) => reshard::abort(db, client_server_map).await,
+        None => Err(Error::Reshard(Reshard::USAGE.into())),
+    };
+
+    match done {
+        Ok(()) => custom_protocol_response_ok(stream, "RESHARD").await,
+        Err(err) => error_response(stream, &err.to_string()).await,
+    }
+}
+
+/// Shows how far the resharding of each source shard is.
+async fn show_reshards<T>(stream: &mut T) -> Result<(), Error>
+where
+    T: tokio::io::AsyncWrite + std::marker::Unpin,
+{
+    let columns = vec![
+        ("database", DataType::Text),
+        ("shard", DataType::Numeric),
+        ("state", DataType::Text),
+        ("copied", DataType::Numeric),
+        ("lag_bytes", DataType::Numeric),
+        ("retained_wal_bytes", DataType::Numeric),
+        ("error", DataType::Text),
+    ];
+    let mut res = BytesMut::new();
+    res.put(row_description(&columns));
+
+    for shard in reshard::status().await {
+        let bytes = |bytes: Option<u64>| bytes.map(|bytes| bytes.to_string());
+        res.put(data_row_nullable(&vec![
+            Some(shard.database),
+            Some(shard.shard.to_string()),
+            Some(shard.state.to_string()),
+            Some(shard.copied.to_string()),
+            bytes(shard.lag),
+            bytes(shard.retained),
+            Some(shard.error),
+        ]));
+    }
+
+    res.put(command_complete("SHOW"));
+
+    // ReadyForQuery
+    res.put_u8(b'Z');
+    res.put_i32(5);
+    res.put_u8(b'I');
+
+    write_all_half(stream, &res).await
+}
+
 /// Pause a pool. It won't pass any more queries to the backends.
 async fn pause<T>(stream: &mut T, tokens: Vec<&str>) -> Result<(), Error>
 where
@@ -886,6 +994,9 @@ async fn resume<T>(stream: &mut T, tokens: Vec<&str>) -> Result<(), Error>
 where
     T: tokio::io::AsyncWrite + std::marker::Unpin,
 {
+    // A pool that is being cut over is resumed when it has been, not before.
+    let _cutover = reshard::RESHARDS.lock().await;
+
     let parts: Vec<&str> = match tokens.len() == 2 {
         true => tokens[1].split(',').map(|part| part.trim()).collect(),
         false => Vec::new(),
@@ -999,4 +1110,43 @@ where
     res.put_u8(b'I');
 
     write_all_half(stream, &res).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reshard(command: &str) -> Option<Reshard<'_>> {
+        let tokens: Vec<&str> = command.split_whitespace().collect();
+        Reshard::parse(&tokens)
+    }
+
+    #[test]
+    fn reshard_commands_are_parsed() {
+        let (db, user) = ("db", "user");
+        let start = Some(Reshard::Start { db, user });
+        assert_eq!(reshard("RESHARD START db,user"), start);
+        assert_eq!(reshard("reshard start db,user"), start);
+        assert_eq!(reshard("RESHARD STATUS"), Some(Reshard::Status));
+        assert_eq!(reshard("RESHARD CUTOVER db"), Some(Reshard::Cutover { db }));
+        assert_eq!(reshard("RESHARD ABORT db"), Some(Reshard::Abort { db }));
+    }
+
+    #[test]
+    fn reshard_commands_with_the_wrong_arguments_are_not() {
+        for command in [
+            "RESHARD",
+            "RESHARD START",
+            "RESHARD START db",
+            "RESHARD START db, user",
+            "RESHARD START db,user more",
+            "RESHARD STATUS db",
+            "RESHARD CUTOVER",
+            "RESHARD CUTOVER db more",
+            "RESHARD ABORT",
+            "RESHARD FINISH db",
+        ] {
+            assert_eq!(reshard(command), None, "{command}");
+        }
+    }
 }

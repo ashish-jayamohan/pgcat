@@ -71,6 +71,8 @@ use crate::messages::sqlstate_of;
 use crate::sql_observer::OTHER_LABEL;
 
 const SPAN_NAME: &str = "pgcat.statement";
+/// The span of a statement repeated on its key's new shard (`mirrors`).
+const SHADOW_SPAN_NAME: &str = "pgcat.shadow_read";
 
 /// How far into a statement pgcat looks for the end of its leading comment.
 /// sqlcommenter comments are short; a longer one isn't read at all.
@@ -600,8 +602,9 @@ pub struct Caller {
     pub client: Option<Arc<str>>,
 }
 
+/// A statement's span, from when pgcat reads the statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Pending {
+pub struct Pending {
     parent: Parent,
     start: SystemTime,
     protocol: &'static str,
@@ -675,6 +678,44 @@ pub fn server_replied(
             export_ended(&ended, Ending::Server(address));
         }
     }
+}
+
+/// The span of the statement a server is about to answer, if it's traced:
+/// the Query's, or the first of the batch's.
+pub fn pending(traces: &Option<Box<ClientTraces>>) -> Option<Pending> {
+    let traces = traces.as_deref()?;
+    match &traces.query {
+        Some(query) => query.span.clone(),
+        None => traces.pending.first().cloned(),
+    }
+}
+
+/// Exports the span of a shadow read: the statement of `mirrored` asked
+/// again of the new shard's server at `address`, which `took` this long
+/// until now and failed with `sqlstate` if it did. It's a child of the
+/// caller's span, as the statement's is, with the statement's attributes but
+/// for the server's.
+pub fn shadow_read(
+    mirrored: &Pending,
+    address: &Address,
+    took: Duration,
+    sqlstate: Option<[u8; 5]>,
+) {
+    let Some(exporter) = EXPORTER.load_full() else {
+        return;
+    };
+    let end = SystemTime::now();
+    let pending = Pending {
+        start: end - took,
+        ..mirrored.clone()
+    };
+    let outcome = Outcome {
+        failed: sqlstate.is_some(),
+        sqlstate,
+        ..Outcome::default()
+    };
+    let ending = Ending::Server(address);
+    export(&exporter, SHADOW_SPAN_NAME, &pending, &outcome, ending, end);
 }
 
 /// Ends the pending spans as failed: the server didn't answer.
@@ -1056,7 +1097,7 @@ fn export_ended(ended: &Ended, ending: Ending<'_>) {
     let end = SystemTime::now();
     if let Some(exporter) = EXPORTER.load().as_deref() {
         for pending in &ended.spans {
-            export(exporter, pending, &ended.outcome, ending, end);
+            export(exporter, SPAN_NAME, pending, &ended.outcome, ending, end);
         }
     }
 }
@@ -1124,6 +1165,7 @@ fn attributes(pending: &Pending, outcome: &Outcome, ending: Ending<'_>) -> Vec<K
 
 fn export(
     exporter: &Exporter,
+    name: &'static str,
     pending: &Pending,
     outcome: &Outcome,
     ending: Ending<'_>,
@@ -1132,7 +1174,7 @@ fn export(
     let parent = Context::new().with_remote_span_context(pending.parent.span_context());
     let mut span = exporter
         .tracer
-        .span_builder(SPAN_NAME)
+        .span_builder(name)
         .with_kind(SpanKind::Server)
         .with_start_time(pending.start)
         .with_attributes(attributes(pending, outcome, ending))
@@ -1188,7 +1230,7 @@ fn insert_bounded(map: &mut HashMap<Box<[u8]>, Parent>, key: &[u8], parent: Pare
 }
 
 /// The SQLSTATE of the first ErrorResponse among complete backend messages.
-fn sqlstate(reply: &[u8]) -> Option<[u8; 5]> {
+pub fn sqlstate(reply: &[u8]) -> Option<[u8; 5]> {
     let mut rest = reply;
     while rest.len() >= 5 {
         let length = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
@@ -1754,6 +1796,33 @@ mod tests {
         );
         assert_eq!(traced(&traces), []);
         assert_eq!(ready(&mut traces), None);
+    }
+
+    #[test]
+    fn the_span_a_shadow_read_joins_is_the_querys_or_the_batchs_first() {
+        let span = |traces: &Option<Box<ClientTraces>>| ids(super::pending(traces).iter());
+        assert_eq!(span(&None), []);
+
+        let mut traces = Some(Box::<ClientTraces>::default());
+        let send = |traces: &mut Option<Box<ClientTraces>>, messages: &[Vec<u8>]| {
+            let client = traces.as_deref_mut().unwrap();
+            ready(client);
+            run(client, messages);
+            span(traces)
+        };
+        assert_eq!(send(&mut traces, &[query("SELECT 1")]), []);
+        let sampled = [query(&sampled_sql(1))];
+        assert_eq!(send(&mut traces, &sampled), [(1, "simple")]);
+        let batch = [
+            parse("a", &sampled_sql(2)),
+            parse("b", &sampled_sql(3)),
+            bind("", "b"),
+            execute(""),
+            bind("", "a"),
+            execute(""),
+            frame(b'S', b""),
+        ];
+        assert_eq!(send(&mut traces, &batch), [(3, "extended")]);
     }
 
     #[test]

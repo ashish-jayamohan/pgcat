@@ -31,6 +31,7 @@ use crate::config::{
 use crate::constants::*;
 use crate::identity_label::{IdentityLapse, IdentityState};
 use crate::messages::*;
+use crate::mirrors;
 use crate::next_id::{self, Ids};
 use crate::plugins::diagnostics::withhold_server_text;
 use crate::plugins::hook_errors::Hook;
@@ -1556,6 +1557,9 @@ where
             // and the refresh before checkout comes after Parse and Bind are planned,
             // and an Execute, Sync or Flush pgcat answers itself needs no checkout.
             // Or what verifies identities: an Execute may set one verified before.
+            // A paused pool may come back with other shards: the statement is
+            // routed after the wait, for the shards it will run on.
+            pool.wait_paused().await;
             if matches!(message[0], b'Q' | b'P' | b'B' | b'E' | b'S' | b'H')
                 && pools_generation() != pool_generation
             {
@@ -1603,12 +1607,14 @@ where
             let mut initial_message_processed = false;
             // How the message runs on every shard, if it has to.
             let mut scatter = None;
+            // Where a Query goes.
+            let mut route = Route::default();
 
             match message[0] as char {
                 // Query
                 'Q' => {
                     if query_router.query_parser_enabled() || query_router.plugins_enabled() {
-                        (message, scatter) = match self
+                        (message, scatter, route) = match self
                             .run_query_plugins(
                                 &mut query_router,
                                 message,
@@ -1753,6 +1759,8 @@ where
             };
             let server = &mut *reference;
 
+            // The message, if the new shards read it too.
+            let mut shadowed = self.shadowed(&pool, &query_router, &route, &message);
             let mut initial_message = Some(message);
             let mut after_sync = false;
 
@@ -1787,6 +1795,7 @@ where
 
                         // This is not an initial message, it hasn't been processed yet.
                         initial_message_processed = false;
+                        shadowed = None;
                         self.sql_observed = false;
                         self.refresh_observer(&query_router);
 
@@ -1922,7 +1931,7 @@ where
                                 )
                                 .await?
                             {
-                                Some((message, _)) => message,
+                                Some((message, _, _)) => message,
                                 None => continue,
                             }
                         } else {
@@ -1960,12 +1969,12 @@ where
                             observer.send_query();
                         }
                         self.send_and_receive_loop(
-                            code,
                             Some(&message),
                             server,
                             &address,
                             &pool,
                             &self.stats.clone(),
+                            shadowed.take(),
                         )
                         .await?;
 
@@ -2294,12 +2303,12 @@ where
                         if should_send_to_server {
                             self.begin_implicit_transaction(server).await?;
                             self.send_and_receive_loop(
-                                code,
                                 None,
                                 server,
                                 &address,
                                 &pool,
                                 &self.stats.clone(),
+                                shadowed.take(),
                             )
                             .await?;
                             self.copy_in_extended = server.in_copy_mode();
@@ -2603,6 +2612,37 @@ where
         self.sync_tenant(server, pool).await?;
 
         Ok(Some((reference, address)))
+    }
+
+    /// The read `message` checks a server out for, if the shards the pool's
+    /// rows are moving to read it too: one sharding key sent it to one shard.
+    fn shadowed(
+        &self,
+        pool: &ConnectionPool,
+        query_router: &QueryRouter,
+        route: &Route,
+        message: &BytesMut,
+    ) -> Option<mirrors::Read> {
+        let shadow = pool.shadow.load_full()?;
+        let tenant = self.identity.as_ref().and_then(Identity::tenant);
+        let (key, prepared) = match message[0] {
+            b'Q' => (query_router.read_key(route, None, tenant)?, Vec::new()),
+            b'S' => mirrors::batch_read(
+                &self.extended_protocol_data_buffer,
+                &self.statements,
+                query_router,
+                tenant,
+            )?,
+            _ => return None,
+        };
+        Some(mirrors::Read {
+            shadow,
+            key,
+            prepared,
+            tenant: tenant.map(String::from),
+            span: trace_context::pending(&self.traces),
+            source: Default::default(),
+        })
     }
 
     /// The client's server goes back to the pool.
@@ -3461,9 +3501,9 @@ where
 
     /// Run the query parser and plugins on a simple Query.
     /// Returns the (possibly rewritten) message to send to the server, with
-    /// how it runs on every shard if it has to, or None if the client has
-    /// already been answered. `server` is the connection the client holds,
-    /// if any.
+    /// how it runs on every shard if it has to and where it goes, or None if
+    /// the client has already been answered. `server` is the connection the
+    /// client holds, if any.
     async fn run_query_plugins(
         &mut self,
         query_router: &mut QueryRouter,
@@ -3471,9 +3511,9 @@ where
         infer: bool,
         server: Option<&mut Server>,
         client_identifier: &ClientIdentifier,
-    ) -> Result<Option<(BytesMut, Option<Scatter>)>, Error> {
+    ) -> Result<Option<(BytesMut, Option<Scatter>, Route)>, Error> {
         if infer && self.routes_by_shape() && query_router.route_by_shape(&message) {
-            return Ok(Some((message, None)));
+            return Ok(Some((message, None, Route::default())));
         }
 
         let ast = match query_router.parse(&message) {
@@ -3501,7 +3541,7 @@ where
                     "Query parsing error: {} (client: {})",
                     error, client_identifier
                 );
-                return Ok(Some((message, None)));
+                return Ok(Some((message, None, Route::default())));
             }
         };
 
@@ -3593,17 +3633,19 @@ where
         };
 
         let mut scatter = None;
+        let mut route = Route::default();
         if query_router.query_parser_enabled() {
             if infer {
                 let _ = query_router.infer(&ast);
             }
+            route = query_router.route_of(&ast);
             // A statement for every shard takes each shard's server in turn,
             // so the client can't hold one, and no hook is run on it.
             let alone = server.is_none()
                 && self.transaction_mode
                 && self.query_plan.is_none()
                 && ast.len() == 1;
-            let planned = query_router.scatter(&ast).map(|plan| {
+            let planned = query_router.every_shard(&route).map(|plan| {
                 if !alone {
                     return Err(plan.err().unwrap_or(NOT_ALONE));
                 }
@@ -3651,7 +3693,7 @@ where
             };
         }
 
-        Ok(Some((message, scatter)))
+        Ok(Some((message, scatter, route)))
     }
 
     /// Run the query parser and plugins on a Parse message, then buffer it.
@@ -4053,6 +4095,9 @@ where
         let verifier = (settings.plugins != query_router.pool_settings().plugins)
             .then(|| query_router.verifier_key());
         let before = query_router.plan_generation();
+        // A statement routed among other shards is stale too.
+        let shards = |settings: &PoolSettings| (settings.shards, settings.sharding_function);
+        let moved = shards(settings) != shards(query_router.pool_settings());
         query_router.update_pool_settings(settings);
         if verifier.is_some_and(|verifier| verifier != query_router.verifier_key()) {
             self.verifier_generation += 1;
@@ -4067,12 +4112,12 @@ where
         let changed = query_router.plan_generation() != before;
         if changed {
             self.authorization += 1;
-            if !self.extended_protocol_data_buffer.is_empty() {
-                self.extended_protocol_error
-                    .get_or_insert_with(stale_plan_error);
-            }
         }
-        changed
+        if (changed || moved) && !self.extended_protocol_data_buffer.is_empty() {
+            self.extended_protocol_error
+                .get_or_insert_with(stale_plan_error);
+        }
+        changed || moved
     }
 
     /// Plan with the plugins of the client's pool as reloaded since the client
@@ -5740,24 +5785,22 @@ where
         guard.remove(&(self.process_id, self.secret_key));
     }
 
+    /// Send the server `message`, or the buffered batch, and its replies to
+    /// the client. `shadowed` is the read it is, if the new shards read it
+    /// too.
     async fn send_and_receive_loop(
         &mut self,
-        code: char,
         message: Option<&BytesMut>,
         server: &mut Server,
         address: &Address,
         pool: &ConnectionPool,
         client_stats: &ClientStats,
+        mut shadowed: Option<mirrors::Read>,
     ) -> Result<(), Error> {
-        debug!("Sending {} to server", code);
+        debug!("Sending to server");
         self.sending_statements(server);
 
-        let message = match message {
-            Some(message) => message,
-            None => &self.buffer,
-        };
-
-        self.send_server_message(server, message, address, pool)
+        self.send_server_message(server, message.unwrap_or(&self.buffer), address, pool)
             .await?;
 
         let query_start = Instant::now();
@@ -5767,6 +5810,9 @@ where
             let response = self
                 .receive_server_message(server, address, pool, client_stats)
                 .await?;
+            if let Some(read) = shadowed.as_mut() {
+                read.replied(&response, server.last_reply().0, query_start.elapsed());
+            }
             let response = self.rewrite_response(response, server, pool).await?;
             let response = self.splice_held_replies(response, server)?;
             let response = self.finish_batch(response, server).await?;
@@ -5791,6 +5837,10 @@ where
             Instant::now().duration_since(query_start).as_millis() as u64,
             self.server_parameters.get_application_name(),
         );
+
+        if let Some(read) = shadowed {
+            read.answered(message.unwrap_or(&self.buffer));
+        }
 
         Ok(())
     }
@@ -5968,12 +6018,12 @@ fn tenant_parameter_error(query: &str, guard: Option<&TenantGuard>) -> Option<St
     ))
 }
 
-/// The statement was planned with the plugin configuration before a reload:
-/// it wasn't run, so it can be sent again.
+/// The statement was planned with the plugins or for the shards the pool had
+/// before a reload or a cutover: it wasn't run, so it can be sent again.
 fn stale_plan_error() -> String {
     with_sqlstate(
         PLUGIN_FAILED,
-        "the plugin configuration changed after the statement was planned, send it again",
+        "the pool's configuration changed after the statement was planned, send it again",
     )
 }
 

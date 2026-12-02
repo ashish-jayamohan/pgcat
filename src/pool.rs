@@ -1,4 +1,4 @@
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use chrono::naive::NaiveDateTime;
 use log::{debug, error, info, warn};
 use lru::LruCache;
@@ -11,14 +11,15 @@ use std::fmt::{Display, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicU64;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{fence, AtomicBool, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::config::{
-    get_config, Address, DefaultShard, General, LoadBalancingMode, Plugins, PoolMode, Role, User,
+    get_config, Address, Config, DefaultShard, General, LoadBalancingMode, Plugins, PoolMode, Role,
+    User,
 };
 use crate::errors::Error;
 use crate::identity::TenantGuard;
@@ -26,6 +27,7 @@ use crate::in_lists::{self, InLists};
 
 use crate::auth_passthrough::AuthPassthrough;
 use crate::messages::Parse;
+use crate::mirrors::Shadow;
 use crate::plugins::prewarmer;
 use crate::query_router::Routes;
 use crate::schema::Schema;
@@ -388,11 +390,19 @@ pub struct ConnectionPool {
     paused: Arc<AtomicBool>,
     paused_waiter: Arc<Notify>,
 
+    /// Whether the pool gives its clients no server any more: they have
+    /// moved to the pool of its new shards (`reshard`).
+    retired: Arc<AtomicBool>,
+
     /// AuthInfo
     pub auth_hash: Arc<RwLock<Option<String>>>,
 
     /// Cache
     pub prepared_statement_cache: Option<PreparedStatementCacheType>,
+
+    /// Reads the shards the pool's rows are moving to, while they are
+    /// (`reshard`).
+    pub shadow: Arc<ArcSwapOption<Shadow>>,
 }
 
 impl ConnectionPool {
@@ -400,10 +410,21 @@ impl ConnectionPool {
     pub async fn from_config(client_server_map: ClientServerMap) -> Result<(), Error> {
         let config = get_config();
 
-        let mut new_pools = HashMap::new();
+        // A database with a resharding keeps its pools as they are.
+        let mut reshards = crate::reshard::RESHARDS.lock().await;
+        for refused in crate::reshard::reload(&mut reshards, &config) {
+            error!("{}", refused);
+        }
+        let resharding = |db: &String| reshards.contains_key(db);
+
+        let mut new_pools = get_all_pools();
+        new_pools.retain(|identifier, _| resharding(&identifier.db));
         let mut address_id: usize = 0;
 
         for (pool_name, pool_config) in &config.pools {
+            if resharding(pool_name) {
+                continue;
+            }
             let new_pool_hash_value = pool_config.hash_value_inheriting(config.plugins.as_ref());
 
             // There is one pool per database/user pair.
@@ -429,313 +450,299 @@ impl ConnectionPool {
                     pool_name, user.username
                 );
 
-                let mut shards = Vec::new();
-                let mut addresses = Vec::new();
-                let mut banlist = Vec::new();
-                let mut shard_ids = pool_config
-                    .shards
-                    .clone()
-                    .into_keys()
-                    .collect::<Vec<String>>();
-
-                // Sort by shard number to ensure consistency.
-                shard_ids.sort_by_key(|k| k.parse::<i64>().unwrap());
-                let pool_auth_hash: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
-
-                for shard_idx in &shard_ids {
-                    let shard = &pool_config.shards[shard_idx];
-                    let mut pools = Vec::new();
-                    let mut servers = Vec::new();
-                    let mut replica_number = 0;
-
-                    // Load Mirror settings
-                    for (address_index, server) in shard.servers.iter().enumerate() {
-                        let mut mirror_addresses = vec![];
-                        if let Some(mirror_settings_vec) = &shard.mirrors {
-                            for (mirror_idx, mirror_settings) in
-                                mirror_settings_vec.iter().enumerate()
-                            {
-                                if mirror_settings.mirroring_target_index != address_index {
-                                    continue;
-                                }
-                                mirror_addresses.push(Address {
-                                    id: address_id,
-                                    database: shard.database.clone(),
-                                    host: mirror_settings.host.clone(),
-                                    port: mirror_settings.port,
-                                    role: server.role,
-                                    address_index: mirror_idx,
-                                    replica_number,
-                                    shard: shard_idx.parse::<usize>().unwrap(),
-                                    username: user.username.clone(),
-                                    pool_name: pool_name.clone(),
-                                    mirrors: vec![],
-                                    stats: Arc::new(AddressStats::default()),
-                                    error_count: Arc::new(AtomicU64::new(0)),
-                                });
-                                address_id += 1;
-                            }
-                        }
-
-                        let address = Address {
-                            id: address_id,
-                            database: shard.database.clone(),
-                            host: server.host.clone(),
-                            port: server.port,
-                            role: server.role,
-                            address_index,
-                            replica_number,
-                            shard: shard_idx.parse::<usize>().unwrap(),
-                            username: user.username.clone(),
-                            pool_name: pool_name.clone(),
-                            mirrors: mirror_addresses,
-                            stats: Arc::new(AddressStats::default()),
-                            error_count: Arc::new(AtomicU64::new(0)),
-                        };
-
-                        address_id += 1;
-
-                        if server.role == Role::Replica {
-                            replica_number += 1;
-                        }
-
-                        // We assume every server in the pool share user/passwords
-                        let auth_passthrough = AuthPassthrough::from_pool_config(pool_config);
-
-                        if let Some(apt) = &auth_passthrough {
-                            match apt.fetch_hash(&address).await {
-                                Ok(ok) => {
-                                    if let Some(ref pool_auth_hash_value) = *(pool_auth_hash.read())
-                                    {
-                                        if ok != *pool_auth_hash_value {
-                                            warn!(
-                                                "Hash is not the same across shards \
-                                                of the same pool, client auth will \
-                                                be done using last obtained hash. \
-                                                Server: {}:{}, Database: {}",
-                                                server.host, server.port, shard.database,
-                                            );
-                                        }
-                                    }
-
-                                    debug!("Hash obtained for {:?}", address);
-
-                                    {
-                                        let mut pool_auth_hash = pool_auth_hash.write();
-                                        *pool_auth_hash = Some(ok.clone());
-                                    }
-                                }
-                                Err(err) => warn!(
-                                    "Could not obtain password hashes \
-                                        using auth_query config, ignoring. \
-                                        Error: {:?}",
-                                    err,
-                                ),
-                            }
-                        }
-
-                        let manager = ServerPool::new(
-                            address.clone(),
-                            user.clone(),
-                            &shard.database,
-                            client_server_map.clone(),
-                            pool_auth_hash.clone(),
-                            pool_config
-                                .plugins_inheriting(config.plugins.as_ref())
-                                .cloned(),
-                            pool_config.cleanup_server_connections,
-                            pool_config.log_client_parameter_status_changes,
-                            pool_config.prepared_statements_cache_size,
-                        );
-
-                        let connect_timeout = match user.connect_timeout {
-                            Some(connect_timeout) => connect_timeout,
-                            None => match pool_config.connect_timeout {
-                                Some(connect_timeout) => connect_timeout,
-                                None => config.general.connect_timeout,
-                            },
-                        };
-
-                        let idle_timeout = match user.idle_timeout {
-                            Some(idle_timeout) => idle_timeout,
-                            None => match pool_config.idle_timeout {
-                                Some(idle_timeout) => idle_timeout,
-                                None => config.general.idle_timeout,
-                            },
-                        };
-
-                        let server_lifetime = match user.server_lifetime {
-                            Some(server_lifetime) => server_lifetime,
-                            None => match pool_config.server_lifetime {
-                                Some(server_lifetime) => server_lifetime,
-                                None => config.general.server_lifetime,
-                            },
-                        };
-
-                        let reaper_rate = *[idle_timeout, server_lifetime, POOL_REAPER_RATE]
-                            .iter()
-                            .min()
-                            .unwrap();
-
-                        debug!(
-                            "[pool: {}][user: {}] Pool reaper rate: {}ms",
-                            pool_name, user.username, reaper_rate
-                        );
-
-                        let pool = Pool::new(
-                            manager,
-                            Options {
-                                max_size: user.pool_size,
-                                reserve_size: user.reserve_pool_size,
-                                min_idle: user.min_pool_size.unwrap_or(0),
-                                connect_timeout: Duration::from_millis(connect_timeout),
-                                idle_timeout: Duration::from_millis(idle_timeout),
-                                max_lifetime: Duration::from_millis(server_lifetime),
-                                reaper_rate: Duration::from_millis(reaper_rate),
-                                round_robin: config.general.server_round_robin,
-                            },
-                        );
-
-                        if config.general.validate_config {
-                            pool.fill().await?;
-                        }
-
-                        pools.push(pool);
-                        servers.push(address);
-                    }
-
-                    shards.push(pools);
-                    addresses.push(servers);
-                    banlist.push(HashMap::new());
-                }
-
-                assert_eq!(shards.len(), addresses.len());
-                if let Some(ref _auth_hash) = *(pool_auth_hash.clone().read()) {
-                    info!(
-                        "Auth hash obtained from query_auth for pool {{ name: {}, user: {} }}",
-                        pool_name, user.username
-                    );
-                }
-
-                let pool = ConnectionPool {
-                    databases: Arc::new(shards),
-                    addresses: Arc::new(addresses),
-                    banlist: Arc::new(RwLock::new(banlist)),
-                    config_hash: new_pool_hash_value,
-                    original_server_parameters: Arc::new(RwLock::new(ServerParameters::new())),
-                    auth_hash: pool_auth_hash,
-                    settings: Arc::new(PoolSettings {
-                        pool_mode: match user.pool_mode {
-                            Some(pool_mode) => pool_mode,
-                            None => pool_config.pool_mode,
-                        },
-                        load_balancing_mode: pool_config.load_balancing_mode,
-                        checkout_failure_limit: pool_config.checkout_failure_limit,
-                        // shards: pool_config.shards.clone(),
-                        shards: shard_ids.len(),
-                        user: user.clone(),
-                        db: pool_name.clone(),
-                        default_role: match pool_config.default_role.as_str() {
-                            "any" => None,
-                            "replica" => Some(Role::Replica),
-                            "primary" => Some(Role::Primary),
-                            _ => unreachable!(),
-                        },
-                        query_parser_enabled: pool_config.query_parser_enabled,
-                        query_parser_max_length: pool_config.query_parser_max_length,
-                        query_parser_read_write_splitting: pool_config
-                            .query_parser_read_write_splitting,
-                        primary_reads_enabled: pool_config.primary_reads_enabled,
-                        sharding_function: pool_config.sharding_function,
-                        sharding_key_type: pool_config.sharding_key_type,
-                        db_activity_based_routing: pool_config.db_activity_based_routing,
-                        db_activity_init_delay: pool_config.db_activity_init_delay,
-                        db_activity_ttl: pool_config.db_activity_ttl,
-                        table_mutation_cache_ms_ttl: pool_config.table_mutation_cache_ms_ttl,
-                        automatic_sharding_key: pool_config.automatic_sharding_key.clone(),
-                        healthcheck_delay: config.general.healthcheck_delay,
-                        healthcheck_timeout: config.general.healthcheck_timeout,
-                        ban_time: config.general.ban_time,
-                        sharding_key_regex: pool_config
-                            .sharding_key_regex
-                            .clone()
-                            .map(|regex| Regex::new(regex.as_str()).unwrap()),
-                        shard_id_regex: pool_config
-                            .shard_id_regex
-                            .clone()
-                            .map(|regex| Regex::new(regex.as_str()).unwrap()),
-                        regex_search_limit: pool_config.regex_search_limit.unwrap_or(1000),
-                        default_shard: pool_config.default_shard,
-                        auth_query: pool_config.auth_query.clone(),
-                        auth_query_user: pool_config.auth_query_user.clone(),
-                        auth_query_password: pool_config.auth_query_password.clone(),
-                        sync_application_name: pool_config.sync_application_name,
-                        normalize_in_lists: pool_config.normalize_in_lists,
-                        two_phase_commit: pool_config.two_phase_commit,
-                        plugins_require_parse: pool_config.plugins_require_parse,
-                        plugin_hook_timeout: std::time::Duration::from_millis(
-                            pool_config.plugin_hook_timeout,
-                        ),
-                        identity_required_for_plugins: pool_config.identity_required_for_plugins,
-                        tenant_guard: match pool_config.identity_tenant_parameter {
-                            Some(ref parameter) => Some(TenantGuard::new(parameter)?),
-                            None => None,
-                        },
-                        shard_by_tenant: pool_config.shard_by_tenant,
-                        plugin_response_batch_rows: pool_config.plugin_response_batch_rows,
-                        plugin_response_batch_bytes: pool_config.plugin_response_batch_bytes,
-                        scatter_memory_limit: pool_config.scatter_memory_limit,
-                        sql_observer: SqlObserver::new(
-                            pool_config.sql_observer_enabled,
-                            &pool_config.sql_observer_clients,
-                            old_pool_ref
-                                .as_ref()
-                                .map(|pool| &pool.settings.sql_observer),
-                            &identifier,
-                        ),
-                        routes: Routes::default(),
-                        schema: Arc::default(),
-                        plugins: pool_config
-                            .plugins_inheriting(config.plugins.as_ref())
-                            .cloned(),
-                    }),
-                    validated: Arc::new(AtomicBool::new(false)),
-                    paused: Arc::new(AtomicBool::new(false)),
-                    paused_waiter: Arc::new(Notify::new()),
-                    prepared_statement_cache: match pool_config.prepared_statements_cache_size {
-                        0 => None,
-                        _ => Some(Arc::new(Mutex::new(PreparedStatementCache::new(
-                            pool_config.prepared_statements_cache_size,
-                        )))),
-                    },
-                };
-
-                // Connect to the servers to make sure pool configuration is valid
-                // before setting it globally.
-                // Do this async and somewhere else, we don't have to wait here.
-                if config.general.validate_config {
-                    let validate_pool = pool.clone();
-                    tokio::task::spawn(async move {
-                        let _ = validate_pool.validate().await;
-                    });
-                }
+                let pool = ConnectionPool::new(
+                    &config,
+                    pool_name,
+                    pool_config,
+                    user,
+                    client_server_map.clone(),
+                    &mut address_id,
+                )
+                .await?;
 
                 new_pools.insert(PoolIdentifier::new(pool_name, &user.username), pool);
             }
         }
 
-        // Install the relation hubs and publish the pools in one step, so a
-        // published pool's hub is always live.
-        let published = Arc::new(new_pools.clone());
-        let candidates: Vec<_> = new_pools
-            .values()
-            .map(|pool| &pool.settings.sql_observer)
-            .collect();
-        crate::sql_observer::publish(&candidates, || {
-            POOLS.store(published.clone());
-            POOLS_GENERATION.fetch_add(1, Ordering::Release);
-        });
+        publish(new_pools);
         Ok(())
+    }
+
+    /// The pool of `user` in the database `pool_name`, on the shards of
+    /// `pool_config`. The addresses of its servers are numbered from
+    /// `address_id` on.
+    pub async fn new(
+        config: &Config,
+        pool_name: &str,
+        pool_config: &crate::config::Pool,
+        user: &User,
+        client_server_map: ClientServerMap,
+        address_id: &mut usize,
+    ) -> Result<ConnectionPool, Error> {
+        // The pool it replaces, if any: its SQL observer counts on.
+        let old = get_pool(pool_name, &user.username);
+
+        let mut shards = Vec::new();
+        let mut addresses = Vec::new();
+        let mut banlist = Vec::new();
+        let mut shard_ids = pool_config
+            .shards
+            .clone()
+            .into_keys()
+            .collect::<Vec<String>>();
+
+        // Sort by shard number to ensure consistency.
+        shard_ids.sort_by_key(|k| k.parse::<i64>().unwrap());
+        let pool_auth_hash: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+
+        for shard_idx in &shard_ids {
+            let shard = &pool_config.shards[shard_idx];
+            let mut pools = Vec::new();
+            let mut servers = Vec::new();
+            let mut replica_number = 0;
+
+            for (address_index, server) in shard.servers.iter().enumerate() {
+                let address = Address {
+                    id: *address_id,
+                    database: shard.database.clone(),
+                    host: server.host.clone(),
+                    port: server.port,
+                    role: server.role,
+                    address_index,
+                    replica_number,
+                    shard: shard_idx.parse::<usize>().unwrap(),
+                    username: user.username.clone(),
+                    pool_name: pool_name.to_string(),
+                    stats: Arc::new(AddressStats::default()),
+                    error_count: Arc::new(AtomicU64::new(0)),
+                };
+
+                *address_id += 1;
+
+                if server.role == Role::Replica {
+                    replica_number += 1;
+                }
+
+                // We assume every server in the pool share user/passwords
+                let auth_passthrough = AuthPassthrough::from_pool_config(pool_config);
+
+                if let Some(apt) = &auth_passthrough {
+                    match apt.fetch_hash(&address).await {
+                        Ok(ok) => {
+                            if let Some(ref pool_auth_hash_value) = *(pool_auth_hash.read()) {
+                                if ok != *pool_auth_hash_value {
+                                    warn!(
+                                        "Hash is not the same across shards \
+                                        of the same pool, client auth will \
+                                        be done using last obtained hash. \
+                                        Server: {}:{}, Database: {}",
+                                        server.host, server.port, shard.database,
+                                    );
+                                }
+                            }
+
+                            debug!("Hash obtained for {:?}", address);
+
+                            {
+                                let mut pool_auth_hash = pool_auth_hash.write();
+                                *pool_auth_hash = Some(ok.clone());
+                            }
+                        }
+                        Err(err) => warn!(
+                            "Could not obtain password hashes \
+                                using auth_query config, ignoring. \
+                                Error: {:?}",
+                            err,
+                        ),
+                    }
+                }
+
+                let manager = ServerPool::new(
+                    address.clone(),
+                    user.clone(),
+                    &shard.database,
+                    client_server_map.clone(),
+                    pool_auth_hash.clone(),
+                    pool_config
+                        .plugins_inheriting(config.plugins.as_ref())
+                        .cloned(),
+                    pool_config.cleanup_server_connections,
+                    pool_config.log_client_parameter_status_changes,
+                    pool_config.prepared_statements_cache_size,
+                );
+
+                let connect_timeout = match user.connect_timeout {
+                    Some(connect_timeout) => connect_timeout,
+                    None => match pool_config.connect_timeout {
+                        Some(connect_timeout) => connect_timeout,
+                        None => config.general.connect_timeout,
+                    },
+                };
+
+                let idle_timeout = match user.idle_timeout {
+                    Some(idle_timeout) => idle_timeout,
+                    None => match pool_config.idle_timeout {
+                        Some(idle_timeout) => idle_timeout,
+                        None => config.general.idle_timeout,
+                    },
+                };
+
+                let server_lifetime = match user.server_lifetime {
+                    Some(server_lifetime) => server_lifetime,
+                    None => match pool_config.server_lifetime {
+                        Some(server_lifetime) => server_lifetime,
+                        None => config.general.server_lifetime,
+                    },
+                };
+
+                let reaper_rate = *[idle_timeout, server_lifetime, POOL_REAPER_RATE]
+                    .iter()
+                    .min()
+                    .unwrap();
+
+                debug!(
+                    "[pool: {}][user: {}] Pool reaper rate: {}ms",
+                    pool_name, user.username, reaper_rate
+                );
+
+                let pool = Pool::new(
+                    manager,
+                    Options {
+                        max_size: user.pool_size,
+                        reserve_size: user.reserve_pool_size,
+                        min_idle: user.min_pool_size.unwrap_or(0),
+                        connect_timeout: Duration::from_millis(connect_timeout),
+                        idle_timeout: Duration::from_millis(idle_timeout),
+                        max_lifetime: Duration::from_millis(server_lifetime),
+                        reaper_rate: Duration::from_millis(reaper_rate),
+                        round_robin: config.general.server_round_robin,
+                    },
+                );
+
+                if config.general.validate_config {
+                    pool.fill().await?;
+                }
+
+                pools.push(pool);
+                servers.push(address);
+            }
+
+            shards.push(pools);
+            addresses.push(servers);
+            banlist.push(HashMap::new());
+        }
+
+        assert_eq!(shards.len(), addresses.len());
+        if let Some(ref _auth_hash) = *(pool_auth_hash.clone().read()) {
+            info!(
+                "Auth hash obtained from query_auth for pool {{ name: {}, user: {} }}",
+                pool_name, user.username
+            );
+        }
+
+        let pool = ConnectionPool {
+            databases: Arc::new(shards),
+            addresses: Arc::new(addresses),
+            banlist: Arc::new(RwLock::new(banlist)),
+            config_hash: pool_config.hash_value_inheriting(config.plugins.as_ref()),
+            original_server_parameters: Arc::new(RwLock::new(ServerParameters::new())),
+            auth_hash: pool_auth_hash,
+            settings: Arc::new(PoolSettings {
+                pool_mode: match user.pool_mode {
+                    Some(pool_mode) => pool_mode,
+                    None => pool_config.pool_mode,
+                },
+                load_balancing_mode: pool_config.load_balancing_mode,
+                checkout_failure_limit: pool_config.checkout_failure_limit,
+                // shards: pool_config.shards.clone(),
+                shards: shard_ids.len(),
+                user: user.clone(),
+                db: pool_name.to_string(),
+                default_role: match pool_config.default_role.as_str() {
+                    "any" => None,
+                    "replica" => Some(Role::Replica),
+                    "primary" => Some(Role::Primary),
+                    _ => unreachable!(),
+                },
+                query_parser_enabled: pool_config.query_parser_enabled,
+                query_parser_max_length: pool_config.query_parser_max_length,
+                query_parser_read_write_splitting: pool_config.query_parser_read_write_splitting,
+                primary_reads_enabled: pool_config.primary_reads_enabled,
+                sharding_function: pool_config.sharding_function,
+                sharding_key_type: pool_config.sharding_key_type,
+                db_activity_based_routing: pool_config.db_activity_based_routing,
+                db_activity_init_delay: pool_config.db_activity_init_delay,
+                db_activity_ttl: pool_config.db_activity_ttl,
+                table_mutation_cache_ms_ttl: pool_config.table_mutation_cache_ms_ttl,
+                automatic_sharding_key: pool_config.automatic_sharding_key.clone(),
+                healthcheck_delay: config.general.healthcheck_delay,
+                healthcheck_timeout: config.general.healthcheck_timeout,
+                ban_time: config.general.ban_time,
+                sharding_key_regex: pool_config
+                    .sharding_key_regex
+                    .clone()
+                    .map(|regex| Regex::new(regex.as_str()).unwrap()),
+                shard_id_regex: pool_config
+                    .shard_id_regex
+                    .clone()
+                    .map(|regex| Regex::new(regex.as_str()).unwrap()),
+                regex_search_limit: pool_config.regex_search_limit.unwrap_or(1000),
+                default_shard: pool_config.default_shard,
+                auth_query: pool_config.auth_query.clone(),
+                auth_query_user: pool_config.auth_query_user.clone(),
+                auth_query_password: pool_config.auth_query_password.clone(),
+                sync_application_name: pool_config.sync_application_name,
+                normalize_in_lists: pool_config.normalize_in_lists,
+                two_phase_commit: pool_config.two_phase_commit,
+                plugins_require_parse: pool_config.plugins_require_parse,
+                plugin_hook_timeout: std::time::Duration::from_millis(
+                    pool_config.plugin_hook_timeout,
+                ),
+                identity_required_for_plugins: pool_config.identity_required_for_plugins,
+                tenant_guard: match pool_config.identity_tenant_parameter {
+                    Some(ref parameter) => Some(TenantGuard::new(parameter)?),
+                    None => None,
+                },
+                shard_by_tenant: pool_config.shard_by_tenant,
+                plugin_response_batch_rows: pool_config.plugin_response_batch_rows,
+                plugin_response_batch_bytes: pool_config.plugin_response_batch_bytes,
+                scatter_memory_limit: pool_config.scatter_memory_limit,
+                sql_observer: SqlObserver::new(
+                    pool_config.sql_observer_enabled,
+                    &pool_config.sql_observer_clients,
+                    old.as_ref().map(|pool| &pool.settings.sql_observer),
+                    &PoolIdentifier::new(pool_name, &user.username),
+                ),
+                routes: Routes::default(),
+                schema: Arc::default(),
+                plugins: pool_config
+                    .plugins_inheriting(config.plugins.as_ref())
+                    .cloned(),
+            }),
+            validated: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            paused_waiter: Arc::new(Notify::new()),
+            retired: Arc::default(),
+            prepared_statement_cache: match pool_config.prepared_statements_cache_size {
+                0 => None,
+                _ => Some(Arc::new(Mutex::new(PreparedStatementCache::new(
+                    pool_config.prepared_statements_cache_size,
+                )))),
+            },
+            shadow: Arc::default(),
+        };
+
+        // Connect to the servers to make sure pool configuration is valid
+        // before setting it globally.
+        // Do this async and somewhere else, we don't have to wait here.
+        if config.general.validate_config {
+            let validate_pool = pool.clone();
+            tokio::task::spawn(async move {
+                let _ = validate_pool.validate().await;
+            });
+        }
+
+        Ok(pool)
     }
 
     /// Connect to all shards, grab server information, and possibly
@@ -845,24 +852,24 @@ impl ConnectionPool {
 
     /// Pause the pool, allowing no more queries and make clients wait.
     pub fn pause(&self) {
-        self.paused.store(true, Ordering::Relaxed);
+        self.paused.store(true, Ordering::SeqCst);
     }
 
     /// Resume the pool, allowing queries and resuming any pending queries.
     pub fn resume(&self) {
-        self.paused.store(false, Ordering::Relaxed);
+        self.paused.store(false, Ordering::SeqCst);
         self.paused_waiter.notify_waiters();
     }
 
     /// Check if the pool is paused.
     pub fn paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.paused.load(Ordering::SeqCst)
     }
 
     /// Check if the pool is paused and wait until it's resumed.
     pub async fn wait_paused(&self) -> bool {
         let waiter = self.paused_waiter.notified();
-        let paused = self.paused.load(Ordering::Relaxed);
+        let paused = self.paused();
 
         if paused {
             waiter.await;
@@ -871,12 +878,62 @@ impl ConnectionPool {
         paused
     }
 
-    /// Get a connection from the pool.
+    /// Retire the pool: it gives its clients no server any more, and
+    /// doesn't make them wait as `pause` does. A paused pool that is
+    /// retired and then resumed gives none in between: a client that sees
+    /// it resumed sees it retired.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+
+    /// The servers the pool's clients hold, or are about to. Once the pool
+    /// is paused and this is zero, no client uses a server of it until it
+    /// resumes: `get` gives back one it took meanwhile.
+    ///
+    /// The fence here and the one in `get` make that so: either this count
+    /// sees the client's server, or the client sees the pool was paused.
+    pub fn held(&self) -> usize {
+        fence(Ordering::SeqCst);
+        self.databases.iter().flatten().map(Pool::held).sum()
+    }
+
+    /// Get a connection from the pool. If the pool is paused by the time
+    /// it has one, the connection goes back and the client waits like the
+    /// others; if it is retired, the client is told to try again: its
+    /// shard is one of the new shards by another number.
     pub async fn get(
         &self,
         shard: Option<usize>,       // shard number
         role: Option<Role>,         // primary or replica
         client_stats: &ClientStats, // client id
+    ) -> Result<(PooledConnection, Address), Error> {
+        loop {
+            let (server, address) = self.checkout(shard, role, client_stats).await?;
+
+            // See `held` and `retire`: whether it's paused is read first.
+            fence(Ordering::SeqCst);
+            let paused = self.paused();
+            let retired = self.retired.load(Ordering::SeqCst);
+            if !paused && !retired {
+                return Ok((server, address));
+            }
+            server.stats().idle();
+            drop(server);
+            if retired {
+                return Err(Error::SocketError(
+                    "the pool has new shards, try again".into(),
+                ));
+            }
+            self.wait_paused().await;
+        }
+    }
+
+    /// A connection of the shard and role, whichever server has one.
+    async fn checkout(
+        &self,
+        shard: Option<usize>,
+        role: Option<Role>,
+        client_stats: &ClientStats,
     ) -> Result<(PooledConnection, Address), Error> {
         let effective_shard_id = if self.shards() == 1 {
             // The base, unsharded case
@@ -1391,6 +1448,7 @@ impl ServerPool {
             &self.address,
             &self.user,
             &self.database,
+            false,
             self.client_server_map.clone(),
             stats.clone(),
             self.auth_hash.clone(),
@@ -1429,6 +1487,31 @@ pub fn get_pool(db: &str, user: &str) -> Option<ConnectionPool> {
 /// Get a pointer to all configured pools.
 pub fn get_all_pools() -> HashMap<PoolIdentifier, ConnectionPool> {
     (*(*POOLS.load())).clone()
+}
+
+/// Makes `pools` the pools clients use. Their relation hubs are installed
+/// in the same step, so a published pool's hub is always live.
+fn publish(pools: PoolMap) {
+    let published = Arc::new(pools);
+    let candidates: Vec<_> = published
+        .values()
+        .map(|pool| &pool.settings.sql_observer)
+        .collect();
+    crate::sql_observer::publish(&candidates, || {
+        POOLS.store(published.clone());
+        POOLS_GENERATION.fetch_add(1, Ordering::Release);
+    });
+}
+
+/// Puts `pools` in the place of those clients use for the same database
+/// and user.
+pub fn replace(pools: impl IntoIterator<Item = ConnectionPool>) {
+    let mut all = get_all_pools();
+    for pool in pools {
+        let identifier = PoolIdentifier::new(&pool.settings.db, &pool.settings.user.username);
+        all.insert(identifier, pool);
+    }
+    publish(all);
 }
 
 /// Read the tables of every pool: at startup, and at a reload, which is how
