@@ -2621,10 +2621,10 @@ where
         Ok(())
     }
 
-    /// Run a statement on several shards, one after another, and send the
-    /// client the one reply made of theirs. Shards that write commit once
-    /// all have written: an error before that rolls all of them back, and
-    /// so does one of a commit, with `two_phase_commit`.
+    /// Run a statement on several shards, and send the client the one reply
+    /// made of theirs. Shards that write commit once all have written: an
+    /// error before that rolls all of them back, and so does one of a
+    /// commit, with `two_phase_commit`.
     async fn scatter(
         &mut self,
         Scatter {
@@ -2638,64 +2638,59 @@ where
     ) -> Result<(), Error> {
         // The servers that write, each in a transaction.
         let mut writers = Vec::new();
+        // The name that all but the last prepare theirs under, with
+        // `two_phase_commit`.
+        let mut prepared = None;
         // Whether a shard had no server: the client was told.
         let mut refused = false;
 
         loop {
+            // One server of each shard, and each part with its shard's.
+            let mut servers: Vec<(PooledConnection, Address)> = Vec::new();
+            let mut asked = Vec::new();
             for (shard, part) in mem::take(&mut parts) {
-                let (code, query) = match part {
-                    Part::Query(query) => (b'Q', Some(query)),
-                    // A shard without a server drops the batch.
-                    Part::Batch(batch) => {
-                        self.extended_protocol_data_buffer = batch;
-                        (b'S', None)
-                    }
-                };
-                let Some((mut reference, address)) = self
-                    .check_out(query_router, pool, Some(shard), code, replanned)
-                    .await?
-                else {
-                    refused = true;
-                    gather.fail();
-                    break;
-                };
-                let server = &mut *reference;
-
-                if gather.writes() {
-                    server.query("BEGIN").await?;
+                let held = servers
+                    .iter()
+                    .position(|(_, address)| address.shard == shard);
+                if held.is_none() {
+                    let code = match part {
+                        Part::Query(_) => b'Q',
+                        Part::Batch(_) => b'S',
+                    };
+                    let Some(server) = self
+                        .check_out(query_router, pool, Some(shard), code, replanned)
+                        .await?
+                    else {
+                        refused = true;
+                        break;
+                    };
+                    servers.push(server);
                 }
-                if query.is_none() {
-                    self.process_extended_protocol_buffer(server, pool, &address)
-                        .await?;
-                    self.buffer.put(&SYNC_BYTES[..]);
+                asked.push((held.unwrap_or(servers.len() - 1), part));
+            }
+            // No shard is sent its part if one of them has no server.
+            if refused {
+                gather.fail();
+                for (mut server, _) in servers {
+                    self.check_in(&mut server).await?;
                 }
-                if let Some(observer) = self.observer.as_deref_mut() {
-                    match query {
-                        Some(_) => observer.send_query(),
-                        None => observer.send_batch(),
-                    }
+                break;
+            }
+
+            let replied = self
+                .ask(&mut gather, asked, &mut servers, pool, copy.is_some())
+                .await;
+            if replied.is_err() {
+                // A reply left unread would be the next client's.
+                for (server, _) in &mut servers {
+                    server.mark_bad("a shard's reply was not read");
                 }
-                self.sending_statements(server);
-                let batch = mem::take(&mut self.buffer);
-                self.send_server_message(server, query.as_ref().unwrap_or(&batch), &address, pool)
-                    .await?;
-
-                let query_start = Instant::now();
-                self.gather_reply(&mut gather, server, &address, pool)
-                    .await?;
-
-                let application_name = self.server_parameters.get_application_name();
-                let elapsed = query_start.elapsed().as_millis() as u64;
-                server.stats().query(elapsed, application_name);
-                server.stats().transaction(application_name);
+            }
+            prepared = replied?;
+            for (mut server, address) in servers {
                 match gather.writes() {
-                    true => writers.push((reference, address)),
-                    false => self.check_in(server).await?,
-                }
-
-                // The client has its rows, or an error.
-                if gather.done() {
-                    break;
+                    true => writers.push((server, address)),
+                    false => self.check_in(&mut server).await?,
                 }
             }
 
@@ -2716,11 +2711,20 @@ where
                         .await?
                 }
             };
+            // A shard that failed doesn't wait any more.
             for (server, address) in &mut writers {
-                // A shard that failed doesn't wait any more.
                 if server.in_copy_mode() {
                     self.send_server_message(server, &end, address, pool)
                         .await?;
+                }
+            }
+            if let Some(name) = &prepared {
+                for writer in 0..writers.len() {
+                    two_phase::prepare(&mut writers, writer, name).await?;
+                }
+            }
+            for (server, address) in &mut writers {
+                if server.in_copy_mode() {
                     self.gather_reply(&mut gather, server, address, pool)
                         .await?;
                 }
@@ -2730,8 +2734,8 @@ where
         // A shard's COMMIT can fail too, as a deferred constraint does.
         let mut error = None;
         let mut committed = 0;
-        if pool.settings.two_phase_commit && writers.len() > 1 && !gather.failed() {
-            error = two_phase::commit(&mut writers).await?;
+        if let Some(name) = &prepared {
+            error = two_phase::commit(&mut writers, name, gather.failed()).await?;
         }
         for (mut writer, _) in writers {
             let server = &mut *writer;
@@ -2778,6 +2782,113 @@ where
         };
         end.put(ready_for_query(false));
         write_all_flush(&mut self.write, &end).await
+    }
+
+    /// Sends each part of a statement to its shard's server, one of
+    /// `servers`, and reads the replies, in the order of the parts.
+    ///
+    /// Shards that read are all sent their parts before any reply is read,
+    /// so they run them at once, and so are the shards of a `copy`, which
+    /// then wait for its rows. Shards that write rows take turns, in the
+    /// order of the shards: at once, two statements could each wait on one
+    /// shard for a row the other wrote on another, and no shard would know.
+    ///
+    /// A shard that writes begins a transaction first. With
+    /// `two_phase_commit`, all but the last prepare theirs under the name
+    /// returned: right after their parts, or for a `copy` when the caller
+    /// tells them to.
+    async fn ask(
+        &mut self,
+        gather: &mut Gather,
+        parts: Vec<(usize, Part)>,
+        servers: &mut [(PooledConnection, Address)],
+        pool: &ConnectionPool,
+        copy: bool,
+    ) -> Result<Option<String>, Error> {
+        // What each part sends its server, and the replies pgcat gives itself
+        // to it, for when the shard's reply is read. A batch may have its
+        // server prepare a statement first, and waits for that: so before
+        // the server is sent anything that it replies to later.
+        let mut sends = Vec::new();
+        for (server, part) in parts {
+            let (reference, address) = &mut servers[server];
+            let query = match part {
+                Part::Query(query) => Some(query),
+                Part::Batch(batch) => {
+                    self.extended_protocol_data_buffer = batch;
+                    self.process_extended_protocol_buffer(reference, pool, address)
+                        .await?;
+                    self.buffer.put(&SYNC_BYTES[..]);
+                    None
+                }
+            };
+            if let Some(observer) = self.observer.as_deref_mut() {
+                match query {
+                    Some(_) => observer.send_query(),
+                    None => observer.send_batch(),
+                }
+            }
+            self.sending_statements(reference);
+            let message = query.unwrap_or_else(|| mem::take(&mut self.buffer));
+            let ahead = mem::take(&mut self.response_message_queue_buffer);
+            sends.push((server, message, ahead, mem::take(&mut self.held_replies)));
+        }
+
+        let two_phase = gather.writes() && pool.settings.two_phase_commit && servers.len() > 1;
+        if gather.writes() {
+            for (server, _) in servers.iter_mut() {
+                server.send(&simple_query("BEGIN")).await?;
+            }
+        }
+        if two_phase {
+            two_phase::decide(servers).await?;
+        }
+
+        // How many parts are sent before their replies are read.
+        let at_once = match gather.writes() && !copy {
+            true => 1,
+            false => sends.len().max(1),
+        };
+        let mut prepared = None;
+        for (turn, parts) in sends.chunks_mut(at_once).enumerate() {
+            let sent = Instant::now();
+            for (server, message, ..) in parts.iter() {
+                let (reference, address) = &mut servers[*server];
+                self.send_server_message(reference, message, address, pool)
+                    .await?;
+            }
+            // The replies to what came ahead of the first parts.
+            if turn == 0 && gather.writes() {
+                for (server, _) in servers.iter_mut() {
+                    server.reply().await?;
+                }
+                if two_phase {
+                    prepared = two_phase::decided(servers).await?;
+                }
+            }
+            if let (Some(name), false) = (&prepared, copy) {
+                for (server, ..) in parts.iter() {
+                    two_phase::prepare(servers, *server, name).await?;
+                }
+            }
+
+            for (server, _, ahead, held) in parts {
+                let (reference, address) = &mut servers[*server];
+                // Closed, with the rest of a read that failed.
+                if reference.is_bad() && gather.failed() && !gather.writes() {
+                    continue;
+                }
+                self.response_message_queue_buffer = mem::take(ahead);
+                self.held_replies = mem::take(held);
+                self.gather_reply(gather, reference, address, pool).await?;
+
+                let application_name = self.server_parameters.get_application_name();
+                let elapsed = sent.elapsed().as_millis() as u64;
+                reference.stats().query(elapsed, application_name);
+                reference.stats().transaction(application_name);
+            }
+        }
+        Ok(prepared)
     }
 
     /// Reads a shard's reply to what it was sent, to its end, and sends the

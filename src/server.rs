@@ -1539,7 +1539,12 @@ impl Server {
     /// logged.
     pub(crate) async fn run_statement(&mut self, query: &str) -> Result<Option<BytesMut>, Error> {
         self.send(&simple_query(query)).await?;
+        self.reply().await
+    }
 
+    /// Reads the reply to a statement sent before, to its end: the server's
+    /// ErrorResponse if it failed.
+    pub(crate) async fn reply(&mut self) -> Result<Option<BytesMut>, Error> {
         let mut error = None;
         loop {
             let response = self.recv(None).await?;
@@ -1713,7 +1718,11 @@ impl Server {
     /// Run a query and return the values of its rows, one row after another.
     pub async fn rows(&mut self, query: &str) -> Result<Vec<String>, Error> {
         self.send(&simple_query(query)).await?;
+        self.reply_rows().await
+    }
 
+    /// Reads the reply to a query sent before: the values of its rows.
+    pub(crate) async fn reply_rows(&mut self) -> Result<Vec<String>, Error> {
         let mut reply = BytesMut::new();
         loop {
             reply.extend_from_slice(&self.recv(None).await?);

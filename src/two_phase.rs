@@ -10,6 +10,11 @@
 //! to remember what was decided: `recover` asks the deciding shard how that
 //! transaction ended, and ends as it did the prepared transactions that a
 //! pgcat left, having stopped or lost a server.
+//!
+//! Preparing takes no wait of its own. The deciding shard is asked which
+//! its transaction is as it begins it (`decide`), and says so before any
+//! shard writes (`decided`). The others are told to prepare right behind
+//! what they write (`prepare`): only `commit` reads whether they did.
 
 use bytes::BytesMut;
 use futures::future::join_all;
@@ -18,6 +23,7 @@ use std::time::Duration;
 
 use crate::config::Address;
 use crate::errors::Error;
+use crate::messages::simple_query;
 use crate::pool::{get_all_pools, ConnectionPool, PooledConnection};
 
 /// How often the pools' shards are asked for prepared transactions to end.
@@ -30,52 +36,83 @@ const DECIDING: &str = "SELECT system_identifier, txid_current() FROM pg_control
 const PREPARED: &str = "SELECT gid FROM pg_prepared_xacts \
     WHERE left(gid, 6) = 'pgcat_' AND owner = current_user AND database = current_database()";
 
-/// Commits the transactions of `writers`, or rolls all of them back: the
-/// shard's error, if one could not commit.
-pub async fn commit(
-    writers: &mut [(PooledConnection, Address)],
-) -> Result<Option<BytesMut>, Error> {
-    let Some(((decider, address), participants)) = writers.split_last_mut() else {
+/// Asks the deciding shard, the last of `writers`, which transaction it
+/// has just been told to begin.
+pub async fn decide(writers: &mut [(PooledConnection, Address)]) -> Result<(), Error> {
+    match writers.last_mut() {
+        Some((decider, _)) => decider.send(&simple_query(DECIDING)).await,
+        None => Ok(()),
+    }
+}
+
+/// Reads what the deciding shard says: the name of its transaction,
+/// `pgcat_<shard>_<cluster>_<transaction id>`.
+pub async fn decided(writers: &mut [(PooledConnection, Address)]) -> Result<Option<String>, Error> {
+    let Some((decider, address)) = writers.last_mut() else {
         return Ok(None);
     };
-    // `pgcat_<shard>_<cluster>_<transaction id>`: the deciding transaction.
-    let deciding = decider.rows(DECIDING).await?.join("_");
-    let name = format!("pgcat_{}_{}", address.shard, deciding);
+    let deciding = decider.reply_rows().await?.join("_");
+    Ok(Some(format!("pgcat_{}_{}", address.shard, deciding)))
+}
 
-    let mut error = None;
-    for reply in each(participants, "PREPARE TRANSACTION", &name).await {
-        error = error.or(reply?);
-    }
-    let error = match error {
-        None => decider.run_statement("COMMIT").await?,
-        error => {
-            decider.query("ROLLBACK").await?;
-            error
-        }
+/// Tells `writer`, unless it is the deciding shard, to prepare its
+/// transaction for the deciding transaction `name`, once it has run what
+/// it was sent.
+pub async fn prepare(
+    writers: &mut [(PooledConnection, Address)],
+    writer: usize,
+    name: &str,
+) -> Result<(), Error> {
+    let participants = writers
+        .split_last_mut()
+        .map_or(&mut [][..], |(_, rest)| rest);
+    let Some((server, address)) = participants.get_mut(writer) else {
+        return Ok(());
     };
+    let prepare = format!("PREPARE TRANSACTION '{name}_{}'", address.shard);
+    server.send(&simple_query(&prepare)).await
+}
+
+/// Commits the transactions of `writers`, which were told to prepare for
+/// the deciding transaction `name`, or rolls all of them back: so if a
+/// write `failed`, of which the client has the error, or a shard can't
+/// prepare or commit, which is the error returned.
+pub async fn commit(
+    writers: &mut [(PooledConnection, Address)],
+    name: &str,
+    failed: bool,
+) -> Result<Option<BytesMut>, Error> {
+    let Some(((decider, _), participants)) = writers.split_last_mut() else {
+        return Ok(None);
+    };
+    let mut error = None;
+    for (server, _) in participants.iter_mut() {
+        error = error.or(server.reply().await?);
+    }
+    if failed || error.is_some() {
+        decider.query("ROLLBACK").await?;
+    } else {
+        error = decider.run_statement("COMMIT").await?;
+    }
 
     // One that isn't ended here is ended by `recover`. One that didn't
     // prepare rolled back, and has nothing to end.
-    let end = match error {
-        None => "COMMIT PREPARED",
-        Some(_) => "ROLLBACK PREPARED",
+    let end = match failed || error.is_some() {
+        true => "ROLLBACK PREPARED",
+        false => "COMMIT PREPARED",
     };
-    each(participants, end, &name).await;
-    Ok(error)
+    each(participants, end, name).await;
+    Ok(error.filter(|_| !failed))
 }
 
-/// Runs `statement` on the transaction that each of `participants` prepares
+/// Ends, with `end`, the transaction that each of `participants` prepared
 /// for the deciding transaction `name`, on all of them at once.
-async fn each(
-    participants: &mut [(PooledConnection, Address)],
-    statement: &str,
-    name: &str,
-) -> Vec<Result<Option<BytesMut>, Error>> {
-    let replies = participants.iter_mut().map(|(server, address)| async move {
-        let prepared = format!("{statement} '{name}_{}'", address.shard);
+async fn each(participants: &mut [(PooledConnection, Address)], end: &str, name: &str) {
+    let ended = participants.iter_mut().map(|(server, address)| async move {
+        let prepared = format!("{end} '{name}_{}'", address.shard);
         server.run_statement(&prepared).await
     });
-    join_all(replies).await
+    join_all(ended).await;
 }
 
 /// The shard of the transaction that decides for the prepared transaction
@@ -188,13 +225,21 @@ mod tests {
             writers.push((server, address));
         }
 
-        let error = commit(&mut writers).await.unwrap();
+        decide(&mut writers).await.unwrap();
+        let name = decided(&mut writers).await.unwrap().unwrap();
+        for writer in 0..writers.len() {
+            prepare(&mut writers, writer, &name).await.unwrap();
+        }
+        let error = commit(&mut writers, &name, failing == WRITE).await.unwrap();
         let mut log = log.lock().clone();
         // The first two shards are asked at once.
         log[1..3].sort();
         log[4..].sort();
         (log, error.is_some())
     }
+
+    /// A shard's write failed, as the client was told.
+    const WRITE: &str = "a write";
 
     #[tokio::test]
     async fn the_last_shard_commits_once_the_others_prepared() {
@@ -217,6 +262,21 @@ mod tests {
     async fn no_shard_commits_if_one_cannot_prepare() {
         let (log, failed) = committed("1: PREPARE TRANSACTION 'pgcat_2_7_42_1'").await;
         assert!(failed);
+        assert_eq!(
+            log[3..],
+            [
+                "2: ROLLBACK",
+                "0: ROLLBACK PREPARED 'pgcat_2_7_42_0'",
+                "1: ROLLBACK PREPARED 'pgcat_2_7_42_1'",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_shard_commits_if_a_write_failed() {
+        let (log, failed) = committed(WRITE).await;
+        // The client has the error already.
+        assert!(!failed);
         assert_eq!(
             log[3..],
             [

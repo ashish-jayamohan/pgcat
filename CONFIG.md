@@ -555,10 +555,16 @@ Needs [`prepared_statements_cache_size`](#prepared_statements_cache_size). The c
 parameters: pgcat packs a Bind's values into the array, and answers a Describe with one type for
 each value.
 
-Only a list of this shape is rewritten: two or more parameters and nothing else,
-numbered in order, each used once in the statement, declared as one type or as none, after a column's
-name that starts a condition (after `WHERE`, `AND`, `OR`, `NOT`, `ON`, `HAVING`, `WHEN` or `(`). Any
-other is sent as it is.
+Only a list of this shape is rewritten: two or more parameters and nothing else, numbered in
+order, each used once in the statement, declared as one type or as none. It comes after a column,
+a function call or an expression in parentheses, which starts a condition (after `WHERE`, `AND`,
+`OR`, `NOT`, `ON`, `HAVING`, `WHEN` or `(`). Any other is sent as it is. Three things may differ:
+
+- The parameters may be declared as integers of several sizes (`smallint`, `integer`, `bigint`),
+  as psycopg 3 does by each value's size. The array is of the widest.
+- Every parameter may have the same cast to a type named in one word, written the same way:
+  `id IN ($1::bigint, $2::bigint)` is sent as `id = ANY($1::bigint[])`.
+- What the list is compared to may have such casts too: `lower(name)::text IN ($1, $2)`.
 
 What a client may see differently:
 
@@ -572,7 +578,12 @@ What a client may see differently:
   compared as text, so a value's trailing spaces count. Types the client leaves to the server are
   the column's, as for `IN`.
 - A column of an array type can't be compared so: its statement fails (`could not find array
-  type`). A cast on one of the values (`IN ($1::int[], $2)`) has the list sent as it is.
+  type`). A cast on one of the values (`IN ($1::int[], $2)`) has the list sent as it is, and so
+  does a cast to an array on all of them.
+- A Describe says the widest type for every value of a list declared as integers of several
+  sizes. Binary values of the smaller sizes are taken all the same.
+- A statement whose lists are declared, and the same one with none declared, are two entries of
+  the cache: so are lists of integers whose widest differ.
 - The position in a server's error counts in the rewritten statement.
 - An INSERT for several shards (see [`default_shard`](#default_shard)) can't have such a list.
 
@@ -593,6 +604,9 @@ How it goes: every shard but the last prepares its transaction (`PREPARE TRANSAC
 keeps it ready to commit whatever happens to pgcat or to the shard. Then the last shard commits,
 and that decides: the prepared transactions are committed after it. If a shard can't prepare, or
 the last one can't commit, all are rolled back, and the client gets that shard's error.
+
+Each shard is told to prepare along with what it writes, so the statement takes two waits more
+than the writes: for the last shard's commit, and for the others to commit what they prepared.
 
 A prepared transaction is named `pgcat_<shard>_<cluster>_<transaction>_<its shard>`, after the last
 shard's transaction: its shard number, its cluster's `system_identifier` and its transaction id.
@@ -1086,7 +1100,8 @@ key still goes to that key's shard. One without has to come alone (in transactio
 transaction, with no plugin hooks), and gets one reply:
 
 - A `SELECT` whose rows only have to be put together runs on every shard. pgcat appends their
-  rows, up to its `LIMIT`, or adds up their `count`, `sum`, `min` and `max` of numbers.
+  rows, up to its `LIMIT`, or adds up their `count`, `sum`, `min` and `max` of numbers. Every
+  shard is asked, even when the first ones have the `LIMIT`'s rows.
 - Any other `SELECT` (a join of sharded tables, `GROUP BY`, `ORDER BY`, `HAVING`, `DISTINCT`, a
   window function) takes a pgcat built with the `datafusion` cargo feature:
   `cargo build --release --features datafusion`. pgcat asks the shards for the rows the statement
@@ -1100,6 +1115,13 @@ transaction, with no plugin hooks), and gets one reply:
   is UTF8, with no option but `FORMAT`, `DELIMITER`, `QUOTE`, `ESCAPE` and `HEADER`, and its data
   doesn't end in `\.`.
 - Any other statement is refused with error `0A000`.
+
+The shards of a `SELECT` are all sent it before any reply is read, so they work at once, and it
+takes as long as its slowest shard. The shards of an `INSERT` write one after another, in the
+order of the shards: so two statements never wait for each other's rows on different shards,
+which no shard could see or end. The rows of a `COPY` go to their shards as they come, so a
+`COPY` can wait so, for another or for an `INSERT` that writes the same keys: give the shards a
+`lock_timeout` if that can happen.
 
 The shards of an `INSERT` or a `COPY` each write in a transaction, and commit one after another
 once all have written. If a commit fails after another went through, the client gets error

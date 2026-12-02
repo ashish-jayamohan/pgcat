@@ -66,8 +66,9 @@ impl Clone for Described {
 /// the SQL, the types to declare, and what to do with the client's values.
 ///
 /// Only `column [NOT] IN ($a, $a+1, ...)` is rewritten, each parameter used
-/// nowhere else and all declared as one type, or none. Two parameters or
-/// more: `position(a IN ($1))` is no list.
+/// nowhere else and all declared as one type, as integers, or as none. Two
+/// parameters or more: `position(a IN ($1))` is no list. The parameters may
+/// all have one cast, which the array gets: `$1::bigint[]`.
 pub fn normalize(query: &str, types: &[i32]) -> Option<(String, Vec<i32>, InLists)> {
     let mut tokens = sql::tokens(query).ok()?;
     tokens.retain(|token| !is(token, Token::SqlComment) && !is(token, Token::CComment));
@@ -79,6 +80,22 @@ pub fn normalize(query: &str, types: &[i32]) -> Option<(String, Vec<i32>, InList
         Some(digits.parse::<u16>().unwrap_or(0) as usize)
     };
     let declared = |param: usize| types.get(param - 1).copied().unwrap_or(0);
+    // The type of the `len` parameters from `first`, if they can be one.
+    let element = |first: usize, len: usize| {
+        let mut types = (first..first + len).map(declared);
+        types.try_fold(declared(first), common)
+    };
+    // A list's value: its parameter, the type it's cast to (`$1::bigint`),
+    // if any, and the token after it.
+    let value = |index: usize| {
+        let param = number(index)?;
+        if !at(index + 1, Token::Typecast) {
+            return Some((param, "", index + 1));
+        }
+        let cast = tokens.get(index + 2).filter(|token| name(token))?;
+        let cast = &query[cast.start as usize..cast.end as usize];
+        Some((param, cast, index + 3))
+    };
 
     let numbers: Vec<usize> = (0..tokens.len()).filter_map(number).collect();
     let params = types.len().max(*numbers.iter().max()?);
@@ -98,24 +115,27 @@ pub fn normalize(query: &str, types: &[i32]) -> Option<(String, Vec<i32>, InList
         if !at(open - 1, Token::InP) || !at(open, Token::Ascii40) {
             continue;
         }
-        let Some(first) = number(open + 1) else {
+        let Some((first, cast, mut close)) = value(open + 1) else {
             continue;
         };
         let mut len = 1;
-        while at(open + 2 * len, Token::Ascii44) && number(open + 2 * len + 1) == Some(first + len)
-        {
-            len += 1;
+        while at(close, Token::Ascii44) {
+            match value(close + 1) {
+                Some((param, same, end)) if param == first + len && same == cast => {
+                    (len, close) = (len + 1, end);
+                }
+                _ => break,
+            }
         }
         let negated = open >= 2 && at(open - 2, Token::Not);
-        let (start, close) = (open - 1 - negated as usize, open + 2 * len);
-        let element = declared(first);
+        let start = open - 1 - negated as usize;
         if len >= 2
             && at(close, Token::Ascii41)
-            && column(&tokens[..start])
-            && (first..first + len).all(|param| uses[param] == 1 && declared(param) == element)
-            && array_of(element).is_some()
+            && compared(&tokens[..start])
+            && (first..first + len).all(|param| uses[param] == 1)
+            && element(first, len).and_then(array_of).is_some()
         {
-            lists.push((start..close + 1, first, negated));
+            lists.push((start..close + 1, first, negated, cast));
             lens[first] = len;
         }
     }
@@ -127,7 +147,8 @@ pub fn normalize(query: &str, types: &[i32]) -> Option<(String, Vec<i32>, InList
     let (mut taken, mut types, mut renumbered) = (vec![], vec![], vec![0; params + 1]);
     let mut param = 1;
     while param <= params {
-        let (len, element) = (lens[param], declared(param));
+        let len = lens[param];
+        let element = element(param, len).unwrap_or(0);
         types.push(match len {
             1 => element,
             _ => array_of(element).unwrap_or(0),
@@ -144,9 +165,13 @@ pub fn normalize(query: &str, types: &[i32]) -> Option<(String, Vec<i32>, InList
     while index < tokens.len() {
         let list = lists.next_if(|(list, ..)| list.start == index);
         let (replaced, with) = match (list, number(index)) {
-            (Some((list, first, negated)), _) => {
+            (Some((list, first, negated, cast)), _) => {
                 let operator = if negated { "<> ALL" } else { "= ANY" };
-                (list, format!("{}(${})", operator, renumbered[first]))
+                let array = match cast {
+                    "" => String::new(),
+                    cast => format!("::{cast}[]"),
+                };
+                (list, format!("{operator}(${}{array})", renumbered[first]))
             }
             (None, Some(number)) => (index..index + 1, format!("${}", renumbered[number])),
             (None, None) => {
@@ -168,34 +193,96 @@ fn is(token: &ScanToken, kind: Token) -> bool {
     token.token == kind as i32
 }
 
-/// Whether the tokens end with a column's name that starts a condition. `=`
-/// binds less tightly than IN: after another operator (`a = b IN (...)`), or
-/// with another expression in the column's place, the rewritten SQL may not
-/// parse as the client's does.
-fn column(tokens: &[ScanToken]) -> bool {
-    let name = |token: &ScanToken| {
-        let words = [KeywordKind::UnreservedKeyword, KeywordKind::ColNameKeyword];
-        is(token, Token::Ident) || words.iter().any(|kind| *kind as i32 == token.keyword_kind)
+/// A name: of a column, a function or a type.
+fn name(token: &ScanToken) -> bool {
+    let words = [KeywordKind::UnreservedKeyword, KeywordKind::ColNameKeyword];
+    is(token, Token::Ident) || words.iter().any(|kind| *kind as i32 == token.keyword_kind)
+}
+
+/// Whether the tokens end with what a list can be compared to, and that
+/// starts a condition: a column, a function's call or an expression in
+/// parentheses, each with casts or without (`lower(t.name)::text`). `=`
+/// binds less tightly than IN: after another operator (`a = b IN (...)`),
+/// or with another expression in its place (`a + b`), the rewritten SQL may
+/// not parse as the client's does.
+fn compared(tokens: &[ScanToken]) -> bool {
+    let starts = |token: &ScanToken| {
+        let before = [
+            Token::Where,
+            Token::And,
+            Token::Or,
+            Token::Not,
+            Token::On,
+            Token::Having,
+            Token::When,
+            Token::Ascii40,
+        ];
+        before.iter().any(|kind| is(token, *kind))
     };
-    let before = [
-        Token::Where,
-        Token::And,
-        Token::Or,
-        Token::Not,
-        Token::On,
-        Token::Having,
-        Token::When,
-        Token::Ascii40,
-    ];
-    // `table.column`, from its end.
+    // From its end: the casts.
     let mut rest = tokens;
+    while let [start @ .., cast, kind] = rest {
+        if !is(cast, Token::Typecast) || !name(kind) {
+            break;
+        }
+        rest = start;
+    }
+    // What is in parentheses: an expression, unless a function's name
+    // comes before. `(a, b)` is a row.
+    if rest.last().is_some_and(|last| is(last, Token::Ascii41)) {
+        let Some((open, row)) = opening(rest) else {
+            return false;
+        };
+        rest = &rest[..open];
+        if rest.last().is_some_and(starts) {
+            return !row;
+        }
+    }
+    // `table.column`.
     loop {
         match rest {
             [start @ .., dot, last] if name(last) && is(dot, Token::Ascii46) => rest = start,
-            [.., first, last] if name(last) => return before.iter().any(|kind| is(first, *kind)),
+            [.., first, last] if name(last) => return starts(first),
             _ => return false,
         }
     }
+}
+
+/// Where the parenthesis that closes at the end of `tokens` opens, and
+/// whether a comma parts what it holds.
+fn opening(tokens: &[ScanToken]) -> Option<(usize, bool)> {
+    let (mut depth, mut parted) = (0, false);
+    for (index, token) in tokens.iter().enumerate().rev() {
+        if is(token, Token::Ascii41) {
+            depth += 1;
+        } else if is(token, Token::Ascii40) {
+            depth -= 1;
+        }
+        if depth == 0 {
+            return Some((index, parted));
+        }
+        parted |= depth == 1 && is(token, Token::Ascii44);
+    }
+    None
+}
+
+/// How many bytes a value of an integer type has: `int2`, `int4`, `int8`.
+/// None, of another type.
+fn bytes(kind: i32) -> usize {
+    match kind {
+        21 => 2,
+        23 => 4,
+        20 => 8,
+        _ => 0,
+    }
+}
+
+/// The type that values declared as `a` and as `b` can all be: integers
+/// are of the wider.
+fn common(a: i32, b: i32) -> Option<i32> {
+    let integers = bytes(a) > 0 && bytes(b) > 0;
+    let wider = if bytes(a) < bytes(b) { b } else { a };
+    (a == b || integers).then_some(wider)
 }
 
 fn array_of(element: i32) -> Option<i32> {
@@ -222,11 +309,14 @@ impl InLists {
         let mut packed = BindParams::default();
         let mut next = 0;
         for (index, &len) in self.0.iter().enumerate() {
-            let format = params.format(next);
             let values: Vec<_> = (next..next + len)
                 .map(|param| params.value(param))
                 .collect();
-            let same = (next..next + len).all(|param| params.format(param) == format);
+            // A NULL has no format, whatever the client says of it.
+            let set = (next..next + len).filter(|&param| params.value(param).is_some());
+            let mut formats = set.map(|param| params.format(param));
+            let format = formats.next().unwrap_or(0);
+            let same = formats.all(|other| other == format);
             next += len;
 
             let array = types.get(index).copied().unwrap_or(0);
@@ -291,12 +381,27 @@ fn binary_array(element: i32, values: &[Option<&[u8]>]) -> Vec<u8> {
     for field in [1, has_null as i32, element, values.len() as i32, 1] {
         array.extend(field.to_be_bytes());
     }
+    // An integer declared less wide than the list's widest.
+    let width = bytes(element);
     for value in values {
-        let len = value.map_or(-1, |value| value.len() as i32);
+        let value = value.map(|value| widened(value, width));
+        let len = value.as_ref().map_or(-1, |value| value.len() as i32);
         array.extend(len.to_be_bytes());
         array.extend(value.unwrap_or_default());
     }
     array
+}
+
+/// A binary integer in `width` bytes, if it has fewer: the sign's bit fills
+/// the bytes it gets.
+fn widened(value: &[u8], width: usize) -> Vec<u8> {
+    let Some(first) = value.first().filter(|_| value.len() < width) else {
+        return value.to_vec();
+    };
+    let sign = if first & 0x80 == 0 { 0x00 } else { 0xff };
+    let mut wide = vec![sign; width - value.len()];
+    wide.extend(value);
+    wide
 }
 
 #[cfg(test)]
@@ -349,14 +454,33 @@ mod tests {
             // Not only parameters.
             "SELECT * FROM t WHERE id IN ($1, 2)",
             "SELECT * FROM t WHERE id IN ($1::int, $2)",
+            "SELECT * FROM t WHERE id IN ($1, $2::int)",
+            "SELECT * FROM t WHERE id IN ($1::int, $2::bigint)",
+            // More than a type's name: an array's values are no list.
+            "SELECT * FROM t WHERE ids IN ($1::int[], $2::int[])",
+            "SELECT * FROM t WHERE id IN ($1::int + 1, $2::int + 1)",
+            "SELECT * FROM t WHERE id IN ($1::numeric(4, 2), $2::numeric(4, 2))",
+            "SELECT * FROM t WHERE id IN ($1::double precision, $2::double precision)",
             "SELECT * FROM t WHERE (a, b) IN (($1, $2), ($3, $4))",
             // Not in order, or used twice.
             "SELECT * FROM t WHERE id IN ($2, $1)",
             "SELECT * FROM t WHERE id IN ($1, $2) OR other = $2",
             // `=` binds less tightly than IN.
             "SELECT * FROM t WHERE flag = id IN ($1, $2)",
+            "SELECT * FROM t WHERE flag = lower(name) IN ($1, $2)",
+            "SELECT * FROM t WHERE flag = (id) IN ($1, $2)",
+            "SELECT * FROM t WHERE a + b IN ($1, $2)",
+            "SELECT * FROM t WHERE a + (b) IN ($1, $2)",
+            "SELECT * FROM t WHERE a = ANY (b) IN ($1, $2)",
+            "SELECT * FROM t WHERE count(*) FILTER (WHERE a) IN ($1, $2)",
+            "SELECT * FROM t WHERE id::numeric(4, 2) IN ($1, $2)",
+            "SELECT * FROM t WHERE ids[1] IN ($1, $2)",
             "SELECT id IN ($1, $2) FROM t",
-            "SELECT * FROM t WHERE lower(name) IN ($1, $2)",
+            "SELECT lower(name) IN ($1, $2) FROM t",
+            // A row.
+            "SELECT * FROM t WHERE (a, b) IN ($1, $2)",
+            "SELECT * FROM t WHERE (f(a), b) IN ($1, $2)",
+            "SELECT * FROM t WHERE ) IN ($1, $2)",
             // Text, not SQL.
             "SELECT 'id IN ($1, $2)' FROM t WHERE id = $1",
         ] {
@@ -364,9 +488,82 @@ mod tests {
         }
         // Types that differ, or one pgcat has no array type for.
         let query = "SELECT * FROM t WHERE id IN ($1, $2)";
-        assert_eq!(rewritten(query, &[23, 20]), None);
+        assert_eq!(rewritten(query, &[23, 701]), None);
         assert_eq!(rewritten(query, &[23]), None);
         assert_eq!(rewritten(query, &[16400, 16400]), None);
+    }
+
+    #[test]
+    fn a_list_is_compared_to_more_than_a_column() {
+        for (query, rewritten) in [
+            ("lower(t.name) IN ($1, $2)", "lower(t.name) = ANY($1)"),
+            (
+                "coalesce(a, f(b, c)) IN ($1, $2)",
+                "coalesce(a, f(b, c)) = ANY($1)",
+            ),
+            (
+                "pg_catalog.abs(a) NOT IN ($1, $2)",
+                "pg_catalog.abs(a) <> ALL($1)",
+            ),
+            ("(a + b) IN ($1, $2)", "(a + b) = ANY($1)"),
+            (
+                "(data ->> 'k')::int IN ($1, $2)",
+                "(data ->> 'k')::int = ANY($1)",
+            ),
+            ("(f(a, b)) IN ($1, $2)", "(f(a, b)) = ANY($1)"),
+            (
+                "t.id::text::varchar IN ($1, $2)",
+                "t.id::text::varchar = ANY($1)",
+            ),
+            ("NOT (id) IN ($1, $2)", "NOT (id) = ANY($1)"),
+        ] {
+            let select = |condition| format!("SELECT * FROM t WHERE {condition}");
+            let (sql, _, _) = normalize(&select(query), &[]).expect(query);
+            assert_eq!(sql, select(rewritten));
+        }
+    }
+
+    #[test]
+    fn a_cast_of_every_value_is_the_array_s() {
+        let query = "SELECT * FROM t WHERE id IN ($1::bigint, $2 :: bigint, $3::bigint) AND a = $4";
+        assert_eq!(
+            rewritten(query, &[]),
+            Some((
+                "SELECT * FROM t WHERE id = ANY($1::bigint[]) AND a = $2".to_string(),
+                vec![0, 0]
+            ))
+        );
+        assert_eq!(rewritten(query, &[20, 20, 20, 25]).unwrap().1, [1016, 25]);
+    }
+
+    #[test]
+    fn integers_are_of_the_widest_declared() {
+        let query = "SELECT * FROM t WHERE a = $1 AND id IN ($2, $3, $4)";
+        let (_, types, lists) = normalize(query, &[21, 21, 20, 23]).unwrap();
+        assert_eq!(types, [21, 1016]);
+        assert_eq!(lists.expand(&types), [21, 20, 20, 20]);
+        assert_eq!(rewritten(query, &[0, 21, 23, 21]).unwrap().1, [0, 1007]);
+        assert_eq!(rewritten(query, &[0, 21, 21, 21]).unwrap().1, [0, 1005]);
+
+        // Binary values keep their sign in the bytes they get.
+        let values = params(&[
+            (1, Some(&[0, 9])),
+            (1, Some(&[0xff, 0xfe])),
+            (1, Some(&[0, 0, 0, 0, 0, 0, 0, 5])),
+            (1, Some(&[0x7f, 0xff, 0xff, 0xff])),
+        ]);
+        let packed = lists.pack(&values, &types).unwrap();
+        assert_eq!(packed.value(0), Some(&[0, 9][..]));
+        let array = [
+            &[0, 0, 0, 8][..],
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe],
+            &[0, 0, 0, 8],
+            &[0, 0, 0, 0, 0, 0, 0, 5],
+            &[0, 0, 0, 8],
+            &[0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff],
+        ]
+        .concat();
+        assert_eq!(packed.value(1).unwrap()[20..], array);
     }
 
     #[test]
@@ -426,6 +623,10 @@ mod tests {
         assert_eq!(lists.pack(&two, &[]).unwrap_err(), WRONG_COUNT);
         let mixed = params(&[(0, value), (1, value), (0, value)]);
         assert_eq!(lists.pack(&mixed, &[1007, 0]).unwrap_err(), WRONG_FORMAT);
+        // A NULL is of either format.
+        let null = params(&[(0, None), (1, Some(&[0, 0, 0, 7])), (0, value)]);
+        let packed = lists.pack(&null, &[1007, 0]).unwrap();
+        assert_eq!((packed.format(0), packed.len()), (1, 2));
     }
 
     #[test]

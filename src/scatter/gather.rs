@@ -117,13 +117,6 @@ impl Gather {
         self
     }
 
-    /// Whether the client has all it gets of the shards' replies: no shard
-    /// is left to ask. Only rows that append end before the last shard.
-    pub fn done(&self) -> bool {
-        let appends = !self.writes() && self.columns.is_empty() && self.local.is_none();
-        self.failed || appends && self.rows >= self.limit
-    }
-
     /// Whether the shards write: their rows of an INSERT or a COPY.
     pub fn writes(&self) -> bool {
         self.written.is_some()
@@ -517,7 +510,6 @@ mod tests {
             let mut gather = Gather::new(insert(), &[], false).unwrap().fetching(fetch);
             let mut reply = BytesMut::new();
             for shard in shards {
-                assert!(!gather.done());
                 reply.put(gather.reply(&shard.concat()).unwrap());
             }
             reply.put(gather.end());
@@ -544,7 +536,7 @@ mod tests {
         let mut gather = Gather::new(insert(), &[], false).unwrap();
         gather.reply(&shards[1].concat()).unwrap();
         gather.reply(&failure("23505").concat()).unwrap();
-        assert!(gather.failed() && gather.done());
+        assert!(gather.failed());
         assert!(gather.end().is_empty());
     }
 
@@ -579,13 +571,12 @@ mod tests {
             for shard in shards {
                 reply.put(gather.reply(&shard.concat()).unwrap());
             }
-            (gather.done(), reply, gather.end())
+            (reply, gather.end())
         };
         let rows = [shard(&["1", "2"]), shard(&["3", "4"])];
 
         // Suspended at the Execute's limit, complete at the statement's.
-        let (done, sent, end) = reply(ALL, 2, &rows[..1]);
-        assert!(done);
+        let (sent, end) = reply(ALL, 2, &rows[..1]);
         assert_eq!(split_messages(&sent).unwrap().len(), 3);
         assert_eq!(end, PORTAL_SUSPENDED);
         let (.., end) = reply(Plan::Append { limit: 3 }, 4, &rows);
@@ -600,8 +591,7 @@ mod tests {
         // The one row of aggregates is the last, which a limit of 1 can't tell.
         let counts = [shard(&["1"]), shard(&["3"])];
         for (fetch, complete) in [(1, false), (2, true)] {
-            let (done, sent, end) = reply(combine([Aggregate::Sum]), fetch, &counts);
-            assert!(!done);
+            let (sent, end) = reply(combine([Aggregate::Sum]), fetch, &counts);
             assert_eq!(split_messages(&sent).unwrap().len(), 1);
             assert_eq!(end.ends_with(b"SELECT 1\0"), complete);
             assert_eq!(end.ends_with(PORTAL_SUSPENDED), !complete);
@@ -802,25 +792,6 @@ mod tests {
     }
 
     #[test]
-    fn no_shard_is_left_to_ask_after_the_limit_or_an_error() {
-        let rows = shard(&[INT8_OID], &["1", "2"]).concat();
-        for (plan, done) in [
-            (Plan::Append { limit: 2 }, true),
-            (Plan::Append { limit: 3 }, false),
-            (Plan::Append { limit: u64::MAX }, false),
-            // Every shard has a value to combine.
-            (combine([Aggregate::Sum]), false),
-        ] {
-            let mut gather = Gather::new(plan, &[], true).unwrap();
-            assert!(!gather.done());
-            gather.reply(&rows).unwrap();
-            assert_eq!(gather.done(), done);
-            gather.reply(&failure("XX000").concat()).unwrap();
-            assert!(gather.done());
-        }
-    }
-
-    #[test]
     fn datafusion_merges_no_replies() {
         assert!(Gather::new(Plan::DataFusion, &[], true).is_none());
     }
@@ -847,7 +818,7 @@ mod tests {
                 reply.put(gather.reply(&shard).unwrap());
             }
         }
-        assert!(reply.is_empty() && !gather.done());
+        assert!(reply.is_empty());
         assert!(gather.ask().await.is_empty());
         while let Some(rows) = gather.rows().await {
             reply.put(rows);
@@ -868,7 +839,7 @@ mod tests {
                 reply.put(gather.reply(&rows).unwrap());
             }
             assert_eq!(said(&reply), [format!("E {code}")]);
-            assert!(gather.done() && gather.ask().await.is_empty());
+            assert!(gather.failed() && gather.ask().await.is_empty());
             assert!(gather.rows().await.is_none() && gather.end().is_empty());
         }
     }
