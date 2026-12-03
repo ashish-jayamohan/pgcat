@@ -1,0 +1,4 @@
+[[users]]
+name = "sharding_user"
+database = "bench"
+password = "sharding_user"

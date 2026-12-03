@@ -3,42 +3,64 @@
 //! are asked for the rows of their tables that the plan reads, and
 //! DataFusion runs the plan on them, in pgcat.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 use std::mem;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
+use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, StringArray, StringBuilder,
+    Array, ArrayRef, ArrowNativeTypeOp, AsArray, Decimal128Array, Decimal256Array, Float32Array,
+    Float64Array, RecordBatch, RecordBatchOptions, StringArray, StringBuilder,
 };
-use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
+use datafusion::arrow::compute::{cast, cast_with_options, CastOptions, SortOptions};
 use datafusion::arrow::datatypes::{
-    DataType, Date32Type, Field, Float32Type, Float64Type, Schema as Columns, SchemaRef, TimeUnit,
-    TimestampMicrosecondType,
+    i256, DataType, Date32Type, Field, Float32Type, Float64Type, Schema as Columns, SchemaRef,
+    Time64MicrosecondType, TimeUnit, TimestampMicrosecondType,
 };
 use datafusion::catalog::{MemorySchemaProvider, Session, TableProvider};
-use datafusion::common::tree_node::TreeNode;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_datafusion_err, plan_err, DFSchema, ScalarValue, TableReference};
-use datafusion::config::Dialect;
+use datafusion::config::{ConfigOptions, Dialect};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    FairSpillPool, MemoryConsumer, MemoryReservation, TrackConsumersPool,
+};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::execution::{SendableRecordBatchStream, SpillFile, TaskContext};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, TableProviderFilterPushDown,
-    TableType,
+    AggregateUDF, ColumnarValue, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableProviderFilterPushDown,
+    TableType, Volatility,
 };
-use datafusion::physical_plan::{execute_stream, ExecutionPlan};
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
+use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
+use datafusion::physical_plan::spill::SpillManager;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    execute_stream, DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 use datafusion::sql::unparser::Unparser;
 use futures::StreamExt;
 use parking_lot::Mutex;
 
+use super::avg::{read_as_numbers, Avg, Round};
+use super::checked;
+use super::zone::{arrow_zone, local_times, whole_minutes, zoned_text};
 use crate::codec::{
     convert, float_text, BOOL_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NAME_OID,
     NUMERIC_OID, TEXT_OID, UUID_OID, VARCHAR_OID,
@@ -52,6 +74,7 @@ use crate::schema::Schema;
 const DATE_OID: i32 = 1082;
 const TIMESTAMP_OID: i32 = 1114;
 const TIMESTAMPTZ_OID: i32 = 1184;
+const TIME_OID: i32 = 1083;
 
 /// What Postgres counts from 2000 in binary, and DataFusion from 1970: the
 /// days of a date, and the microseconds of a time.
@@ -73,6 +96,8 @@ pub struct Local {
     schema: Arc<Schema>,
     shards: usize,
     context: SessionContext,
+    /// The session's TimeZone, as Arrow reads it. `None` if it can't.
+    zone: Option<String>,
     /// Its tables whose columns a shard is still to say. `None` until one
     /// is asked.
     tables: Option<VecDeque<TableReference>>,
@@ -83,13 +108,22 @@ pub struct Local {
     /// order they reply.
     asked: VecDeque<String>,
     /// The rows of the reply being read, since the last batch: how many,
-    /// and their values in text, column by column.
+    /// how many bytes of text they took, and their values column by column.
     rows: usize,
+    buffered: usize,
     values: Vec<StringBuilder>,
     /// The memory the shards' rows take, out of what DataFusion may use,
     /// and how much of it the rows in batches do.
     memory: MemoryReservation,
+    memory_limit: usize,
+    disk_limit: u64,
     kept: usize,
+    /// When set, `SpillableJoin` rewrites equijoins from `HashJoinExec` to
+    /// `SortMergeJoinExec`. Left off while inputs fit in memory so fast
+    /// in-memory hash joins pay no sort overhead.
+    spill_joins: Arc<AtomicBool>,
+    /// Whether any result batch has already been returned to the client.
+    sent_rows: bool,
     /// Its answer, once every read has its rows.
     answer: Option<SendableRecordBatchStream>,
     /// What the client gets ahead of the answer's next rows.
@@ -98,17 +132,17 @@ pub struct Local {
     failure: Option<String>,
     /// How a client binds it, if it's a prepared statement.
     bound: Option<Bound>,
+    /// The columns of its answer, as a shard describes the statement:
+    /// Postgres says what DataFusion's answer has to be read as.
+    columns: Vec<FieldDescription>,
 }
 
-/// A prepared statement as a client binds it, and as a shard describes it:
-/// Postgres says what DataFusion's answer to it has to be read as.
+/// A prepared statement as a client binds it, and as a shard describes it.
 struct Bound {
     /// The values of its parameters, and the formats of its answer's.
     params: BindParams,
     /// The types of its parameters.
     types: Vec<i32>,
-    /// The columns of its answer.
-    columns: Vec<FieldDescription>,
     /// The most rows of its answer that the client fetches, if not all.
     fetch: Option<usize>,
 }
@@ -118,70 +152,151 @@ struct Bound {
 type Reads = Arc<Mutex<BTreeMap<String, Read>>>;
 
 /// Some rows of some columns of a table.
-#[derive(Debug)]
 struct Read {
     /// Whether each shard has rows of its own for it.
     sharded: bool,
     columns: SchemaRef,
     /// Whether the shards were asked for it.
     asked: bool,
-    /// The rows they replied with so far.
+    /// The rows they replied with so far, while kept in memory.
     rows: Vec<RecordBatch>,
+    /// Temporary files written once the buffered rows outgrow memory.
+    spilled: Vec<Arc<dyn SpillFile>>,
+    manager: Option<SpillManager>,
+}
+
+impl fmt::Debug for Read {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Read")
+            .field("sharded", &self.sharded)
+            .field("asked", &self.asked)
+            .field("rows", &self.rows.len())
+            .field("spilled", &self.spilled.len())
+            .finish()
+    }
 }
 
 impl Local {
     /// A `sql` statement for the tables of `schema` on this many `shards`.
-    /// It fails if it takes more than `memory` bytes.
-    pub fn new(sql: &str, schema: Arc<Schema>, shards: usize, memory: usize) -> Option<Local> {
-        let config = SessionConfig::new()
-            // One at a time, as the shards are read.
-            .with_target_partitions(1)
+    /// It keeps at most `memory` bytes in RAM, spilling to up to `disk` bytes
+    /// of temporary files when `disk > 0`, and fails if it needs more.
+    pub fn new(
+        sql: &str,
+        schema: Arc<Schema>,
+        shards: usize,
+        memory: usize,
+        disk: u64,
+    ) -> Option<Local> {
+        let spilling = disk > 0;
+        let mut config = SessionConfig::new()
             .with_default_catalog_and_schema(CATALOG, NO_SCHEMA)
-            // A sort keeps no memory aside for what it writes to disk.
-            .with_sort_spill_reservation_bytes(0)
+            // One partition at a time: avoids inter-partition memory races when spilling.
+            .with_target_partitions(1)
             // As in Postgres, 1.5 is a numeric.
             .set_bool("datafusion.sql_parser.parse_float_as_decimal", true);
-        // Out of memory, it fails: nothing is written to disk instead.
-        let no_disk = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+        config = if spilling {
+            let merge_reserve = if memory >= 131_072 {
+                (memory / 32).min(4 << 20)
+            } else {
+                0
+            };
+            let batch_size = (memory / 16_384).clamp(16, 8192);
+            config
+                .with_batch_size(batch_size)
+                .with_sort_spill_reservation_bytes(merge_reserve)
+        } else {
+            config.with_sort_spill_reservation_bytes(0)
+        };
+        let disk_manager = if spilling {
+            DiskManagerBuilder::default()
+                .with_mode(DiskManagerMode::OsTmpDirectory)
+                .with_max_temp_directory_size(disk)
+        } else {
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled)
+        };
+        let pool = Arc::new(TrackConsumersPool::new(
+            FairSpillPool::new(memory),
+            NonZeroUsize::new(5).unwrap(),
+        ));
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(memory, 1.0)
-            .with_disk_manager_builder(no_disk)
+            .with_memory_pool(pool)
+            .with_disk_manager_builder(disk_manager)
             .build_arc()
             .ok()?;
+        let spill_joins = Arc::new(AtomicBool::new(false));
+        let context = if spilling {
+            // Rewrite equijoins to SortMergeJoin before EnforceSorting when
+            // `spill_joins` is set, so joins spill under target_partitions = 1
+            // while in-memory joins keep HashJoinExec.
+            let mut rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> =
+                vec![Arc::new(SpillableJoin(Arc::clone(&spill_joins)))];
+            rules.extend(PhysicalOptimizer::new().rules);
+            let state = SessionStateBuilder::new()
+                .with_config(config)
+                .with_runtime_env(runtime.clone())
+                .with_default_features()
+                .with_physical_optimizer_rules(rules)
+                .build();
+            SessionContext::new_with_state(state)
+        } else {
+            SessionContext::new_with_config_rt(config, runtime.clone())
+        };
+        context.register_udaf(AggregateUDF::from(Avg::new()));
+        context.register_udf(ScalarUDF::from(Round::new()));
 
         Some(Local {
             sql: sql.into(),
             schema,
             shards,
+            zone: Some("UTC".into()),
             memory: MemoryConsumer::new("the shards' rows").register(&runtime.memory_pool),
+            memory_limit: memory,
+            disk_limit: disk,
             kept: 0,
-            context: SessionContext::new_with_config_rt(config, runtime),
+            spill_joins,
+            sent_rows: false,
+            context,
             tables: None,
             plan: None,
             reads: Reads::default(),
             asked: VecDeque::new(),
             rows: 0,
+            buffered: 0,
             values: vec![],
             answer: None,
             description: BytesMut::new(),
             failure: None,
             bound: None,
+            columns: vec![],
         })
+    }
+
+    /// The statement in a session of this TimeZone: UTC if none is said.
+    pub fn in_zone(mut self, time_zone: Option<&str>) -> Local {
+        self.zone = time_zone.map_or(Some("UTC".into()), arrow_zone);
+        let zone = self.zone.as_ref().and_then(|zone| zone.parse().ok());
+        let state = self.context.state_ref();
+        state.write().config_mut().options_mut().execution.time_zone = zone;
+        self
     }
 
     /// The statement as a prepared one, bound with `params`, of whose
     /// answer the client's Execute fetches `rows` at most: all, if none. A
-    /// shard is to describe it, by its ParameterDescription and its
-    /// RowDescription, before `ask`: a client has the description of its
-    /// rows from a shard, not from this.
+    /// client has the description of its rows from the shard that
+    /// describes it, not from this.
     pub fn bind(mut self, params: BindParams, rows: i32) -> Local {
         self.bound = Some(Bound {
             params,
             types: vec![],
-            columns: vec![],
             fetch: usize::try_from(rows).ok().filter(|rows| *rows > 0),
         });
         self
+    }
+
+    /// The session's zone, as Arrow reads it. A statement fails before any
+    /// is read in a zone it can't.
+    fn zone(&self) -> &str {
+        self.zone.as_deref().unwrap_or("UTC")
     }
 
     /// Whether it's a prepared statement that a client bound.
@@ -220,9 +335,32 @@ impl Local {
         let plan = match &self.plan {
             Some(plan) => plan,
             None => {
-                let statement = state.sql_to_statement(&self.sql, &Dialect::PostgreSQL)?;
-                let plan = state.statement_to_plan(statement).await?;
+                if self.zone.is_none() {
+                    return plan_err!("pgcat doesn't read the session's TimeZone");
+                }
+                let mut statement = state.sql_to_statement(&self.sql, &Dialect::PostgreSQL)?;
+                refuse_unconstrained_numeric_casts(&statement)?;
+                strip_c_collation(&mut statement);
+                checked::refuse_char(&statement)?;
+                rewrite_outer_using(&mut statement);
+                let plan = match state.statement_to_plan(statement.clone()).await {
+                    // Two columns of one name, which only DataFusion minds.
+                    Err(error) if error.to_string().contains("unique expression names") => {
+                        state
+                            .statement_to_plan(checked::named_apart(statement))
+                            .await?
+                    }
+                    plan => plan?,
+                };
+                let plan = checked::literals(plan)?;
                 let mut plan = plan.with_param_values(self.params()?)?;
+                plan = read_as_numbers(plan)?;
+                plan = round_int_casts(plan)?;
+                plan = guard_unconstrained_numeric(plan)?;
+                plan = checked::arithmetic(plan)?;
+                plan = guard_numeric_arithmetic(plan)?;
+                plan = guard_intervals_and_numeric_scale(plan)?;
+                plan = local_times(plan, state.config_options())?;
                 if let Some(rows) = self.bound.as_ref().and_then(|bound| bound.fetch) {
                     plan = LogicalPlanBuilder::from(plan)
                         .limit(0, Some(rows))?
@@ -236,6 +374,18 @@ impl Local {
                 self.plan.insert(state.optimize(&plan)?)
             }
         };
+        // Before DataFusion runs, spill any leftover in-memory batches once
+        // spilling has started so operators get the full memory budget, and
+        // switch equijoins to SortMergeJoin so they can spill too.
+        if self.asked.is_empty() && self.disk_limit > 0 {
+            let mut reads = self.reads.lock();
+            if reads.values().any(|read| !read.spilled.is_empty()) {
+                spill_buffered(self.context.runtime_env(), &mut reads)?;
+                self.kept = 0;
+                self.memory.try_resize(0)?;
+                self.spill_joins.store(true, Ordering::Relaxed);
+            }
+        }
         // Planning how it runs finds the reads it makes (`Remote::scan`).
         let planner = state.query_planner();
         let plan = planner.create_physical_plan(plan, &state).await?;
@@ -254,10 +404,12 @@ impl Local {
         self.asked.extend(asked.iter().map(|(_, sql)| sql.clone()));
         // With the rows of every read, the plan is the answer's.
         if asked.is_empty() {
-            // A client that bound it has its description from a shard.
+            // A client that bound it has its description from the shard.
             if self.bound.is_none() {
-                self.description = description(&plan.schema())?;
+                let fields = self.columns.clone();
+                self.description = BytesMut::from(&RowDescription { fields });
             }
+            tracing::debug!("datafusion execute");
             self.answer = Some(execute_stream(plan, self.context.task_ctx())?);
         }
         Ok(asked)
@@ -284,9 +436,7 @@ impl Local {
                 let columns = RowDescription::try_from(message).map_err(unreadable)?;
                 // Before its tables are asked for, the columns are its own.
                 let Some(tables) = &mut self.tables else {
-                    if let Some(bound) = &mut self.bound {
-                        bound.columns = columns.fields;
-                    }
+                    self.columns = columns.fields;
                     return Ok(());
                 };
                 // The rows of a read have the columns that were asked for.
@@ -294,8 +444,14 @@ impl Local {
                     return Ok(());
                 };
                 let column = |column: &FieldDescription| {
-                    let of = column_type(column.type_oid, column.type_modifier);
-                    Field::new(&column.name, of, true)
+                    let of = column_type(column.type_oid, column.type_modifier, self.zone());
+                    if of == DataType::Null && column.type_oid == NUMERIC_OID {
+                        Field::new(&column.name, DataType::Utf8, true).with_metadata(HashMap::from(
+                            [(UNCONSTRAINED_NUMERIC.into(), String::new())],
+                        ))
+                    } else {
+                        Field::new(&column.name, of, true)
+                    }
                 };
                 let columns: Vec<_> = columns.fields.iter().map(column).collect();
                 let schema = table.schema().unwrap_or_default();
@@ -314,7 +470,14 @@ impl Local {
                 self.context.register_table(table, Arc::new(remote))?;
             }
             b'D' => {
+                if self.disk_limit > 0 && self.rows > 0 {
+                    let batch_bytes = (self.memory_limit / 32).clamp(4096, 1 << 20);
+                    if self.buffered + message.len() > batch_bytes {
+                        self.batch()?;
+                    }
+                }
                 self.memory.try_grow(message.len())?;
+                self.buffered += message.len();
                 let row = DataRow::try_from(message).map_err(unreadable)?;
                 self.values
                     .resize_with(row.values.len(), StringBuilder::new);
@@ -341,9 +504,12 @@ impl Local {
     fn batch(&mut self) -> Result<()> {
         let rows = mem::take(&mut self.rows);
         let values = mem::take(&mut self.values);
+        self.buffered = 0;
         let mut reads = self.reads.lock();
-        let read = self.asked.front().and_then(|sql| reads.get_mut(sql));
-        let Some(read) = read.filter(|_| rows > 0) else {
+        let Some(sql) = self.asked.front().filter(|_| rows > 0) else {
+            return Ok(());
+        };
+        let Some(columns_schema) = reads.get(sql).map(|r| r.columns.clone()) else {
             return Ok(());
         };
 
@@ -354,18 +520,33 @@ impl Local {
         };
         let columns = values
             .into_iter()
-            .zip(read.columns.fields())
+            .zip(columns_schema.fields())
             .map(|(mut text, column)| {
-                cast_with_options(&text.finish(), column.data_type(), &strict)
+                let mut text = text.finish();
+                if let DataType::Timestamp(_, Some(_)) = column.data_type() {
+                    text = text.iter().map(|text| text.map(whole_minutes)).collect();
+                }
+                cast_with_options(&text, column.data_type(), &strict)
             });
         let columns = columns.collect::<Result<Vec<_>, _>>()?;
         // Rows with no columns are still as many rows.
         let rows = RecordBatchOptions::new().with_row_count(Some(rows));
-        let batch = RecordBatch::try_new_with_options(read.columns.clone(), columns, &rows)?;
-        // They take the memory of their batch now, not of a shard's reply.
-        self.kept += batch.get_array_memory_size();
-        self.memory.try_resize(self.kept)?;
-        read.rows.push(batch);
+        let batch = RecordBatch::try_new_with_options(columns_schema, columns, &rows)?;
+        let size = batch.get_array_memory_size();
+
+        // Keep at most a quarter of the memory budget in buffered shard rows
+        // when spilling is enabled, leaving the rest for DataFusion operators.
+        if self.disk_limit > 0 && self.kept + size > self.memory_limit / 4 {
+            reads.get_mut(sql).unwrap().rows.push(batch);
+            spill_buffered(self.context.runtime_env(), &mut reads)?;
+            self.kept = 0;
+            self.memory.try_resize(0)?;
+        } else {
+            // They take the memory of their batch now, not of a shard's reply.
+            self.kept += size;
+            self.memory.try_resize(self.kept)?;
+            reads.get_mut(sql).unwrap().rows.push(batch);
+        }
         Ok(())
     }
 
@@ -379,9 +560,34 @@ impl Local {
             return Ok(None);
         };
         let mut reply = mem::take(&mut self.description);
-        let Some(batch) = answer.next().await.transpose().map_err(failure)? else {
-            self.answer = None;
-            return Ok(Some((reply, 0)));
+        let batch = match answer.next().await.transpose() {
+            Ok(Some(batch)) => {
+                self.sent_rows = true;
+                batch
+            }
+            Ok(None) => {
+                self.answer = None;
+                return Ok(Some((reply, 0)));
+            }
+            Err(error)
+                if !self.sent_rows
+                    && self.disk_limit > 0
+                    && !is_disk_limit(&error)
+                    && matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
+                    && !self.spill_joins.swap(true, Ordering::Relaxed) =>
+            {
+                // The first batch failed with OOM before any row went to the
+                // client: drop the hash-join plan, spill buffered shard rows,
+                // and retry once with SortMergeJoin enabled.
+                self.answer = None;
+                let Some(batch) = self.retry_spilling().await.map_err(failure)? else {
+                    self.answer = None;
+                    return Ok(Some((reply, 0)));
+                };
+                self.sent_rows = true;
+                batch
+            }
+            Err(error) => return Err(failure(error)),
         };
 
         let columns = self.columns(&batch).map_err(failure)?;
@@ -392,6 +598,27 @@ impl Local {
             }));
         }
         Ok(Some((reply, batch.num_rows() as u64)))
+    }
+
+    async fn retry_spilling(&mut self) -> Result<Option<RecordBatch>> {
+        {
+            let mut reads = self.reads.lock();
+            spill_buffered(self.context.runtime_env(), &mut reads)?;
+        }
+        self.kept = 0;
+        self.memory.try_resize(0)?;
+        let Some(logical) = &self.plan else {
+            return Ok(None);
+        };
+        let state = self.context.state();
+        let physical = state
+            .query_planner()
+            .create_physical_plan(logical, &state)
+            .await?;
+        let mut stream = execute_stream(physical, self.context.task_ctx())?;
+        let batch = stream.next().await.transpose()?;
+        self.answer = Some(stream);
+        Ok(batch)
     }
 
     /// The values of a prepared statement's parameters, each of the type a
@@ -405,7 +632,7 @@ impl Local {
         }
         let value = |(index, &type_oid): (usize, &i32)| {
             let unread = || plan_datafusion_err!("parameter ${} isn't read", index + 1);
-            let of = match column_type(type_oid, -1) {
+            let of = match column_type(type_oid, -1, self.zone()) {
                 DataType::Null if type_oid != NUMERIC_OID => return Err(unread()),
                 of => of,
             };
@@ -444,17 +671,17 @@ impl Local {
     }
 
     /// The columns of some rows of the answer, each value as the client
-    /// reads it: for a prepared statement, of the type a shard says the
-    /// column is of, in the format its Bind asks for.
+    /// reads it: of the type a shard says the column is of, in the format
+    /// a prepared statement's Bind asks for, or in text.
     fn columns(&self, batch: &RecordBatch) -> Result<Vec<Vec<Option<Bytes>>>> {
-        let Some(bound) = &self.bound else {
-            let columns = batch.columns().iter();
-            return columns.map(|column| written(column, TEXT_OID, 0)).collect();
-        };
-        if bound.columns.len() != batch.num_columns() {
-            return plan_err!("the statement has {} columns", bound.columns.len());
+        if self.columns.len() != batch.num_columns() {
+            return plan_err!("the statement has {} columns", self.columns.len());
         }
-        let formats = column_formats(bound.params.result_formats(), batch.num_columns());
+        let formats = self
+            .bound
+            .as_ref()
+            .map(|bound| bound.params.result_formats());
+        let formats = column_formats(formats.unwrap_or_default(), batch.num_columns());
         if let Some(format) = formats.iter().find(|format| !matches!(format, 0 | 1)) {
             return plan_err!("unsupported format code: {format}");
         }
@@ -462,12 +689,14 @@ impl Local {
             safe: false,
             ..Default::default()
         };
-        let columns = batch.columns().iter().zip(&bound.columns).zip(formats);
+        let columns = batch.columns().iter().zip(&self.columns).zip(formats);
         let columns = columns.map(|((column, said), format)| {
-            let column = match column_type(said.type_oid, said.type_modifier) {
-                // Any number is a numeric.
+            let column = match column_type(said.type_oid, said.type_modifier, self.zone()) {
+                // Any number, or an avg's text, is a numeric.
                 DataType::Null
-                    if said.type_oid == NUMERIC_OID && column.data_type().is_numeric() =>
+                    if said.type_oid == NUMERIC_OID
+                        && (column.data_type().is_numeric()
+                            || column.data_type() == &DataType::Utf8) =>
                 {
                     column.clone()
                 }
@@ -601,10 +830,1197 @@ impl TableProvider for Remote {
             columns: columns.clone(),
             asked: false,
             rows: vec![],
+            spilled: vec![],
+            manager: None,
         });
+        if !read.spilled.is_empty() {
+            return Ok(Arc::new(SpillScanExec::new(
+                columns,
+                read.manager.clone().unwrap(),
+                read.spilled.clone(),
+            )));
+        }
         let rows = std::slice::from_ref(&read.rows);
         Ok(MemorySourceConfig::try_new_exec(rows, columns, None)?)
     }
+}
+
+/// Writes every buffered batch of `reads` into temporary spill files.
+fn spill_buffered(
+    env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    reads: &mut BTreeMap<String, Read>,
+) -> Result<()> {
+    for read in reads.values_mut() {
+        if read.rows.is_empty() {
+            continue;
+        }
+        let manager = read.manager.get_or_insert_with(|| {
+            let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+            SpillManager::new(Arc::clone(&env), metrics, read.columns.clone())
+        });
+        let to_spill = mem::take(&mut read.rows);
+        if let Some(file) = manager.spill_record_batch_and_finish(&to_spill, "shards_rows")? {
+            tracing::debug!("datafusion spill: {:?}", file.path());
+            read.spilled.push(file);
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites equijoins from `HashJoinExec` to `SortMergeJoinExec` when enabled
+/// so they can spill to disk under single-partition execution.
+#[derive(Debug)]
+struct SpillableJoin(Arc<AtomicBool>);
+
+impl PhysicalOptimizerRule for SpillableJoin {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !self.0.load(Ordering::Relaxed) {
+            return Ok(plan);
+        }
+        plan.transform_up(|node| {
+            let Some(join) = (&*node as &dyn std::any::Any).downcast_ref::<HashJoinExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            if join.null_aware || join.projection.is_some() {
+                return Ok(Transformed::no(node));
+            }
+            let Ok(smj) = SortMergeJoinExec::try_new(
+                Arc::clone(join.left()),
+                Arc::clone(join.right()),
+                join.on().to_vec(),
+                join.filter().cloned(),
+                *join.join_type(),
+                vec![SortOptions::default(); join.on().len()],
+                join.null_equality(),
+            ) else {
+                return Ok(Transformed::no(node));
+            };
+            Ok(Transformed::yes(Arc::new(smj)))
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str {
+        "spillable_join"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// Streams a read's spilled batches back from temporary files.
+struct SpillScanExec {
+    schema: SchemaRef,
+    manager: SpillManager,
+    files: Vec<Arc<dyn SpillFile>>,
+    properties: Arc<PlanProperties>,
+}
+
+impl fmt::Debug for SpillScanExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpillScanExec")
+            .field("files", &self.files.len())
+            .finish()
+    }
+}
+
+impl SpillScanExec {
+    fn new(schema: SchemaRef, manager: SpillManager, files: Vec<Arc<dyn SpillFile>>) -> Self {
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        )
+        .with_scheduling_type(SchedulingType::Cooperative);
+        Self {
+            schema,
+            manager,
+            files,
+            properties: Arc::new(properties),
+        }
+    }
+}
+
+impl DisplayAs for SpillScanExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SpillScanExec")
+    }
+}
+
+impl ExecutionPlan for SpillScanExec {
+    fn name(&self) -> &'static str {
+        "SpillScanExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let manager = self.manager.clone();
+        let files = self.files.clone();
+        let stream = futures::stream::iter(files).flat_map(move |file| {
+            match manager.read_spill_as_stream_unbuffered(file, None) {
+                Ok(stream) => stream.boxed(),
+                Err(error) => futures::stream::once(async move { Err(error) }).boxed(),
+            }
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            stream,
+        )))
+    }
+}
+
+/// Refuses unconstrained `::numeric` / `CAST(x AS NUMERIC)` casts, which
+/// DataFusion maps to `Decimal128(38, 10)` (fixed scale 10) instead of
+/// preserving PostgreSQL's input scale.
+fn refuse_unconstrained_numeric_casts(
+    statement: &datafusion::sql::parser::Statement,
+) -> Result<()> {
+    use datafusion::sql::sqlparser::ast::{visit_expressions, DataType, ExactNumberInfo, Expr};
+    use std::ops::ControlFlow;
+
+    let datafusion::sql::parser::Statement::Statement(stmt) = statement else {
+        return Ok(());
+    };
+    let found = visit_expressions(stmt.as_ref(), |expr| {
+        let data_type = match expr {
+            Expr::Cast { data_type, .. } => Some(data_type),
+            Expr::TypedString(ts) => Some(&ts.data_type),
+            _ => None,
+        };
+        if matches!(
+            data_type,
+            Some(
+                DataType::Numeric(ExactNumberInfo::None) | DataType::Decimal(ExactNumberInfo::None)
+            )
+        ) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    if found.is_break() {
+        return plan_err!("unconstrained numeric cast is not supported across shards");
+    }
+    Ok(())
+}
+
+/// DataFusion compares text byte-by-byte (UTF-8 / `"C"` order) already, but its
+/// planner rejects `COLLATE` nodes. Strip explicit `"C"` / `"POSIX"` collations
+/// so statements that fall back to DataFusion (e.g. parameterized LIMIT/OFFSET)
+/// still succeed, while leaving other collations to fail with 0A000.
+fn strip_c_collation(statement: &mut datafusion::sql::parser::Statement) {
+    use datafusion::sql::sqlparser::ast::{visit_expressions_mut, Expr, Value};
+    use std::ops::ControlFlow;
+
+    let datafusion::sql::parser::Statement::Statement(stmt) = statement else {
+        return;
+    };
+    let _ = visit_expressions_mut(stmt.as_mut(), |expr| {
+        if let Expr::Collate {
+            expr: inner,
+            collation,
+        } = expr
+        {
+            let parts: Vec<&str> = collation
+                .0
+                .iter()
+                .filter_map(|p| p.as_ident().map(|id| id.value.as_str()))
+                .collect();
+            if matches!(
+                parts.as_slice(),
+                ["C" | "POSIX"] | ["pg_catalog", "C" | "POSIX"]
+            ) {
+                let uncollated = mem::replace(inner.as_mut(), Expr::Value(Value::Null.into()));
+                *expr = uncollated;
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// Rewrites `RIGHT JOIN ... USING (c)` and `FULL JOIN ... USING (c)` into
+/// explicit `ON l.c = r.c` joins and replaces unqualified references to `c` with
+/// `r.c` (RIGHT) or `COALESCE(l.c, r.c)` (FULL). DataFusion's planner otherwise
+/// projects only the left side's column for outer `USING` joins.
+fn rewrite_outer_using(statement: &mut datafusion::sql::parser::Statement) {
+    use datafusion::sql::sqlparser::ast as sqla;
+
+    let datafusion::sql::parser::Statement::Statement(stmt) = statement else {
+        return;
+    };
+    if let sqla::Statement::Query(query) = stmt.as_mut() {
+        rewrite_query_outer_using(query);
+    }
+}
+
+fn rewrite_query_outer_using(query: &mut datafusion::sql::sqlparser::ast::Query) {
+    use datafusion::sql::sqlparser::ast as sqla;
+
+    if let Some(with) = &mut query.with {
+        for cte in &mut with.cte_tables {
+            rewrite_query_outer_using(&mut cte.query);
+        }
+    }
+    match query.body.as_mut() {
+        sqla::SetExpr::Select(select) => {
+            rewrite_select_outer_using(select, query.order_by.as_mut());
+        }
+        sqla::SetExpr::Query(inner) => rewrite_query_outer_using(inner),
+        sqla::SetExpr::SetOperation { left, right, .. } => {
+            for side in [left.as_mut(), right.as_mut()] {
+                match side {
+                    sqla::SetExpr::Select(select) => rewrite_select_outer_using(select, None),
+                    sqla::SetExpr::Query(inner) => rewrite_query_outer_using(inner),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_select_outer_using(
+    select: &mut datafusion::sql::sqlparser::ast::Select,
+    order_by: Option<&mut datafusion::sql::sqlparser::ast::OrderBy>,
+) {
+    use datafusion::sql::sqlparser::ast as sqla;
+    use std::ops::ControlFlow;
+
+    let factor_alias = |factor: &sqla::TableFactor| -> Option<sqla::Ident> {
+        match factor {
+            sqla::TableFactor::Table { name, alias, .. } => {
+                if let Some(a) = alias {
+                    Some(a.name.clone())
+                } else {
+                    name.0.last().and_then(|p| p.as_ident()).cloned()
+                }
+            }
+            sqla::TableFactor::Derived { alias: Some(a), .. } => Some(a.name.clone()),
+            _ => None,
+        }
+    };
+
+    for twj in &mut select.from {
+        if let sqla::TableFactor::Derived { subquery, .. } = &mut twj.relation {
+            rewrite_query_outer_using(subquery);
+        }
+        for join in &mut twj.joins {
+            if let sqla::TableFactor::Derived { subquery, .. } = &mut join.relation {
+                rewrite_query_outer_using(subquery);
+            }
+        }
+    }
+
+    if select
+        .projection
+        .iter()
+        .any(|item| matches!(item, sqla::SelectItem::Wildcard(_)))
+    {
+        return;
+    }
+
+    let mut replaced: BTreeMap<String, sqla::Expr> = BTreeMap::new();
+    for twj in &mut select.from {
+        let left_alias = factor_alias(&twj.relation);
+        for join in &mut twj.joins {
+            let right_alias = factor_alias(&join.relation);
+            let (is_full, constraint) = match &mut join.join_operator {
+                sqla::JoinOperator::RightOuter(c) | sqla::JoinOperator::Right(c) => (false, c),
+                sqla::JoinOperator::FullOuter(c) => (true, c),
+                _ => continue,
+            };
+            let sqla::JoinConstraint::Using(cols) = constraint else {
+                continue;
+            };
+            let (Some(l_alias), Some(r_alias)) = (&left_alias, &right_alias) else {
+                continue;
+            };
+            let idents: Option<Vec<sqla::Ident>> = cols
+                .iter()
+                .map(|name| {
+                    (name.0.len() == 1)
+                        .then(|| name.0[0].as_ident().cloned())
+                        .flatten()
+                })
+                .collect();
+            let Some(idents) = idents.filter(|v| !v.is_empty()) else {
+                continue;
+            };
+
+            let mut on_expr: Option<sqla::Expr> = None;
+            for col in idents {
+                let key = col.value.to_ascii_lowercase();
+                let l_expr = replaced.get(&key).cloned().unwrap_or_else(|| {
+                    sqla::Expr::CompoundIdentifier(vec![l_alias.clone(), col.clone()])
+                });
+                let r_expr = sqla::Expr::CompoundIdentifier(vec![r_alias.clone(), col.clone()]);
+                let eq = sqla::Expr::BinaryOp {
+                    left: Box::new(l_expr.clone()),
+                    op: sqla::BinaryOperator::Eq,
+                    right: Box::new(r_expr.clone()),
+                };
+                on_expr = Some(match on_expr {
+                    Some(prev) => sqla::Expr::BinaryOp {
+                        left: Box::new(prev),
+                        op: sqla::BinaryOperator::And,
+                        right: Box::new(eq),
+                    },
+                    None => eq,
+                });
+                let merged = if is_full {
+                    sqla::Expr::Function(sqla::Function {
+                        name: sqla::ObjectName(vec![sqla::ObjectNamePart::Identifier(
+                            sqla::Ident::new("coalesce"),
+                        )]),
+                        uses_odbc_syntax: false,
+                        parameters: sqla::FunctionArguments::None,
+                        args: sqla::FunctionArguments::List(sqla::FunctionArgumentList {
+                            duplicate_treatment: None,
+                            args: vec![
+                                sqla::FunctionArg::Unnamed(sqla::FunctionArgExpr::Expr(l_expr)),
+                                sqla::FunctionArg::Unnamed(sqla::FunctionArgExpr::Expr(r_expr)),
+                            ],
+                            clauses: vec![],
+                        }),
+                        filter: None,
+                        null_treatment: None,
+                        over: None,
+                        within_group: vec![],
+                    })
+                } else {
+                    r_expr
+                };
+                replaced.insert(key, merged);
+            }
+            if let Some(on) = on_expr {
+                *constraint = sqla::JoinConstraint::On(on);
+            }
+        }
+    }
+
+    if replaced.is_empty() {
+        return;
+    }
+
+    let replace_expr = |expr: &mut sqla::Expr| {
+        let _ = sqla::visit_expressions_mut(expr, |e| {
+            if let sqla::Expr::Identifier(id) = e {
+                if let Some(rep) = replaced.get(&id.value.to_ascii_lowercase()) {
+                    *e = rep.clone();
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    };
+
+    for item in &mut select.projection {
+        match item {
+            sqla::SelectItem::UnnamedExpr(expr) => {
+                if let sqla::Expr::Identifier(id) = expr {
+                    if let Some(rep) = replaced.get(&id.value.to_ascii_lowercase()) {
+                        let alias = id.clone();
+                        *item = sqla::SelectItem::ExprWithAlias {
+                            expr: rep.clone(),
+                            alias,
+                        };
+                        continue;
+                    }
+                }
+                replace_expr(expr);
+            }
+            sqla::SelectItem::ExprWithAlias { expr, .. } => replace_expr(expr),
+            _ => {}
+        }
+    }
+    if let Some(sel) = &mut select.selection {
+        replace_expr(sel);
+    }
+    if let sqla::GroupByExpr::Expressions(exprs, _) = &mut select.group_by {
+        for expr in exprs {
+            replace_expr(expr);
+        }
+    }
+    if let Some(having) = &mut select.having {
+        replace_expr(having);
+    }
+    if let Some(ob) = order_by {
+        if let sqla::OrderByKind::Expressions(exprs) = &mut ob.kind {
+            for oe in exprs {
+                replace_expr(&mut oe.expr);
+            }
+        }
+    }
+}
+
+/// Rewrites `CAST(x AS int2|int4|int8)` so decimals round half-away-from-zero
+/// and floats round half-to-even (`rint`), matching PostgreSQL instead of
+/// Arrow's default truncation toward zero.
+fn round_int_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let round_dec = Arc::new(ScalarUDF::from(PgRoundDecimal::new()));
+    let rint = Arc::new(ScalarUDF::from(PgRint::new()));
+
+    plan.transform_up(|node| {
+        let is_projection = matches!(node, LogicalPlan::Projection(_));
+        let schema: DFSchema = match node.inputs().as_slice() {
+            [only] => (**only.schema()).clone(),
+            _ => (**node.schema()).clone(),
+        };
+        let mut changed = false;
+        let mapped = node.map_expressions(|expr| {
+            let orig_name = (is_projection && !matches!(expr, Expr::Alias(_)))
+                .then(|| expr.schema_name().to_string());
+            let mut expr_changed = false;
+            let out = expr.transform_up(|e| match e {
+                Expr::Cast(mut cast)
+                    if matches!(
+                        cast.field.data_type(),
+                        DataType::Int16 | DataType::Int32 | DataType::Int64
+                    ) =>
+                {
+                    match cast.expr.get_type(&schema) {
+                        Ok(DataType::Decimal128(_, s) | DataType::Decimal256(_, s)) if s > 0 => {
+                            cast.expr = Box::new(round_dec.call(vec![*cast.expr]));
+                            expr_changed = true;
+                            Ok(Transformed::yes(Expr::Cast(cast)))
+                        }
+                        Ok(DataType::Float32 | DataType::Float64) => {
+                            cast.expr = Box::new(rint.call(vec![*cast.expr]));
+                            expr_changed = true;
+                            Ok(Transformed::yes(Expr::Cast(cast)))
+                        }
+                        _ => Ok(Transformed::no(Expr::Cast(cast))),
+                    }
+                }
+                Expr::TryCast(mut cast)
+                    if matches!(
+                        cast.field.data_type(),
+                        DataType::Int16 | DataType::Int32 | DataType::Int64
+                    ) =>
+                {
+                    match cast.expr.get_type(&schema) {
+                        Ok(DataType::Decimal128(_, s) | DataType::Decimal256(_, s)) if s > 0 => {
+                            cast.expr = Box::new(round_dec.call(vec![*cast.expr]));
+                            expr_changed = true;
+                            Ok(Transformed::yes(Expr::TryCast(cast)))
+                        }
+                        Ok(DataType::Float32 | DataType::Float64) => {
+                            cast.expr = Box::new(rint.call(vec![*cast.expr]));
+                            expr_changed = true;
+                            Ok(Transformed::yes(Expr::TryCast(cast)))
+                        }
+                        _ => Ok(Transformed::no(Expr::TryCast(cast))),
+                    }
+                }
+                other => Ok(Transformed::no(other)),
+            })?;
+            if expr_changed {
+                changed = true;
+                let expr = match orig_name {
+                    Some(name) => out.data.alias(name),
+                    None => out.data,
+                };
+                Ok(Transformed::yes(expr))
+            } else {
+                Ok(out)
+            }
+        })?;
+        if changed {
+            Ok(Transformed::yes(mapped.data))
+        } else {
+            Ok(Transformed::no(mapped.data))
+        }
+    })
+    .data()
+}
+
+/// Rounds `Decimal128`/`Decimal256` half-away-from-zero to scale 0.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PgRoundDecimal {
+    signature: Signature,
+}
+
+impl PgRoundDecimal {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for PgRoundDecimal {
+    fn name(&self) -> &str {
+        "pg_round_decimal"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        match arg_types.first() {
+            Some(DataType::Decimal128(p, s)) if *s > 0 => Ok(DataType::Decimal128((*p).max(1), 0)),
+            Some(DataType::Decimal256(p, s)) if *s > 0 => Ok(DataType::Decimal256((*p).max(1), 0)),
+            Some(other) => Ok(other.clone()),
+            None => plan_err!("pg_round_decimal requires 1 argument"),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        match array.data_type() {
+            DataType::Decimal128(p, s) if *s > 0 => {
+                let scale = 10_i128.pow(*s as u32);
+                let half = scale / 2;
+                let dec = array.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
+                let out: Decimal128Array = dec
+                    .iter()
+                    .map(|opt| {
+                        opt.map(|v| {
+                            let q = v / scale;
+                            let r = v % scale;
+                            if r >= half {
+                                q + 1
+                            } else if r <= -half {
+                                q - 1
+                            } else {
+                                q
+                            }
+                        })
+                    })
+                    .collect();
+                let out = out.with_precision_and_scale((*p).max(1), 0)?;
+                Ok(ColumnarValue::Array(Arc::new(out)))
+            }
+            DataType::Decimal256(p, s) if *s > 0 => {
+                let scale = i256::from_i128(10)
+                    .pow_checked(*s as u32)
+                    .map_err(|e| plan_datafusion_err!("{e}"))?;
+                let half = scale / i256::from_i128(2);
+                let one = i256::ONE;
+                let neg_half = half.wrapping_neg();
+                let dec = array.as_primitive::<datafusion::arrow::datatypes::Decimal256Type>();
+                let out: Decimal256Array = dec
+                    .iter()
+                    .map(|opt| {
+                        opt.map(|v| {
+                            let q = v / scale;
+                            let r = v % scale;
+                            if r >= half {
+                                q + one
+                            } else if r <= neg_half {
+                                q - one
+                            } else {
+                                q
+                            }
+                        })
+                    })
+                    .collect();
+                let out = out.with_precision_and_scale((*p).max(1), 0)?;
+                Ok(ColumnarValue::Array(Arc::new(out)))
+            }
+            _ => Ok(ColumnarValue::Array(array)),
+        }
+    }
+}
+
+/// Rounds `Float32`/`Float64` half-to-even (`rint`), matching PostgreSQL's
+/// float-to-integer cast semantics.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct PgRint {
+    signature: Signature,
+}
+
+impl PgRint {
+    pub(super) fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for PgRint {
+    fn name(&self) -> &str {
+        "pg_rint"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        arg_types
+            .first()
+            .cloned()
+            .ok_or_else(|| plan_datafusion_err!("pg_rint requires 1 argument"))
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        match array.data_type() {
+            DataType::Float32 => {
+                let f = array.as_primitive::<Float32Type>();
+                let out: Float32Array = f.iter().map(|v| v.map(f32::round_ties_even)).collect();
+                Ok(ColumnarValue::Array(Arc::new(out)))
+            }
+            DataType::Float64 => {
+                let f = array.as_primitive::<Float64Type>();
+                let out: Float64Array = f.iter().map(|v| v.map(f64::round_ties_even)).collect();
+                Ok(ColumnarValue::Array(Arc::new(out)))
+            }
+            _ => Ok(ColumnarValue::Array(array)),
+        }
+    }
+}
+
+/// Metadata key marking an unconstrained Postgres `numeric` column carried as
+/// exact text (`Utf8`).
+const UNCONSTRAINED_NUMERIC: &str = "pgcat.numeric";
+
+fn is_unconstrained_numeric(field: &Field) -> bool {
+    field.metadata().contains_key(UNCONSTRAINED_NUMERIC)
+}
+
+/// Canonical decimal string for Postgres `numeric` text equality: strips
+/// leading/trailing zeros and normalizes `-0` to `0`, preserving specials.
+fn canonical_numeric(text: &str) -> String {
+    let text = text.trim();
+    if matches!(text, "NaN" | "Infinity" | "-Infinity") {
+        return text.into();
+    }
+    let (neg, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (int, frac) = rest.split_once('.').unwrap_or((rest, ""));
+    let int = int.trim_start_matches('0');
+    let frac = frac.trim_end_matches('0');
+    if int.is_empty() && frac.is_empty() {
+        return "0".into();
+    }
+    let int = if int.is_empty() { "0" } else { int };
+    let sign = if neg { "-" } else { "" };
+    if frac.is_empty() {
+        format!("{sign}{int}")
+    } else {
+        format!("{sign}{int}.{frac}")
+    }
+}
+
+/// Canonicalizes unconstrained `numeric` text for exact `count(DISTINCT ...)`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PgNumericKey {
+    signature: Signature,
+}
+
+impl PgNumericKey {
+    fn new() -> Self {
+        Self {
+            signature: Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for PgNumericKey {
+    fn name(&self) -> &str {
+        "pg_numeric_key"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        let out: StringArray = array
+            .as_string::<i32>()
+            .iter()
+            .map(|v| v.map(canonical_numeric))
+            .collect();
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
+/// Ensures unconstrained `numeric` columns (stored as exact `Utf8` text) are
+/// only used where text semantics match Postgres exactly: pass-through
+/// projection, `IS [NOT] NULL`, `count(col)`, and `count(DISTINCT col)` (via
+/// `pg_numeric_key`). Any comparison, sort, group, join key, distinct, union,
+/// or arithmetic on them is refused.
+fn guard_unconstrained_numeric(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let key_udf = Arc::new(ScalarUDF::from(PgNumericKey::new()));
+    plan.transform_up_with_subqueries(|plan| {
+        let inputs: Vec<_> = plan
+            .inputs()
+            .into_iter()
+            .map(|i| Arc::clone(i.schema()))
+            .collect();
+        let is_num = |expr: &Expr| match expr {
+            Expr::Column(column) => inputs.iter().any(|schema| {
+                schema
+                    .qualified_field_from_column(column)
+                    .is_ok_and(|(_, field)| is_unconstrained_numeric(field))
+            }),
+            Expr::ScalarSubquery(sub) => sub
+                .subquery
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| is_unconstrained_numeric(f)),
+            Expr::InSubquery(in_sub) => in_sub
+                .subquery
+                .subquery
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| is_unconstrained_numeric(f)),
+            _ => false,
+        };
+        let has_num = |expr: &Expr| expr.exists(|e| Ok(is_num(e))).unwrap_or(false);
+
+        if let LogicalPlan::Distinct(_) | LogicalPlan::Union(_) = &plan {
+            if inputs
+                .iter()
+                .flat_map(|s| s.fields().iter())
+                .any(|f| is_unconstrained_numeric(f))
+            {
+                return refuse_unconstrained_numeric();
+            }
+        }
+
+        if let LogicalPlan::Aggregate(mut agg) = plan {
+            if agg.group_expr.iter().any(&has_num) {
+                return refuse_unconstrained_numeric();
+            }
+            let mut changed = false;
+            for expr in &mut agg.aggr_expr {
+                if !has_num(expr) {
+                    continue;
+                }
+                if let Some(new_expr) = rewrite_numeric_count(expr, &is_num, &has_num, &key_udf)? {
+                    *expr = new_expr;
+                    changed = true;
+                }
+            }
+            let plan = LogicalPlan::Aggregate(agg);
+            return Ok(if changed {
+                Transformed::yes(plan)
+            } else {
+                Transformed::no(plan)
+            });
+        }
+
+        let projected = matches!(plan, LogicalPlan::Projection(_));
+        let filtered = matches!(plan, LogicalPlan::Filter(_));
+        plan.map_expressions(|expr| {
+            if !has_num(&expr) {
+                return Ok(Transformed::no(expr));
+            }
+            let inner = match &expr {
+                Expr::Alias(alias) => alias.expr.as_ref(),
+                other => other,
+            };
+            if projected && is_num(inner) {
+                return Ok(Transformed::no(expr));
+            }
+            if (projected || filtered) && is_numeric_null_pred(inner, &is_num, &has_num) {
+                return Ok(Transformed::no(expr));
+            }
+            refuse_unconstrained_numeric()
+        })
+    })
+    .data()
+}
+
+fn refuse_unconstrained_numeric<T>() -> Result<T> {
+    plan_err!("unconstrained numeric column can't be used in this expression")
+}
+
+fn rewrite_numeric_count(
+    expr: &Expr,
+    is_num: &impl Fn(&Expr) -> bool,
+    has_num: &impl Fn(&Expr) -> bool,
+    key_udf: &Arc<ScalarUDF>,
+) -> Result<Option<Expr>> {
+    let (alias_info, inner) = match expr {
+        Expr::Alias(a) => (
+            Some((a.relation.clone(), a.name.clone(), a.metadata.clone())),
+            a.expr.as_ref(),
+        ),
+        other => (None, other),
+    };
+    let Expr::AggregateFunction(af) = inner else {
+        return plan_err!("unconstrained numeric column can't be used in this expression");
+    };
+    if af.func.name() != "count"
+        || af.params.args.len() != 1
+        || !is_num(&af.params.args[0])
+        || !af.params.order_by.is_empty()
+    {
+        return plan_err!("unconstrained numeric column can't be used in this expression");
+    }
+    if let Some(filter) = &af.params.filter {
+        if has_num(filter) && !is_numeric_null_pred(filter, is_num, has_num) {
+            return plan_err!("unconstrained numeric column can't be used in this expression");
+        }
+    }
+    if !af.params.distinct {
+        return Ok(None);
+    }
+    let mut new_af = af.clone();
+    new_af.params.args[0] = key_udf.call(vec![af.params.args[0].clone()]);
+    let rewritten = Expr::AggregateFunction(new_af);
+    let out = match alias_info {
+        Some((relation, name, meta)) => {
+            rewritten.alias_qualified_with_metadata(relation, name, meta)
+        }
+        None => rewritten.alias(expr.schema_name().to_string()),
+    };
+    Ok(Some(out))
+}
+
+fn is_numeric_null_pred(
+    expr: &Expr,
+    is_num: &impl Fn(&Expr) -> bool,
+    has_num: &impl Fn(&Expr) -> bool,
+) -> bool {
+    if !has_num(expr) {
+        return true;
+    }
+    match expr {
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => is_num(inner),
+        Expr::Not(inner) => is_numeric_null_pred(inner, is_num, has_num),
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => {
+            is_numeric_null_pred(&b.left, is_num, has_num)
+                && is_numeric_null_pred(&b.right, is_num, has_num)
+        }
+        _ => false,
+    }
+}
+
+/// Refuses numeric division (DataFusion truncates scale instead of following
+/// Postgres's division scale rules) and arithmetic mixing floating-point with
+/// decimal/numeric operands (where DataFusion's coercion differs from Postgres).
+fn guard_numeric_arithmetic(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let is_dec = |t: &DataType| matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..));
+    let is_flt = |t: &DataType| matches!(t, DataType::Float32 | DataType::Float64);
+    plan.transform_up_with_subqueries(|plan| {
+        let schema = match plan.inputs().as_slice() {
+            [input] => Arc::clone(input.schema()),
+            _ => Arc::clone(plan.schema()),
+        };
+        plan.map_expressions(|expr| {
+            expr.transform_down(|expr| {
+                if let Expr::BinaryExpr(b) = &expr {
+                    let lt = b.left.get_type(&schema).ok();
+                    let rt = b.right.get_type(&schema).ok();
+                    if let (Some(lt), Some(rt)) = (lt.as_ref(), rt.as_ref()) {
+                        if b.op == Operator::Divide && (is_dec(lt) || is_dec(rt)) {
+                            return plan_err!(
+                                "numeric division is not supported across shards"
+                            );
+                        }
+                        if matches!(
+                            b.op,
+                            Operator::Plus
+                                | Operator::Minus
+                                | Operator::Multiply
+                                | Operator::Divide
+                                | Operator::Modulo
+                        ) && ((is_flt(lt) && is_dec(rt)) || (is_dec(lt) && is_flt(rt)))
+                        {
+                            return plan_err!(
+                                "mixing float and numeric in arithmetic is not supported across shards"
+                            );
+                        }
+                    }
+                }
+                if let Expr::ScalarFunction(sf) = &expr {
+                    let name = sf.func.name();
+                    if (name.eq_ignore_ascii_case("round") || name.eq_ignore_ascii_case("trunc"))
+                        && sf.args.len() == 2
+                        && sf.args[0].get_type(&schema).is_ok_and(|t| is_dec(&t))
+                        && !is_const_expr(&sf.args[1])
+                    {
+                        return plan_err!(
+                            "{name}() on numeric with a non-constant scale is not supported across shards"
+                        );
+                    }
+                    if matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "power" | "pow" | "sqrt" | "exp" | "ln" | "log" | "log10" | "log2"
+                    ) && sf
+                        .args
+                        .iter()
+                        .any(|a| a.get_type(&schema).is_ok_and(|t| is_dec(&t)))
+                    {
+                        return plan_err!("{name}() on numeric is not supported across shards");
+                    }
+                    if name.eq_ignore_ascii_case("coalesce")
+                        && has_mixed_decimal_scales(&sf.args, &schema)
+                    {
+                        return plan_err!(
+                            "COALESCE mixing numeric scales is not supported across shards"
+                        );
+                    }
+                }
+                if let Expr::Case(case) = &expr {
+                    let branches: Vec<Expr> = case
+                        .when_then_expr
+                        .iter()
+                        .map(|(_, then)| (**then).clone())
+                        .chain(case.else_expr.iter().map(|e| (**e).clone()))
+                        .collect();
+                    if has_mixed_decimal_scales(&branches, &schema) {
+                        return plan_err!(
+                            "CASE mixing numeric scales is not supported across shards"
+                        );
+                    }
+                }
+                Ok(Transformed::no(expr))
+            })
+        })
+    })
+    .data()
+}
+
+fn has_mixed_decimal_scales(exprs: &[Expr], schema: &DFSchema) -> bool {
+    let mut seen_dec_scale: Option<i8> = None;
+    let mut has_non_dec = false;
+    for e in exprs {
+        match e.get_type(schema).ok() {
+            Some(DataType::Null) | None => {}
+            Some(DataType::Decimal128(_, s) | DataType::Decimal256(_, s)) => {
+                if let Some(prev) = seen_dec_scale {
+                    if prev != s {
+                        return true;
+                    }
+                } else {
+                    seen_dec_scale = Some(s);
+                }
+            }
+            Some(_) => has_non_dec = true,
+        }
+    }
+    seen_dec_scale.is_some() && has_non_dec
+}
+
+fn is_const_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(..) => true,
+        Expr::Negative(inner) => is_const_expr(inner),
+        Expr::Alias(a) => is_const_expr(&a.expr),
+        Expr::Cast(c) => is_const_expr(&c.expr),
+        _ => false,
+    }
+}
+
+/// Refuses interval comparisons/ordering/text-casts/outputs (Arrow compares
+/// intervals field-by-field and formats them differently from Postgres) and
+/// numeric scale mismatches (`trunc`/`round`/`ceil`/`floor` on scaled numeric,
+/// `least`/`greatest` mixing scales, and `stddev`/`variance` on int or numeric).
+fn guard_intervals_and_numeric_scale(plan: LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion::logical_expr::WindowFunctionDefinition;
+
+    let is_interval = |t: &DataType| matches!(t, DataType::Interval(..) | DataType::Duration(..));
+    let is_str =
+        |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    let is_dec_scaled = |t: &DataType| {
+        matches!(
+            t,
+            DataType::Decimal128(_, s) | DataType::Decimal256(_, s) if *s > 0
+        )
+    };
+    let is_int_or_dec = |t: &DataType| {
+        matches!(
+            t,
+            DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+        )
+    };
+    let is_stat_agg = |name: &str| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "stddev" | "stddev_samp" | "stddev_pop" | "variance" | "var" | "var_samp" | "var_pop"
+        )
+    };
+
+    if plan
+        .schema()
+        .fields()
+        .iter()
+        .any(|f| is_interval(f.data_type()))
+    {
+        return plan_err!("interval output is not supported across shards");
+    }
+
+    plan.transform_up_with_subqueries(|plan| {
+        let schema = match plan.inputs().as_slice() {
+            [input] => Arc::clone(input.schema()),
+            _ => Arc::clone(plan.schema()),
+        };
+        let has_interval = |e: &Expr| e.get_type(&schema).is_ok_and(|t| is_interval(&t));
+        match &plan {
+            LogicalPlan::Sort(s) if s.expr.iter().any(|e| has_interval(&e.expr)) => {
+                return plan_err!("interval ordering is not supported across shards");
+            }
+            LogicalPlan::Distinct(_)
+                if schema.fields().iter().any(|f| is_interval(f.data_type())) =>
+            {
+                return plan_err!("DISTINCT on interval is not supported across shards");
+            }
+            LogicalPlan::Aggregate(a) if a.group_expr.iter().any(&has_interval) => {
+                return plan_err!("GROUP BY on interval is not supported across shards");
+            }
+            LogicalPlan::Join(j)
+                if j.on.iter().any(|(l, r)| has_interval(l) || has_interval(r)) =>
+            {
+                return plan_err!("joining on interval is not supported across shards");
+            }
+            _ => {}
+        }
+        plan.map_expressions(|expr| {
+            expr.transform_down(|expr| {
+                match &expr {
+                    Expr::BinaryExpr(b)
+                        if matches!(
+                            b.op,
+                            Operator::Eq
+                                | Operator::NotEq
+                                | Operator::Lt
+                                | Operator::LtEq
+                                | Operator::Gt
+                                | Operator::GtEq
+                                | Operator::IsDistinctFrom
+                                | Operator::IsNotDistinctFrom
+                        ) && (has_interval(&b.left) || has_interval(&b.right)) =>
+                    {
+                        return plan_err!("interval comparison is not supported across shards");
+                    }
+                    Expr::Between(b)
+                        if has_interval(&b.expr)
+                            || has_interval(&b.low)
+                            || has_interval(&b.high) =>
+                    {
+                        return plan_err!("interval comparison is not supported across shards");
+                    }
+                    Expr::InList(in_list)
+                        if has_interval(&in_list.expr)
+                            || in_list.list.iter().any(&has_interval) =>
+                    {
+                        return plan_err!("interval comparison is not supported across shards");
+                    }
+                    Expr::Cast(c) if is_str(c.field.data_type()) && has_interval(&c.expr) => {
+                        return plan_err!(
+                            "casting interval to text is not supported across shards"
+                        );
+                    }
+                    Expr::TryCast(c) if is_str(c.field.data_type()) && has_interval(&c.expr) => {
+                        return plan_err!(
+                            "casting interval to text is not supported across shards"
+                        );
+                    }
+                    Expr::ScalarFunction(sf) => {
+                        let name = sf.func.name();
+                        if sf.args.len() == 1
+                            && matches!(
+                                name.to_ascii_lowercase().as_str(),
+                                "trunc" | "round" | "ceil" | "ceiling" | "floor"
+                            )
+                            && sf.args[0]
+                                .get_type(&schema)
+                                .is_ok_and(|t| is_dec_scaled(&t))
+                        {
+                            return plan_err!(
+                                "{name}() on scaled numeric is not supported across shards"
+                            );
+                        }
+                        if (name.eq_ignore_ascii_case("least")
+                            || name.eq_ignore_ascii_case("greatest"))
+                            && has_mixed_decimal_scales(&sf.args, &schema)
+                        {
+                            return plan_err!(
+                                "{name}() mixing numeric scales is not supported across shards"
+                            );
+                        }
+                    }
+                    Expr::AggregateFunction(agg) => {
+                        let name = agg.func.name();
+                        if (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
+                            && agg.params.args.iter().any(&has_interval)
+                        {
+                            return plan_err!(
+                                "{name}() on interval is not supported across shards"
+                            );
+                        }
+                        if is_stat_agg(name)
+                            && agg
+                                .params
+                                .args
+                                .iter()
+                                .any(|a| a.get_type(&schema).is_ok_and(|t| is_int_or_dec(&t)))
+                        {
+                            return plan_err!(
+                                "{name}() on integer or numeric is not supported across shards"
+                            );
+                        }
+                    }
+                    Expr::WindowFunction(win) => {
+                        if win.params.partition_by.iter().any(&has_interval)
+                            || win.params.order_by.iter().any(|e| has_interval(&e.expr))
+                        {
+                            return plan_err!(
+                                "windowing on interval is not supported across shards"
+                            );
+                        }
+                        if let WindowFunctionDefinition::AggregateUDF(f) = &win.fun {
+                            let name = f.name();
+                            if is_stat_agg(name)
+                                && win
+                                    .params
+                                    .args
+                                    .iter()
+                                    .any(|a| a.get_type(&schema).is_ok_and(|t| is_int_or_dec(&t)))
+                            {
+                                return plan_err!(
+                                    "{name}() on integer or numeric is not supported across shards"
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(Transformed::no(expr))
+            })
+        })
+    })
+    .data()
 }
 
 /// A name as an identifier a shard reads as it is.
@@ -638,7 +2054,7 @@ fn digits(numeric: &str) -> Option<(u8, i8)> {
 
 /// The type DataFusion reads a column of a Postgres type as, from its
 /// values in text. `Null` for a type it doesn't read.
-fn column_type(type_oid: i32, modifier: i32) -> DataType {
+fn column_type(type_oid: i32, modifier: i32, zone: &str) -> DataType {
     match type_oid {
         BOOL_OID => DataType::Boolean,
         INT2_OID => DataType::Int16,
@@ -649,7 +2065,8 @@ fn column_type(type_oid: i32, modifier: i32) -> DataType {
         TEXT_OID | VARCHAR_OID | NAME_OID | UUID_OID => DataType::Utf8,
         DATE_OID => DataType::Date32,
         TIMESTAMP_OID => DataType::Timestamp(TimeUnit::Microsecond, None),
-        TIMESTAMPTZ_OID => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        TIMESTAMPTZ_OID => DataType::Timestamp(TimeUnit::Microsecond, Some(zone.into())),
+        TIME_OID => DataType::Time64(TimeUnit::Microsecond),
         // The modifier of numeric(precision, scale) is both, and 4.
         NUMERIC_OID => {
             let (precision, scale) = ((modifier - 4) >> 16, (modifier - 4) & 0xffff);
@@ -661,48 +2078,6 @@ fn column_type(type_oid: i32, modifier: i32) -> DataType {
         }
         _ => DataType::Null,
     }
-}
-
-/// The Postgres type of a column of the answer. `None` if it has none.
-fn type_oid(of: &DataType) -> Option<i32> {
-    Some(match of {
-        DataType::Boolean => BOOL_OID,
-        DataType::Int8 | DataType::Int16 | DataType::UInt8 => INT2_OID,
-        DataType::Int32 | DataType::UInt16 => INT4_OID,
-        DataType::Int64 | DataType::UInt32 | DataType::UInt64 => INT8_OID,
-        DataType::Float32 => FLOAT4_OID,
-        DataType::Float64 => FLOAT8_OID,
-        DataType::Decimal128(..) | DataType::Decimal256(..) => NUMERIC_OID,
-        DataType::Null | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => TEXT_OID,
-        DataType::Date32 => DATE_OID,
-        DataType::Timestamp(_, None) => TIMESTAMP_OID,
-        DataType::Timestamp(_, Some(_)) => TIMESTAMPTZ_OID,
-        _ => return None,
-    })
-}
-
-/// The description of the answer's rows.
-fn description(columns: &Columns) -> Result<BytesMut> {
-    let field = |column: &Arc<Field>| {
-        let of = column.data_type();
-        let type_oid = type_oid(of).ok_or_else(|| {
-            plan_datafusion_err!(
-                "column {} is of type {of}, which Postgres has none for",
-                column.name()
-            )
-        })?;
-        Ok(FieldDescription {
-            name: column.name().clone(),
-            table_oid: 0,
-            column_id: 0,
-            type_oid,
-            type_size: -1,
-            type_modifier: -1,
-            format: 0,
-        })
-    };
-    let fields = columns.fields().iter().map(field).collect::<Result<_>>()?;
-    Ok(BytesMut::from(&RowDescription { fields }))
 }
 
 /// A column of the answer, as Postgres writes its values.
@@ -722,15 +2097,24 @@ fn text(column: &ArrayRef) -> Result<StringArray> {
             let values = column.as_primitive::<Float64Type>().iter();
             values.map(|value| value.map(float_text)).collect()
         }
-        // An instant is written as its time in UTC.
+        // An instant is written as its time in its zone, and that zone's offset.
         DataType::Timestamp(_, zone) => {
             let micros = DataType::Timestamp(TimeUnit::Microsecond, zone.clone());
             let micros = cast(column, &micros)?;
             let values = micros.as_primitive::<TimestampMicrosecondType>().iter();
-            let zone = if zone.is_some() { "+00" } else { "" };
-            values
-                .map(|value| value.and_then(timestamp_text).map(|text| text + zone))
-                .collect()
+            match zone {
+                Some(zone) => {
+                    let zone: Tz = zone.parse()?;
+                    let text = |micros| zoned_text(micros, &zone, timestamp_text);
+                    values.map(|value| value.and_then(text)).collect()
+                }
+                None => values.map(|value| value.and_then(timestamp_text)).collect(),
+            }
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            let values = column.as_primitive::<Time64MicrosecondType>().iter();
+            let text = |micros: i64| timestamp_text(micros).map(|text| text[11..].to_string());
+            values.map(|value| value.and_then(text)).collect()
         }
         _ => cast(column, &DataType::Utf8)?.as_string::<i32>().clone(),
     })
@@ -744,6 +2128,12 @@ fn written(column: &ArrayRef, type_oid: i32, format: i16) -> Result<Vec<Option<B
         (1, DataType::Date32) => {
             let days = column.as_primitive::<Date32Type>().iter();
             days.map(|days| Some(bytes(&days?.wrapping_sub(DAYS_TO_2000).to_be_bytes())))
+                .collect()
+        }
+        (1, DataType::Time64(TimeUnit::Microsecond)) => {
+            let micros = column.as_primitive::<Time64MicrosecondType>().iter();
+            micros
+                .map(|micros| Some(bytes(&micros?.to_be_bytes())))
                 .collect()
         }
         (1, DataType::Timestamp(_, zone)) => {
@@ -777,8 +2167,24 @@ fn unreadable<E>(_: E) -> DataFusionError {
     DataFusionError::Execution("a shard's reply is unreadable".into())
 }
 
+fn is_disk_limit(error: &DataFusionError) -> bool {
+    error.to_string().contains(
+        "The used disk space during the spilling process has exceeded the allowable limit",
+    )
+}
+
 /// Why the statement fails, as the client is told.
 fn failure(error: DataFusionError) -> String {
+    tracing::debug!("datafusion failure: {error}");
+    if is_disk_limit(&error) {
+        return with_sqlstate(
+            LIMIT_EXCEEDED,
+            "the statement takes more disk space in pgcat than scatter_disk_limit allows",
+        );
+    }
+    if let Some(why) = checked::failure(error.find_root()) {
+        return why;
+    }
     match error.find_root() {
         DataFusionError::ResourcesExhausted(_) => with_sqlstate(
             LIMIT_EXCEEDED,
@@ -804,13 +2210,17 @@ mod tests {
     /// A statement for three shards, each with rows of its own of `t`
     /// and with every row of `countries`.
     fn local(sql: &str, memory: usize) -> Local {
+        local_with_disk(sql, memory, 0)
+    }
+
+    fn local_with_disk(sql: &str, memory: usize, disk: u64) -> Local {
         let tables = [("public.t", true), ("public.countries", false)];
         let sharded = tables.map(|(table, sharded)| (table.to_string(), sharded));
         let schema = Schema {
             sharded: sharded.into(),
             ..Default::default()
         };
-        Local::new(sql, Arc::new(schema), 3, memory).unwrap()
+        Local::new(sql, Arc::new(schema), 3, memory, disk).unwrap()
     }
 
     /// What says the columns of a shard's rows: each column's name, type
@@ -828,6 +2238,13 @@ mod tests {
         BytesMut::from(&RowDescription {
             fields: columns.iter().map(field).collect(),
         })
+    }
+
+    /// The statement, as a shard describes it: of no parameters, with the
+    /// columns `answer`.
+    fn described(mut local: Local, answer: &[(&str, i32, i32)]) -> Local {
+        reply(&mut local, [parameter_description(&[]), columns(answer)]).unwrap();
+        local
     }
 
     /// A row of a shard: its values with a `|` between two, `NULL` for none.
@@ -883,7 +2300,8 @@ mod tests {
     #[tokio::test]
     async fn every_shard_is_asked_for_the_rows_the_statement_reads() {
         let sql = "SELECT code, count(*) AS n FROM t GROUP BY code ORDER BY code DESC";
-        let mut local = local(sql, MEMORY);
+        let said = [("code", TEXT_OID, -1), ("n", INT8_OID, -1)];
+        let mut local = described(local(sql, MEMORY), &said);
 
         // First, a shard says the columns of the table.
         let asked = local.ask().await;
@@ -913,7 +2331,8 @@ mod tests {
             WHERE t.id > 5 AND t.id <> 8 AND c.name LIKE 'F%' AND t.code IN ('fr', 'us') \
             AND upper(c.name) <> 'FIJI' AND t.code < 'z' AND c.name <> 'a\\b' \
             ORDER BY t.id";
-        let mut local = local(sql, MEMORY);
+        let said = [("id", INT8_OID, -1), ("name", TEXT_OID, -1)];
+        let mut local = described(local(sql, MEMORY), &said);
 
         let asked = local.ask().await;
         let tables = "SELECT * FROM \"countries\" LIMIT 0; SELECT * FROM \"t\" LIMIT 0";
@@ -958,7 +2377,7 @@ mod tests {
     #[tokio::test]
     async fn the_shards_are_asked_once_for_what_they_read_as_pgcat_does() {
         let sql = "SELECT id FROM t WHERE at < now() AND f4 = 0.1::real ORDER BY id";
-        let mut local = local(sql, MEMORY);
+        let mut local = described(local(sql, MEMORY), &[("id", INT8_OID, -1)]);
         local.ask().await;
         let t = [
             ("id", INT8_OID, -1),
@@ -996,7 +2415,7 @@ mod tests {
             ("ts", TIMESTAMP_OID, -1),
             ("tz", TIMESTAMPTZ_OID, -1),
         ];
-        let mut local = local("SELECT * FROM t ORDER BY small", MEMORY);
+        let mut local = described(local("SELECT * FROM t ORDER BY small", MEMORY), &kinds);
         local.ask().await;
         reply(&mut local, [columns(&kinds)]).unwrap();
         assert_eq!(local.ask().await.len(), 3);
@@ -1009,8 +2428,9 @@ mod tests {
         reply(&mut local, [row(none), row(one)]).unwrap();
         reply(&mut local, []).unwrap();
 
-        // An instant is written in UTC.
-        let types = "b:16|small:21|f4:700|f8:701|n:1700|u:25|d:1082|ts:1114|tz:1184";
+        // An instant is written in UTC. A uuid is read as text, and is a
+        // uuid, as Postgres says.
+        let types = "b:16|small:21|f4:700|f8:701|n:1700|u:2950|d:1082|ts:1114|tz:1184";
         let rows = [
             one.replace("04:34:56-08", "12:34:56+00"),
             two.replace("2000-01-01 00:00:00.5+02", "1999-12-31 22:00:00.5+00"),
@@ -1021,11 +2441,14 @@ mod tests {
 
         // A numeric has its digits in its type, or any number of them.
         assert_eq!(
-            column_type(NUMERIC_OID, numeric(38, 4)),
+            column_type(NUMERIC_OID, numeric(38, 4), "UTC"),
             DataType::Decimal128(38, 4)
         );
-        assert_eq!(column_type(NUMERIC_OID, numeric(39, 4)), DataType::Null);
-        assert_eq!(column_type(NUMERIC_OID, -1), DataType::Null);
+        assert_eq!(
+            column_type(NUMERIC_OID, numeric(39, 4), "UTC"),
+            DataType::Null
+        );
+        assert_eq!(column_type(NUMERIC_OID, -1, "UTC"), DataType::Null);
     }
 
     #[tokio::test]
@@ -1219,7 +2642,8 @@ mod tests {
             Some(Bytes::copy_from_slice(&4i32.to_be_bytes())),
             Some(Bytes::copy_from_slice(&micros.to_be_bytes())),
             binary(NUMERIC_OID, "12.75"),
-            binary(NUMERIC_OID, "2.5"),
+            // Postgres's avg of 1 and 4.
+            binary(NUMERIC_OID, "2.5000000000000000"),
             binary(INT4_OID, "2"),
         ]];
         assert_eq!(values(&mut local).await, Ok(rows));
@@ -1321,5 +2745,187 @@ mod tests {
         let local = bound(sql, &params, &[], &[TEXT_OID], &described, 1);
         let row = vec![Some(Bytes::from("300000")), Some(Bytes::from("fr"))];
         assert_eq!(answered(local).await, Ok(vec![row]));
+    }
+
+    #[tokio::test]
+    async fn spilling_sort_exceeds_memory_limit_and_respects_disk_limit() {
+        let sql = "SELECT id, code FROM t ORDER BY code, id";
+        let pad = "x".repeat(400);
+        // 3 shards * 800 rows * ~420 bytes ≈ 1 MiB, well above the 256 KiB limit.
+        let said = [("id", INT8_OID, -1), ("code", TEXT_OID, -1)];
+        let mut local = described(local_with_disk(sql, 256 << 10, 64 << 20), &said);
+        local.ask().await;
+        reply(&mut local, [columns(&T)]).unwrap();
+        let asked = local.ask().await;
+        for (i, _) in asked.iter().enumerate() {
+            let mut msgs = Vec::with_capacity(800);
+            for r in 0..800 {
+                let id = i * 800 + r;
+                let code = format!("{:04}_{pad}", (id * 7) % 997);
+                msgs.push(row(&format!("{id}|{code}")));
+            }
+            reply(&mut local, msgs).unwrap();
+        }
+        assert!(local.ask().await.is_empty());
+        let (_, rows) = answer(&mut local).await.unwrap();
+        assert_eq!(rows.len(), 2400);
+
+        // With a tiny disk limit, spilling fails cleanly with SQLSTATE 54000.
+        let mut capped = described(local_with_disk(sql, 256 << 10, 64 << 10), &said);
+        capped.ask().await;
+        reply(&mut capped, [columns(&T)]).unwrap();
+        let asked = capped.ask().await;
+        let mut err = None;
+        for (i, _) in asked.iter().enumerate() {
+            let mut msgs = Vec::with_capacity(800);
+            for r in 0..800 {
+                let id = i * 800 + r;
+                let code = format!("{:04}_{pad}", (id * 7) % 997);
+                msgs.push(row(&format!("{id}|{code}")));
+            }
+            if let Err(e) = reply(&mut capped, msgs) {
+                err = Some(e);
+                break;
+            }
+        }
+        let err = match err {
+            Some(e) => e,
+            None => {
+                capped.ask().await;
+                answer(&mut capped).await.unwrap_err()
+            }
+        };
+        assert!(
+            err.starts_with(&with_sqlstate(LIMIT_EXCEEDED, "")),
+            "expected 54000, got: {err}"
+        );
+        assert!(err.contains("scatter_disk_limit"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn spilling_join_exceeds_memory_limit() {
+        let sql = "SELECT a.id, b.id FROM t a JOIN t b ON a.code = b.code";
+        let pad = "x".repeat(200);
+        let said = [("id", INT8_OID, -1), ("id", INT8_OID, -1)];
+        let mut local = described(local_with_disk(sql, 512 << 10, 64 << 20), &said);
+        local.ask().await;
+        reply(&mut local, [columns(&T), columns(&T)]).unwrap();
+        let asked = local.ask().await;
+        for (i, _) in asked.iter().enumerate() {
+            let mut msgs = Vec::with_capacity(600);
+            for r in 0..600 {
+                let id = i * 600 + r;
+                let code = format!("k{:03}_{pad}", id % 100);
+                msgs.push(row(&format!("{id}|{code}")));
+            }
+            reply(&mut local, msgs).unwrap();
+        }
+        assert!(local.ask().await.is_empty());
+        let (_, rows) = answer(&mut local).await.unwrap();
+        assert!(!rows.is_empty());
+        assert!(local.spill_joins.load(Ordering::Relaxed));
+
+        // A join that fits in memory keeps HashJoinExec (spill_joins stays false).
+        let mut small = described(local_with_disk(sql, 4 << 20, 64 << 20), &said);
+        small.ask().await;
+        reply(&mut small, [columns(&T), columns(&T)]).unwrap();
+        let asked = small.ask().await;
+        for (i, _) in asked.iter().enumerate() {
+            let msgs: Vec<_> = (0..10)
+                .map(|r| row(&format!("{}|k{:02}", i * 10 + r, r % 5)))
+                .collect();
+            reply(&mut small, msgs).unwrap();
+        }
+        assert!(small.ask().await.is_empty());
+        let (_, rows) = answer(&mut small).await.unwrap();
+        assert!(!rows.is_empty());
+        assert!(!small.spill_joins.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn numeric_and_float_casts_to_int_round_like_postgres() {
+        // Numeric rounds half away from zero; float rounds half to even (rint).
+        let sql = "SELECT (v * 1)::int, (-v)::int, f::int FROM n ORDER BY id";
+        let cols = [
+            ("id", INT4_OID, -1),
+            ("v", NUMERIC_OID, numeric(10, 2)),
+            ("f", FLOAT8_OID, -1),
+        ];
+        let said = [("int4", INT4_OID, -1); 3];
+        let mut local = described(local_with_disk(sql, 4 << 20, 64 << 20), &said);
+        local.ask().await;
+        reply(&mut local, [columns(&cols)]).unwrap();
+        let asked = local.ask().await;
+        assert_eq!(asked.len(), 1);
+        reply(
+            &mut local,
+            [
+                row("1|2.50|2.5"),
+                row("2|3.50|3.5"),
+                row("3|-2.50|-2.5"),
+                row("4|1.40|-1.5"),
+                row("5|1.60|0.5"),
+            ],
+        )
+        .unwrap();
+        assert!(local.ask().await.is_empty());
+        let (_, rows) = answer(&mut local).await.unwrap();
+        assert_eq!(
+            rows,
+            vec!["3|-3|2", "4|-4|4", "-3|3|-2", "1|-1|-2", "2|-2|0"]
+        );
+    }
+
+    #[tokio::test]
+    async fn right_and_full_join_using_merges_join_column() {
+        let cols_a = [("id", INT4_OID, -1), ("tag", TEXT_OID, -1)];
+        let cols_b = [("id", INT4_OID, -1), ("tag", TEXT_OID, -1)];
+
+        // FULL JOIN USING (tag) must project COALESCE(a.tag, b.tag).
+        let sql = "SELECT tag, count(*) FROM a FULL JOIN b USING (tag) GROUP BY tag ORDER BY tag";
+        let said = [("tag", TEXT_OID, -1), ("count", INT8_OID, -1)];
+        let mut local = described(local_with_disk(sql, 4 << 20, 64 << 20), &said);
+        local.ask().await;
+        reply(&mut local, [columns(&cols_a), columns(&cols_b)]).unwrap();
+        let asked = local.ask().await;
+        assert_eq!(asked.len(), 2);
+        reply(&mut local, [row("left_only"), row("both")]).unwrap();
+        reply(&mut local, [row("both"), row("right_only")]).unwrap();
+        assert!(local.ask().await.is_empty());
+        let (_, rows) = answer(&mut local).await.unwrap();
+        assert_eq!(rows, vec!["both|1", "left_only|1", "right_only|1"]);
+
+        // RIGHT JOIN USING (tag) must project b.tag.
+        let sql = "SELECT tag FROM a RIGHT JOIN b USING (tag) ORDER BY tag";
+        let said = [("tag", TEXT_OID, -1)];
+        let mut local = described(local_with_disk(sql, 4 << 20, 64 << 20), &said);
+        local.ask().await;
+        reply(&mut local, [columns(&cols_a), columns(&cols_b)]).unwrap();
+        let asked = local.ask().await;
+        assert_eq!(asked.len(), 2);
+        reply(&mut local, [row("left_only"), row("both")]).unwrap();
+        reply(&mut local, [row("both"), row("right_only")]).unwrap();
+        assert!(local.ask().await.is_empty());
+        let (_, rows) = answer(&mut local).await.unwrap();
+        assert_eq!(rows, vec!["both", "right_only"]);
+    }
+
+    #[test]
+    fn canonical_numeric_normalizes_for_equality() {
+        for (input, want) in [
+            ("0", "0"),
+            ("-0.00", "0"),
+            ("0.0000", "0"),
+            ("1", "1"),
+            ("1.00", "1"),
+            ("001.0", "1"),
+            ("+1.2500", "1.25"),
+            ("-0.00000100", "-0.000001"),
+            ("NaN", "NaN"),
+            ("Infinity", "Infinity"),
+            ("-Infinity", "-Infinity"),
+        ] {
+            assert_eq!(canonical_numeric(input), want, "input={input}");
+        }
     }
 }

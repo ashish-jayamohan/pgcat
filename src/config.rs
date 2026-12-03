@@ -710,11 +710,18 @@ pub struct Pool {
     #[serde(default = "Pool::default_plugin_response_batch_bytes")]
     pub plugin_response_batch_bytes: usize,
 
-    /// The most bytes a statement for several shards may hold in pgcat: the
-    /// rows read from the shards and what's computed from them, or a row of
-    /// a COPY. A statement that needs more fails.
+    /// The most bytes a statement for several shards may hold in memory in
+    /// pgcat: the rows read from the shards and what's computed from them, or
+    /// a row of a COPY. Statements that run in pgcat spill to disk beyond this
+    /// limit when `scatter_disk_limit` allows it.
     #[serde(default = "Pool::default_scatter_memory_limit")]
     pub scatter_memory_limit: usize,
+
+    /// The most bytes of temporary files a statement running in pgcat may
+    /// write to disk when spilling past `scatter_memory_limit`. 0 disables
+    /// spilling to disk.
+    #[serde(default = "Pool::default_scatter_disk_limit")]
+    pub scatter_disk_limit: u64,
 
     /// Count the SQL statements clients send, as Prometheus metrics.
     #[serde(default)] // False
@@ -853,6 +860,11 @@ impl Pool {
     pub fn default_scatter_memory_limit() -> usize {
         // 64 MB
         64 * 1024 * 1024
+    }
+
+    pub fn default_scatter_disk_limit() -> u64 {
+        // 1 GB
+        1024 * 1024 * 1024
     }
 
     /// `global_plugins` is the config's `[plugins]`, which a pool without its own runs.
@@ -1061,6 +1073,7 @@ impl Default for Pool {
             plugin_response_batch_rows: Self::default_plugin_response_batch_rows(),
             plugin_response_batch_bytes: Self::default_plugin_response_batch_bytes(),
             scatter_memory_limit: Self::default_scatter_memory_limit(),
+            scatter_disk_limit: Self::default_scatter_disk_limit(),
             sql_observer_enabled: false,
             sql_observer_clients: Vec::new(),
             plugins: None,

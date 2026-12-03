@@ -411,12 +411,14 @@ pub trait StatementHooks: Send + Sync {
 
 /// Highest `$n` placeholder used in the statements, 0 if there are none.
 pub fn max_placeholder(ast: &[Statement]) -> usize {
-    struct Max(i64);
+    struct Max(usize);
 
     impl Visitor for Max {
         fn number(&mut self, node: &'static str, field: &'static str, value: i64) {
             if (node, field) == ("ParamRef", "number") {
-                self.0 = self.0.max(value);
+                // Postgres's parser keeps `$n` in an i32, so a number past i32::MAX wraps negative.
+                let n = usize::try_from(value).unwrap_or(usize::MAX);
+                self.0 = self.0.max(n);
             }
         }
     }
@@ -425,7 +427,7 @@ pub fn max_placeholder(ast: &[Statement]) -> usize {
     for statement in ast {
         crate::sql::walk(statement, &mut max);
     }
-    max.0 as usize
+    max.0
 }
 
 #[cfg(test)]
@@ -475,6 +477,10 @@ mod tests {
         assert_eq!(
             max_placeholder(&parse("INSERT INTO t (a) VALUES ($1), ($3)")),
             3
+        );
+        assert_eq!(
+            max_placeholder(&parse("INSERT INTO t (a) VALUES ($4000000000)")),
+            usize::MAX
         );
     }
 

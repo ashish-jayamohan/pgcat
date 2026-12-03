@@ -691,6 +691,24 @@ pub fn flush() -> BytesMut {
     bytes
 }
 
+/// Parse `sql` as the unnamed statement and Describe it, with no Execute:
+/// the server says what its parameters and columns are, and runs nothing.
+pub fn describe_query(sql: &[u8]) -> BytesMut {
+    let mut bytes = BytesMut::new();
+    bytes.put_u8(b'P');
+    bytes.put_i32(4 + 1 + sql.len() as i32 + 1 + 2);
+    bytes.put_u8(0);
+    bytes.put_slice(sql);
+    bytes.put_u8(0);
+    bytes.put_i16(0);
+    bytes.put_u8(b'D');
+    bytes.put_i32(4 + 1 + 1);
+    bytes.put_u8(b'S');
+    bytes.put_u8(0);
+    bytes.put(sync());
+    bytes
+}
+
 pub fn sync() -> BytesMut {
     let mut bytes = BytesMut::with_capacity(mem::size_of::<u8>() + mem::size_of::<i32>());
     bytes.put_u8(b'S');

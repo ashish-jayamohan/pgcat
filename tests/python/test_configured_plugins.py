@@ -254,6 +254,7 @@ admin_password = "admin_pass"
         # Routing read the keys, and logged none of them.
         assert "Automatically using shard" in logs
         assert "Found one sharding key" in logs
+        assert "isn't a sharding key" not in logs
         for value in ("123456789", "987654321", "555666777"):
             assert value not in logs
 
@@ -262,8 +263,8 @@ admin_password = "admin_pass"
         run(routed, "SELECT count(*) FROM configured_sharded WHERE id = 111222333", False)
         run(routed, "/* sharding_key: 444555666 */ SELECT 1", False)
         logs = process.logs()
-        assert "Sharding keys found: [Value(111222333)]" in logs
-        assert "Setting sharding_key to 444555666" in logs
+        assert 'Sharding keys found: [Value("111222333")]' in logs
+        assert "Setting shard to 0, from the sharding key" in logs
         with psycopg.connect(routed, autocommit=True) as connection:
             connection.execute("DROP TABLE configured_sharded")
     finally:

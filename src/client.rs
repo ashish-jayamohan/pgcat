@@ -8,6 +8,7 @@ use crate::identity::{
 use crate::pool::BanReason;
 /// Handle clients by pretending to be a PostgreSQL server.
 use bytes::{Buf, BufMut, BytesMut};
+use futures::future::join_all;
 use futures::FutureExt;
 use log::{debug, error, info, trace, warn};
 use once_cell::sync::Lazy;
@@ -295,6 +296,12 @@ pub struct Client<S, T> {
     /// it is then the client's (`take_round_outcome`).
     batch_begins: bool,
 
+    /// What the buffered batch says about the transaction pgcat keeps.
+    batch_control: Option<Control>,
+
+    /// The shard of the buffered batch's sharding keys.
+    batch_shard: Option<usize>,
+
     /// The portals bound since a reload changed the plan in the transaction.
     /// The others were bound under the old plan: an Execute of one is refused,
     /// unless it runs an identity command, verified again. None until then.
@@ -344,6 +351,7 @@ const NEEDS_EVERY_ROW: &str = "the statement needs the rows of every shard toget
 const NOT_ALONE: &str = "a statement for every shard has to be sent alone, with no plugin hooks, outside session mode and outside a transaction that didn't begin with a BEGIN sent alone as a simple query";
 const NOT_ONE_EXECUTE: &str = "a prepared statement for every shard has to be bound once and executed once, in a batch of its own that ends with that Execute and Sync, with no plugin hooks, outside session mode and outside a transaction that didn't begin with a BEGIN sent alone as a simple query";
 const NOT_ROWS_WITH_KEYS: &str = "an INSERT for several shards has to be of rows (VALUES), each with its sharding key as a value or a parameter, in a column list";
+const NOT_AN_INTEGER: &str = "a LIMIT or an OFFSET of a statement for every shard has to be an integer: a parameter of it is sent as the text of one, or in binary as an int2, int4 or int8";
 const NOT_WITH_LISTS: &str = "a prepared statement that pgcat merges the shards' rows for, or answers itself, can't have its IN lists sent as arrays (`normalize_in_lists`)";
 const NOT_COPY_ROWS: &str = "a COPY for several shards has to be of rows from the client (FROM STDIN) in the text or the CSV format and the UTF8 client encoding, in a simple query, with the sharding key in a column list, and no option but FORMAT, DELIMITER, QUOTE, ESCAPE and HEADER";
 const NOT_SIMPLE_COPY: &str =
@@ -352,7 +360,9 @@ const SHARD_FAILED: &str = "another shard failed";
 /// Some shards committed their rows and one didn't: internal_error.
 const PARTLY_COMMITTED: &str = "XX000";
 /// Why a statement in a transaction pgcat keeps is refused.
-const NOT_ON_EVERY_SHARD: &str = "in a transaction on several shards, BEGIN, COMMIT, ROLLBACK, savepoints and SET have to be sent alone as simple queries, and it can't be prepared or chained";
+const NOT_ON_EVERY_SHARD: &str = "in a transaction on several shards, BEGIN, COMMIT, ROLLBACK, savepoints and SET have to be sent alone, and it can't be prepared or chained";
+/// Why statements sent together for several shards are refused.
+const ANOTHER_SHARD: &str = "statements sent together run on one shard, and so does a transaction that didn't begin with a BEGIN sent alone: these are for another";
 const ABORTED: &str =
     "current transaction is aborted, commands ignored until end of transaction block";
 const SHARD_LOST: &str =
@@ -1376,6 +1386,8 @@ where
             bound_since_reload: None,
             pending_session_reset: false,
             batch_begins: false,
+            batch_control: None,
+            batch_shard: None,
             query_plan: None,
         })
     }
@@ -1451,37 +1463,61 @@ where
             bound_since_reload: None,
             pending_session_reset: false,
             batch_begins: false,
+            batch_control: None,
+            batch_shard: None,
             query_plan: None,
         })
     }
 
+    /// Sends a Postgres CancelRequest to every server currently claimed by this client.
+    async fn cancel_claimed(&self) -> Result<(), Error> {
+        let servers = {
+            let guard = self.client_server_map.lock();
+
+            match guard.get(&(self.process_id, self.secret_key)) {
+                // Drop the mutex as soon as possible.
+                // We found the servers the client is using for its query
+                // that it wants to cancel.
+                Some(servers) if !servers.is_empty() => servers.clone(),
+
+                // The client doesn't know / got the wrong server,
+                // we're closing the connection for security reasons.
+                _ => return Ok(()),
+            }
+        };
+
+        // Opens a new separate connection to each server, sends its
+        // backend_id and secret_key and then closes it for security reasons.
+        // No other interactions take place.
+        let cancels =
+            servers
+                .into_iter()
+                .map(|(process_id, secret_key, address, port)| async move {
+                    Server::cancel(&address, port, process_id, secret_key).await
+                });
+        let mut result = Ok(());
+        for outcome in join_all(cancels).await {
+            if let Err(err) = outcome {
+                result = Err(err);
+            }
+        }
+        result
+    }
+
     /// Handle a connected and authenticated client.
     pub async fn handle(&mut self) -> Result<(), Error> {
+        let result = self.handle_client().await;
+        if matches!(result, Err(Error::StatementTimeout)) {
+            let _ = error_response_terminal(&mut self.write, "pool statement timeout").await;
+        }
+        result
+    }
+
+    async fn handle_client(&mut self) -> Result<(), Error> {
         // The client wants to cancel a query it has issued previously.
         if self.cancel_mode {
             trace!("Sending CancelRequest");
-
-            let (process_id, secret_key, address, port) = {
-                let guard = self.client_server_map.lock();
-
-                match guard.get(&(self.process_id, self.secret_key)) {
-                    // Drop the mutex as soon as possible.
-                    // We found the server the client is using for its query
-                    // that it wants to cancel.
-                    Some((process_id, secret_key, address, port)) => {
-                        (*process_id, *secret_key, address.clone(), *port)
-                    }
-
-                    // The client doesn't know / got the wrong server,
-                    // we're closing the connection for security reasons.
-                    None => return Ok(()),
-                }
-            };
-
-            // Opens a new separate connection to the server, sends the backend_id
-            // and secret_key and then closes it for security reasons. No other interactions
-            // take place.
-            return Server::cancel(&address, port, process_id, secret_key).await;
+            return self.cancel_claimed().await;
         }
 
         // The query router determines where the query is going to go,
@@ -1695,7 +1731,8 @@ where
                         // pgcat's to run, and all a failed one takes.
                         let control = route.control.take();
                         if let Some(control) = control.filter(|it| self.keeps(it, &query_router)) {
-                            self.control(control, &message, &pool).await?;
+                            let sql = String::from_utf8_lossy(query_text(&message)).into_owned();
+                            self.control(control, sql, true, &pool).await?;
                             continue;
                         }
                         if self.write.transaction == Some(b'E') {
@@ -1749,7 +1786,7 @@ where
                         continue;
                     }
 
-                    self.route_bind(&mut query_router, &message, false)?;
+                    self.route_bind(&mut query_router, &message, None)?;
                     self.buffer_bind(message).await?;
 
                     continue;
@@ -1781,12 +1818,38 @@ where
                 // Sync or Flush: answer without a server when we can.
                 'S' | 'H' => {
                     let sync = message[0] == b'S';
+                    if let Some(control) = self.batch_control.take() {
+                        // A Flush can end a BEGIN's: no shard runs it, so
+                        // nothing waits for the Sync.
+                        let begins = matches!(control, Control::Begin(_))
+                            && self.write.transaction != Some(b'E');
+                        let alone = self.batch_statement().filter(|_| sync || begins);
+                        match alone {
+                            Some(sql) => {
+                                self.control_batch(control, sql, sync, &pool).await?;
+                                continue;
+                            }
+                            // Every shard of a transaction pgcat keeps would
+                            // have to run it, each bound and executed as the
+                            // client's is.
+                            None if self.distributed.is_some() => {
+                                let error = with_sqlstate(UNSUPPORTED, NOT_ON_EVERY_SHARD);
+                                self.extended_protocol_error.get_or_insert(error);
+                            }
+                            // It begins a transaction of one shard.
+                            None => (),
+                        }
+                    }
                     if self.finish_batch_without_server(sync, None).await? {
                         continue;
                     }
-                    if self.write.transaction == Some(b'E') {
-                        let aborted = with_sqlstate(IN_FAILED_TRANSACTION, ABORTED);
-                        self.reject_batch(&aborted, sync, None).await?;
+                    if self.write.transaction == Some(b'E') && !self.parses_ends(&query_router) {
+                        // A Flush with nothing to run gets no answer, as from
+                        // Postgres: psycopg sends one after a pipeline's Sync.
+                        if sync || !self.extended_protocol_data_buffer.is_empty() {
+                            let aborted = with_sqlstate(IN_FAILED_TRANSACTION, ABORTED);
+                            self.reject_batch(&aborted, sync, None).await?;
+                        }
                         continue;
                     }
 
@@ -1799,6 +1862,10 @@ where
                     scatter = match self.scatter_batch(sync, &query_router) {
                         Ok(scatter) => scatter,
                         Err(why) => {
+                            // Postgres would have run the batch's Parses and
+                            // Closes, so keep them: only its Binds are refused.
+                            self.statements.commit();
+                            self.enders_journal.clear();
                             let error = with_sqlstate(UNSUPPORTED, why);
                             self.reject_batch(&error, sync, None).await?;
                             continue;
@@ -2123,7 +2190,11 @@ where
                             {
                                 Some(error) => self.extended_protocol_error = Some(error),
                                 None => {
-                                    self.route_bind(&mut query_router, &message, true)?;
+                                    self.route_bind(
+                                        &mut query_router,
+                                        &message,
+                                        Some(address.shard),
+                                    )?;
                                     self.buffer_bind(message).await?
                                 }
                             }
@@ -2581,14 +2652,14 @@ where
 
     /// Runs what the client's `message` says about the transaction pgcat
     /// keeps for it, on every shard the transaction has reached, and answers
-    /// it.
+    /// it: with ReadyForQuery if `sync`, as a Sync or a simple query is.
     async fn control(
         &mut self,
         control: Control,
-        message: &BytesMut,
+        sql: String,
+        sync: bool,
         pool: &ConnectionPool,
     ) -> Result<(), Error> {
-        let sql = String::from_utf8_lossy(query_text(message)).into_owned();
         // `keeps`: with none, this is its BEGIN.
         let begin = || Distributed::new(&sql, pool.config_hash);
         let transaction = self.distributed.get_or_insert_with(begin);
@@ -2613,6 +2684,9 @@ where
             _ if failed => Err(with_sqlstate(IN_FAILED_TRANSACTION, ABORTED)),
             // No shard has anything to run: of one already begun, Postgres
             // only warns.
+            Control::Begin(tag) if !sync => {
+                return write_all_flush(&mut self.write, &command_complete(tag)).await
+            }
             Control::Begin(tag) => return custom_protocol_response_ok(&mut self.write, tag).await,
             Control::Savepoint(name) => {
                 transaction.log(Some(name), &sql);
@@ -2667,16 +2741,30 @@ where
 
         let ended = async {
             let mut prepared = None;
-            if commit && held.len() > 1 && pool.settings.two_phase_commit {
+            if commit
+                && held.len() > 1
+                && pool.settings.two_phase_commit
+                && two_phase::several_wrote(&mut held).await?
+            {
                 two_phase::decide(&mut held).await?;
-                prepared = two_phase::decided(&mut held).await?;
+                match two_phase::decided(&mut held).await? {
+                    Ok(name) => prepared = Some(name),
+                    // No shard has prepared: all roll back.
+                    Err(error) => {
+                        return self
+                            .end(&mut held, None, true, pool)
+                            .await
+                            .map(|_| Some(error))
+                    }
+                }
             }
             if let Some(name) = &prepared {
                 for shard in 0..held.len() {
                     two_phase::prepare(&mut held, shard, name).await?;
                 }
             }
-            self.end(&mut held, prepared.as_deref(), !commit).await
+            self.end(&mut held, prepared.as_deref(), !commit, pool)
+                .await
         }
         .await;
         for (mut server, _) in held {
@@ -2709,11 +2797,16 @@ where
         writers: &mut [(PooledConnection, Address)],
         prepared: Option<&str>,
         failed: bool,
+        pool: &ConnectionPool,
     ) -> Result<Option<BytesMut>, Error> {
         let mut error = None;
         let mut committed = 0;
         if let Some(name) = prepared {
-            error = two_phase::commit(writers, name, failed).await?;
+            let timeout = match pool.settings.user.statement_timeout {
+                0 => None,
+                ms => Some(std::time::Duration::from_millis(ms)),
+            };
+            error = two_phase::commit(writers, name, failed, timeout).await?;
         }
         for (server, _) in writers.iter_mut() {
             // The two phases have ended every shard's. One that's closed
@@ -3032,7 +3125,7 @@ where
         server.stats().idle();
         self.connected_to_server = false;
 
-        self.release();
+        server.unclaim(self.process_id, self.secret_key);
         self.stats.idle();
         Ok(())
     }
@@ -3093,16 +3186,32 @@ where
                 break;
             }
 
+            let mut ask_prepared = None;
+            let mut pending = vec![0usize; servers.len()];
             let replied = self
-                .ask(&mut gather, asked, &mut servers, pool, copy.is_some())
+                .ask(
+                    &mut gather,
+                    asked,
+                    &mut servers,
+                    pool,
+                    copy.is_some(),
+                    &mut ask_prepared,
+                    &mut pending,
+                )
                 .await;
+            if let Err(Error::StatementTimeout) = &replied {
+                if let Some(name) = ask_prepared.as_deref() {
+                    two_phase::abort(&mut servers, name, &pending).await;
+                }
+            }
             if replied.is_err() {
                 // A reply left unread would be the next client's.
                 for (server, _) in &mut servers {
                     server.mark_bad("a shard's reply was not read");
                 }
             }
-            prepared = replied?;
+            replied?;
+            prepared = ask_prepared;
             for server in servers {
                 match gather.writes() {
                     true => writers.push(server),
@@ -3122,6 +3231,7 @@ where
         // unless they are the client's, which stay open. A shard's COMMIT
         // can fail too, as a deferred constraint does: so the error, if one
         // did.
+        let mut copy_pending = Vec::new();
         let ended: Result<Option<BytesMut>, Error> = async {
             // Every shard waits for its data of the COPY.
             if let Some(copy) = copy {
@@ -3140,14 +3250,25 @@ where
                     }
                 }
                 if let Some(name) = &prepared {
+                    copy_pending = writers
+                        .iter()
+                        .map(|(server, _)| usize::from(server.in_copy_mode()))
+                        .collect();
+                    let last = writers.len().saturating_sub(1);
                     for writer in 0..writers.len() {
                         two_phase::prepare(&mut writers, writer, name).await?;
+                        if writer < last {
+                            copy_pending[writer] += 1;
+                        }
                     }
                 }
-                for (server, address) in &mut writers {
+                for (i, (server, address)) in writers.iter_mut().enumerate() {
                     if server.in_copy_mode() {
                         self.gather_reply(&mut gather, server, address, pool)
                             .await?;
+                        if let Some(count) = copy_pending.get_mut(i) {
+                            *count = count.saturating_sub(1);
+                        }
                     }
                 }
             }
@@ -3155,12 +3276,17 @@ where
             match self.distributed {
                 Some(_) => Ok(None),
                 None => {
-                    self.end(&mut writers, prepared.as_deref(), gather.failed())
+                    self.end(&mut writers, prepared.as_deref(), gather.failed(), pool)
                         .await
                 }
             }
         }
         .await;
+        if let Err(Error::StatementTimeout) = &ended {
+            if let (Some(name), false) = (prepared.as_deref(), copy_pending.is_empty()) {
+                two_phase::abort(&mut writers, name, &copy_pending).await;
+            }
+        }
         for mut writer in writers {
             // A transaction left open would be the next client's.
             if ended.is_err() {
@@ -3210,7 +3336,9 @@ where
         servers: &mut [(PooledConnection, Address)],
         pool: &ConnectionPool,
         copy: bool,
-    ) -> Result<Option<String>, Error> {
+        prepared: &mut Option<String>,
+        pending: &mut [usize],
+    ) -> Result<(), Error> {
         // What each part sends its server, and the replies pgcat gives itself
         // to it, for when the shard's reply is read. A batch may have its
         // server prepare a statement first, and waits for that: so before
@@ -3256,26 +3384,35 @@ where
             true => 1,
             false => sends.len().max(1),
         };
-        let mut prepared = None;
+        let last = servers.len().saturating_sub(1);
         for (turn, parts) in sends.chunks_mut(at_once).enumerate() {
             let sent = Instant::now();
             for (server, message, ..) in parts.iter() {
                 let (reference, address) = &mut servers[*server];
                 self.send_server_message(reference, message, address, pool)
                     .await?;
+                pending[*server] += 1;
             }
             // The replies to what came ahead of the first parts.
             if turn == 0 && begins {
                 for (server, _) in servers.iter_mut() {
                     server.reply().await?;
                 }
+                // Without a decision, the client has its error ahead of
+                // the first shard's reply, and the write fails.
                 if two_phase {
-                    prepared = two_phase::decided(servers).await?;
+                    match two_phase::decided(servers).await? {
+                        Ok(name) => *prepared = Some(name),
+                        Err(error) => parts[0].2.put(error),
+                    }
                 }
             }
-            if let (Some(name), false) = (&prepared, copy) {
+            if let (Some(name), false) = (prepared.as_deref(), copy) {
                 for (server, ..) in parts.iter() {
                     two_phase::prepare(servers, *server, name).await?;
+                    if *server < last {
+                        pending[*server] += 1;
+                    }
                 }
             }
 
@@ -3300,6 +3437,7 @@ where
                     self.held_replies = mem::take(held);
                     self.gather_reply(gather, reference, address, pool).await?;
                 }
+                pending[*server] = pending[*server].saturating_sub(1);
 
                 let application_name = self.server_parameters.get_application_name();
                 let elapsed = sent.elapsed().as_millis() as u64;
@@ -3307,7 +3445,7 @@ where
                 reference.stats().transaction(application_name);
             }
         }
-        Ok(prepared)
+        Ok(())
     }
 
     /// Reads a shard's reply to what it was sent, to its end, and sends the
@@ -4052,10 +4190,15 @@ where
                 }
                 let plan = plan?;
                 let shards = query_router.parts(&plan, None).ok_or(NOT_ROWS_WITH_KEYS)?;
+                // A shard only describes what pgcat answers.
+                let whole = match plan {
+                    Plan::DataFusion => describe_query(query_text(&message)),
+                    _ => message.clone(),
+                };
                 let parts = shards.into_iter().map(|(shard, rows)| {
                     let query = match rows {
                         Some(insert) => simple_query(&sql::to_sql(&[insert]).ok()?),
-                        None => message.clone(),
+                        None => whole.clone(),
                     };
                     Some((shard, Part::Query(query)))
                 });
@@ -4077,10 +4220,13 @@ where
                     }
                     Plan::DataFusion => {
                         let sql = String::from_utf8_lossy(query_text(&message));
-                        let local = query_router.local(&sql);
+                        let local =
+                            query_router.local(&sql, self.server_parameters.get("TimeZone"));
                         local.map(|local| Gather::local(local, true))
                     }
-                    plan => Gather::new(plan, &[], true),
+                    plan => Gather::new(plan, &[], true).map(|gather| {
+                        gather.holding(query_router.pool_settings().scatter_memory_limit)
+                    }),
                 };
                 let gather = gather.ok_or(NEEDS_EVERY_ROW)?;
                 Ok(Scatter {
@@ -4098,6 +4244,18 @@ where
                     return Ok(None);
                 }
             };
+            // Statements sent together run on one server, and so does what
+            // the client sends to a server it holds.
+            let on = server.as_ref().map(|server| server.address().shard);
+            if (ast.len() > 1 || on.is_some())
+                && query_router.infers_shard()
+                && !query_router.one_server(&route, on)
+            {
+                self.query_plan = None;
+                self.refuse_query(&with_sqlstate(UNSUPPORTED, ANOTHER_SHARD), server)
+                    .await?;
+                return Ok(None);
+            }
         }
 
         Ok(Some((message, scatter, route)))
@@ -4214,30 +4372,116 @@ where
         }
     }
 
-    /// Route a Bind as its statement says: to its key's shard, unless the
-    /// client `holds` a server, or, without a key, to every shard, which is
-    /// kept for the batch's Sync.
+    /// Route a Bind as its statement says: to its key's shard, which has to
+    /// be that of the server the client holds (`held`) and of the batch's
+    /// other keys, or, without a key, to every shard, which is kept for the
+    /// batch's Sync. What it says about the transaction pgcat keeps is kept
+    /// for the Sync too.
     fn route_bind(
         &mut self,
         query_router: &mut QueryRouter,
         bind: &BytesMut,
-        holds: bool,
+        held: Option<usize>,
     ) -> Result<(), Error> {
         if !query_router.query_parser_enabled() {
             return Ok(());
         }
         if let Some(route) = self.statements.route(&Bind::get_name(bind)?) {
-            // Every shard of a transaction pgcat keeps would have to run
-            // it, each bound and executed as the client's is.
-            if self.distributed.is_some() && route.control.is_some() {
-                let error = with_sqlstate(UNSUPPORTED, NOT_ON_EVERY_SHARD);
+            if let Some(control) = route.control.clone() {
+                if held.is_none() && self.keeps(&control, query_router) {
+                    self.batch_control = Some(control);
+                    return Ok(());
+                }
+            }
+            let first = !self
+                .extended_protocol_data_buffer
+                .iter()
+                .any(|data| matches!(data, ExtendedProtocolData::Bind { .. }));
+            let on = held.or(self.batch_shard.filter(|_| !first));
+            let shard = query_router
+                .infers_shard()
+                .then(|| query_router.shard_of_bound(route, bind))
+                .flatten();
+            if shard.is_some() && on.is_some() && shard != on {
+                let error = with_sqlstate(UNSUPPORTED, ANOTHER_SHARD);
                 self.extended_protocol_error.get_or_insert(error);
                 return Ok(());
             }
-            let scatter = query_router.bind(route, bind, holds);
+            self.batch_shard = on.or(shard);
+            let scatter = query_router.bind(route, bind, held.is_some());
             self.scatter = self.scatter.take().or(scatter);
         }
         Ok(())
+    }
+
+    /// Whether the buffered batch only parses what ends a failed transaction,
+    /// which Postgres parses in one too.
+    fn parses_ends(&self, query_router: &QueryRouter) -> bool {
+        let ends = |data: &ExtendedProtocolData| {
+            let ExtendedProtocolData::Parse { data, .. } = data else {
+                return false;
+            };
+            let control = query_router
+                .parse(data)
+                .ok()
+                .and_then(|ast| Control::of(&ast));
+            matches!(
+                control,
+                Some(Control::Commit | Control::Rollback | Control::RollbackTo(_))
+            )
+        };
+        let batch = &self.extended_protocol_data_buffer;
+        !batch.is_empty() && batch.iter().all(ends)
+    }
+
+    /// The SQL of the buffered batch if it's one statement, bound once and
+    /// executed once, as a client sends a statement pgcat may keep
+    /// (`batch_control`).
+    fn batch_statement(&self) -> Option<String> {
+        let (mut sql, mut executes) = (None, 0);
+        for data in &self.extended_protocol_data_buffer {
+            match data {
+                ExtendedProtocolData::Parse { .. } | ExtendedProtocolData::Describe { .. } => (),
+                ExtendedProtocolData::Bind {
+                    metadata: Some((_, parse, _)),
+                    ..
+                } if sql.is_none() => sql = Some(parse.query().to_string()),
+                ExtendedProtocolData::Execute { .. } => executes += 1,
+                _ => return None,
+            }
+        }
+        sql.filter(|_| executes == 1)
+    }
+
+    /// Runs the buffered batch, one statement about the transaction pgcat
+    /// keeps, as a simple query of its `sql` is run: pgcat answers the
+    /// batch's other messages first.
+    async fn control_batch(
+        &mut self,
+        control: Control,
+        sql: String,
+        sync: bool,
+        pool: &ConnectionPool,
+    ) -> Result<(), Error> {
+        for data in self.extended_protocol_data_buffer.iter_mut() {
+            let response = match data {
+                ExtendedProtocolData::Parse { .. } => parse_complete(),
+                ExtendedProtocolData::Bind { .. } => bind_complete(),
+                // Of the statement: it has no parameters.
+                ExtendedProtocolData::Describe { data, .. } if data.get(5) == Some(&b'S') => {
+                    let mut response = parameter_description(&[]);
+                    response.put(no_data());
+                    response
+                }
+                ExtendedProtocolData::Describe { .. } => no_data(),
+                // Its reply is the statement's.
+                _ => BytesMut::new(),
+            };
+            *data = ExtendedProtocolData::create_new_local(response);
+        }
+        self.batch_begins = false;
+        self.finish_batch_without_server(false, None).await?;
+        self.control(control, sql, sync, pool).await
     }
 
     /// How the buffered batch runs on several shards, if a Bind of it has to.
@@ -4307,12 +4551,16 @@ where
             // client's is.
             Plan::DataFusion | Plan::Sorted(_) if !utf8_client(&self.server_parameters) => None,
             Plan::DataFusion => {
-                let local = query_router.local(parse.query());
+                let local =
+                    query_router.local(parse.query(), self.server_parameters.get("TimeZone"));
                 local.map(|local| Gather::local(local.bind(bind.params(), fetch), described))
             }
-            plan => Gather::new(plan, bind.params().result_formats(), described),
+            plan => Gather::new(plan, bind.params().result_formats(), described)
+                .map(|gather| gather.holding(query_router.pool_settings().scatter_memory_limit)),
         };
-        let gather = gather.ok_or(NEEDS_EVERY_ROW)?.fetching(fetch);
+        let gather = gather.ok_or(NEEDS_EVERY_ROW)?;
+        let gather = (gather.bound(&bind.params(), &statement.1.types())).ok_or(NOT_AN_INTEGER)?;
+        let gather = gather.fetching(fetch);
         // The router has read the client's values.
         if let Some(why) = self.pack_in_lists().map_err(|_| NOT_ONE_EXECUTE)? {
             return Err(why);
@@ -4455,20 +4703,9 @@ where
                             }
                         };
 
-                        let parse = match result.output {
-                            PluginOutput::Allow => parse,
-
-                            PluginOutput::Overwrite(statements) => {
-                                debug!("Plugin rewrote prepared statement");
-                                let sql = match statements_to_sql(&statements) {
-                                    Ok(sql) => sql,
-                                    Err(error) => return Ok(ParseOutcome::Rejected(error)),
-                                };
-                                let parse = parse.with_query(sql);
-                                ast = statements;
-                                rewritten = true;
-                                parse
-                            }
+                        let rewritten_statements = match result.output {
+                            PluginOutput::Allow => None,
+                            PluginOutput::Overwrite(statements) => Some(statements),
 
                             PluginOutput::Intercept(response) => {
                                 return Ok(ParseOutcome::Local(
@@ -4486,8 +4723,9 @@ where
 
                         let parse = match result.plan {
                             Some(statement_plan) => {
-                                if statement_plan.client_params
-                                    + statement_plan.appended_param_types.len()
+                                if statement_plan
+                                    .client_params
+                                    .saturating_add(statement_plan.appended_param_types.len())
                                     > MAX_PARAMS
                                 {
                                     return Ok(ParseOutcome::Rejected(with_sqlstate(
@@ -4511,6 +4749,21 @@ where
                                     &statement_plan.appended_param_types,
                                 );
                                 plan = Some(Arc::new(statement_plan));
+                                parse
+                            }
+                            None => parse,
+                        };
+
+                        let parse = match rewritten_statements {
+                            Some(statements) => {
+                                debug!("Plugin rewrote prepared statement");
+                                let sql = match statements_to_sql(&statements) {
+                                    Ok(sql) => sql,
+                                    Err(error) => return Ok(ParseOutcome::Rejected(error)),
+                                };
+                                let parse = parse.with_query(sql);
+                                ast = statements;
+                                rewritten = true;
                                 parse
                             }
                             None => parse,
@@ -6084,6 +6337,9 @@ where
 
         // The batch's messages sent to the server so far.
         let mut sent = 0;
+        // A DEALLOCATE ALL or DISCARD ALL is sent: the server won't have the
+        // statements a later Parse in the batch finds in its cache.
+        let mut dropped = false;
         self.held_replies.clear();
         while let Some(protocol_data) = self.extended_protocol_data_buffer.pop_front() {
             match protocol_data {
@@ -6096,12 +6352,19 @@ where
                             if first_char_in_name != 0 {
                                 server.mark_dirty();
                             }
+                            server.parse_untracked();
+                            dropped |= Parse::try_from(&data)
+                                .is_ok_and(|parse| drops_statements(parse.query()));
                             self.buffer.put(&data[..]);
                             sent += 1;
                             continue;
                         }
                     };
 
+                    if dropped {
+                        server.remove_prepared_statement_from_cache(&parse.name);
+                    }
+                    dropped |= drops_statements(parse.query());
                     if server.has_prepared_statement(&parse.name) {
                         debug!("Prepared statement `{}` found in server cache", parse.name);
                         self.reply_in_turn(sent, parse_complete());
@@ -6253,6 +6516,7 @@ where
         self.pending_identity.clear();
         self.pending_session_reset = false;
         self.batch_begins = false;
+        self.batch_control = None;
         self.scatter = None;
         self.statements.rollback();
         while let Some((name, was_ender, was_releaser)) = self.enders_journal.pop() {
@@ -6399,6 +6663,15 @@ where
                         }
                     }
 
+                    // The client's DEALLOCATE ALL or DISCARD ALL: as on
+                    // Postgres, its statements are gone, but those it parsed
+                    // after it.
+                    if server.dropped_statements() {
+                        self.statements
+                            .retain(|cached| server.has_statement(&cached.parse.name));
+                        self.local_statements.clear();
+                    }
+
                     let (error, ready_for_query) = server.last_reply();
                     if let Some(bound) = self.bound_since_reload.as_mut() {
                         bound.answered(error, ready_for_query.is_some());
@@ -6437,7 +6710,7 @@ where
                 );
                 trace_context::server_failed(&mut self.traces, address, "statement_timeout");
                 pool.ban(address, BanReason::StatementTimeout, Some(client_stats));
-                error_response_terminal(&mut self.write, "pool statement timeout").await?;
+                let _ = self.cancel_claimed().await;
                 Err(Error::StatementTimeout)
             }
         }
@@ -6579,6 +6852,12 @@ fn transaction(statement: &Statement) -> Option<Transaction> {
 /// COMMIT, END, ROLLBACK and ABORT end the transaction, and so does PREPARE
 /// TRANSACTION. COMMIT PREPARED and ROLLBACK PREPARED end a prepared one.
 /// ROLLBACK TO SAVEPOINT ends none.
+/// `DEALLOCATE ALL` or `DISCARD ALL`: drops every prepared statement.
+fn drops_statements(sql: &str) -> bool {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    sql.eq_ignore_ascii_case("DEALLOCATE ALL") || sql.eq_ignore_ascii_case("DISCARD ALL")
+}
+
 fn is_transaction_end(statement: &Statement) -> bool {
     matches!(
         transaction(statement),

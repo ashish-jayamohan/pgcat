@@ -1,0 +1,451 @@
+{
+ "run": "proxy-600s",
+ "schedule": "proxy",
+ "seconds": 600.0,
+ "verdict": {
+  "valid": false,
+  "anomalies": 31,
+  "transfers": {
+   "ok": 439583,
+   "fail": 194,
+   "unknown": 87
+  },
+  "faults": 35,
+  "total_preserved": true,
+  "prepared_left": 0,
+  "misrouted_transfers": 0,
+  "partial_reads": 31,
+  "reads_off_quiet_percent": 43.004,
+  "reads_off_faulty_percent": 44.661
+ },
+ "total": {
+  "expected": 60000,
+  "shards": 60000,
+  "through_pgcat": 60000
+ },
+ "prepared": {
+  "left_at_end": [],
+  "seen_after_healing": 0,
+  "last_seen_at": null,
+  "healed_at": 600.023104
+ },
+ "transfers": {
+  "count": 439864,
+  "per_second_ok": 732.6,
+  "outcome_and_ledger": {
+   "fail / neither": 194,
+   "ok / both": 439583,
+   "unknown / both": 39,
+   "unknown / neither": 48
+  },
+  "errors": {
+   "fail write None consuming input failed: server closed the connection unexpectedly": 136,
+   "unknown commit None consuming input failed: server closed the connection unexpectedly": 87,
+   "fail begin None consuming input failed: server closed the connection unexpectedly": 57,
+   "fail write 55P03 canceling statement due to lock timeout": 1
+  },
+  "unknown_by_reply": {
+   "None consuming input failed: server closed the connection unexpectedly -> not": 48,
+   "None consuming input failed: server closed the connection unexpectedly -> committed": 39
+  }
+ },
+ "reads": {
+  "quiet": {
+   "reads": 203881,
+   "ok": 203881,
+   "failed": 0,
+   "off": 87678,
+   "off_percent": 43.004,
+   "off_by_min": 1,
+   "off_by_median": 27,
+   "off_by_max": 194,
+   "off_by_mean": 29.35,
+   "off_by_sign": {
+    "over": 43534,
+    "under": 44144
+   }
+  },
+  "around_faults": {
+   "reads": 505183,
+   "ok": 505113,
+   "failed": 70,
+   "off": 225587,
+   "off_percent": 44.661,
+   "off_by_min": 1,
+   "off_by_median": 27,
+   "off_by_max": 53161,
+   "off_by_mean": 35.75,
+   "off_by_sign": {
+    "over": 112092,
+    "under": 113495
+   }
+  },
+  "fault_tail_seconds": 12
+ },
+ "faults": {
+  "by_kind": {
+   "kill_proxy_in_commit": 16,
+   "kill_proxy": 19
+  },
+  "commit_window_triggered": {
+   "kill_proxy_in_commit after COMMIT PREPARED: triggered": 7,
+   "kill_proxy_in_commit after PREPARE TRANSACTION: triggered": 7,
+   "kill_proxy_in_commit after COMMIT: triggered": 2
+  },
+  "nemesis_errors": []
+ },
+ "startup_routing": {
+  "pgcat_starts": 36,
+  "transfers_soon_after_a_start": 52488,
+  "misrouted": 0,
+  "misrouted_soon_after_a_start": 0,
+  "reads_soon_after_a_start": 88922,
+  "partial_reads": 31,
+  "partial_reads_soon_after_a_start": 31,
+  "startup_seconds": 2
+ },
+ "stuck_clients": 0,
+ "anomalies": [
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 38.045582,
+    "outcome": "ok",
+    "total": 22082,
+    "complete": 38.049251
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 38.049292,
+    "outcome": "ok",
+    "total": 21356,
+    "complete": 38.055456
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 38.055992,
+    "outcome": "ok",
+    "total": 22082,
+    "complete": 38.059422
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 38.055499,
+    "outcome": "ok",
+    "total": 16562,
+    "complete": 38.060538
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 38.05987,
+    "outcome": "ok",
+    "total": 21356,
+    "complete": 38.064836
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 38.06057,
+    "outcome": "ok",
+    "total": 16562,
+    "complete": 38.067393
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 153.12216,
+    "outcome": "ok",
+    "total": 12146,
+    "complete": 153.124027
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 153.123581,
+    "outcome": "ok",
+    "total": 19403,
+    "complete": 153.124454
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 227.775298,
+    "outcome": "ok",
+    "total": 21814,
+    "complete": 227.77675
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 227.776825,
+    "outcome": "ok",
+    "total": 7460,
+    "complete": 227.777824
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 227.776908,
+    "outcome": "ok",
+    "total": 7460,
+    "complete": 227.778225
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 227.777855,
+    "outcome": "ok",
+    "total": 7460,
+    "complete": 227.77888
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 227.778239,
+    "outcome": "ok",
+    "total": 21814,
+    "complete": 227.779182
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 227.778904,
+    "outcome": "ok",
+    "total": 30726,
+    "complete": 227.779596
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 227.779304,
+    "outcome": "ok",
+    "total": 7460,
+    "complete": 227.780258
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 227.779629,
+    "outcome": "ok",
+    "total": 7460,
+    "complete": 227.780762
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 227.78032,
+    "outcome": "ok",
+    "total": 7426,
+    "complete": 227.781172
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 227.780806,
+    "outcome": "ok",
+    "total": 30726,
+    "complete": 227.781751
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 227.781764,
+    "outcome": "ok",
+    "total": 7450,
+    "complete": 227.782175
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 227.781239,
+    "outcome": "ok",
+    "total": 30726,
+    "complete": 227.782249
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 227.782362,
+    "outcome": "ok",
+    "total": 21833,
+    "complete": 227.783343
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 227.782312,
+    "outcome": "ok",
+    "total": 21833,
+    "complete": 227.783511
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 288.662302,
+    "outcome": "ok",
+    "total": 33781,
+    "complete": 288.66871
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 288.665674,
+    "outcome": "ok",
+    "total": 6839,
+    "complete": 288.671793
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 320.476533,
+    "outcome": "ok",
+    "total": 34581,
+    "complete": 320.480124
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 320.480216,
+    "outcome": "ok",
+    "total": 34581,
+    "complete": 320.482366
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 9,
+    "invoke": 320.482411,
+    "outcome": "ok",
+    "total": 7648,
+    "complete": 320.484434
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 410.194408,
+    "outcome": "ok",
+    "total": 35618,
+    "complete": 410.196396
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 410.196452,
+    "outcome": "ok",
+    "total": 35618,
+    "complete": 410.197432
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 410.19749,
+    "outcome": "ok",
+    "total": 35618,
+    "complete": 410.198481
+   }
+  },
+  {
+   "check": "read missed a shard",
+   "read": {
+    "type": "read",
+    "client": 8,
+    "invoke": 511.508326,
+    "outcome": "ok",
+    "total": 21587,
+    "complete": 511.510553
+   }
+  }
+ ]
+}

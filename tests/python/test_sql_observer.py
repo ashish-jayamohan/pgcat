@@ -283,8 +283,8 @@ def test_queries_pgcat_did_not_parse_are_gaps(pgcat):
 # share: each test gets names of its own.
 TEST_TOKEN = [b""]
 
-# Valid SQL the parser doesn't parse.
-UNPARSEABLE = b"SELECT 1 WINDOW w AS ()"
+# Valid SQL the parser refuses to parse (exceeds sql::MAX_NESTING = 256).
+UNPARSEABLE = b"SELECT " + b"(" * 260 + b"1" + b")" * 260
 
 
 RAWS = []

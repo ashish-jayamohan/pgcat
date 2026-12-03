@@ -1,0 +1,1797 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-12-03T13:48:40Z",
+    "command": "proof/bench/compare.py --pg-bin /Users/ashish.jayamohan/pgcat-wt/pgroot/Cellar/postgresql@14/14.24_1/bin --pg-lib-dir /opt/homebrew/opt/postgresql@14/lib/postgresql@14:/opt/homebrew/lib --citus-pg-bin /Users/ashish.jayamohan/pgcat-wt/opt/pg14-citus/Cellar/postgresql@14/14.24_1/bin --citus-lib-dir /Users/ashish.jayamohan/pgcat-wt/opt/pg14-citus/lib/postgresql@14:/opt/homebrew/opt/postgresql@14/lib/postgresql@14:/opt/homebrew/lib --pgcat-bin /Users/ashish.jayamohan/pgcat-wt/release/pgcat-r2 --pgdog-bin /Users/ashish.jayamohan/pgcat-wt/opt/bin/pgdog --pgbench-bin /opt/homebrew/bin/pgbench --scale 100000 --workers 8 --clients 1,8,32,64 --workloads cross_shard_tx --warmup 3 --duration 10 --reps 3 --repo-dir /Users/ashish.jayamohan/pgcat --build-profile release --protocols simple,prepared --work-dir /tmp/pgcat_xshard_quiet --out proof/bench/results/2026-12-03/cross_shard_tx_quiet",
+    "git_commit": "c77636a",
+    "uncommitted_tree": true,
+    "build_profile": "release",
+    "os": "Darwin 26.7.3 (arm64)",
+    "cpu": "Apple M4 Pro",
+    "cpu_cores": 14,
+    "ram_gb": 48.0,
+    "pg_version": "postgres (PostgreSQL) 14.24 (Homebrew)",
+    "citus_pg_version": "postgres (PostgreSQL) 14.24 (Homebrew)",
+    "pgbench_version": "pgbench (PostgreSQL) 18.1",
+    "pgcat_version": "pgcat 1.3.0",
+    "pgdog_version": "PgDog v0589e96",
+    "proxy_workers": 8,
+    "pg_settings": {
+      "listen_addresses": "'127.0.0.1'",
+      "max_connections": "300",
+      "max_prepared_transactions": "400",
+      "shared_buffers": "256MB",
+      "work_mem": "16MB",
+      "effective_cache_size": "1GB",
+      "fsync": "on",
+      "synchronous_commit": "on",
+      "checkpoint_timeout": "15min",
+      "max_wal_size": "2GB"
+    },
+    "scale_accounts": 100000,
+    "scale_orders": 300000,
+    "clients": [
+      1,
+      8,
+      32,
+      64
+    ],
+    "protocols": [
+      "simple",
+      "prepared"
+    ],
+    "duration_s": 10,
+    "warmup_s": 3,
+    "reps": 3
+  },
+  "systems": {
+    "postgres": {
+      "checks": {
+        "point_lookup": {
+          "ok": true,
+          "rows": [
+            [
+              "42",
+              "east",
+              "1000000"
+            ]
+          ]
+        },
+        "all_shard_agg": {
+          "ok": true,
+          "rows": [
+            [
+              "new",
+              "75000",
+              "19450000"
+            ],
+            [
+              "paid",
+              "75000",
+              "19475000"
+            ],
+            [
+              "refunded",
+              "75000",
+              "19525000"
+            ],
+            [
+              "shipped",
+              "75000",
+              "19400000"
+            ]
+          ]
+        },
+        "keyed_join": {
+          "ok": true,
+          "rows": [
+            [
+              "42",
+              "east",
+              "3",
+              "990"
+            ]
+          ]
+        },
+        "all_shard_join": {
+          "ok": true,
+          "rows": [
+            [
+              "east",
+              "75000",
+              "19450000"
+            ],
+            [
+              "north",
+              "75000",
+              "19500000"
+            ],
+            [
+              "south",
+              "75000",
+              "19425000"
+            ],
+            [
+              "west",
+              "75000",
+              "19475000"
+            ]
+          ]
+        }
+      },
+      "results": [
+        {
+          "system": "postgres",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 1,
+          "status": "ok",
+          "tps": 8672.5,
+          "tx": 86783,
+          "p50_ms": 0.114,
+          "p95_ms": 0.138,
+          "p99_ms": 0.208,
+          "avg_ms": 0.115,
+          "tps_min": 8556.18,
+          "tps_max": 8799.09,
+          "tps_stdev": 121.49,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 8672.5,
+              "tx": 86783,
+              "p50_ms": 0.114,
+              "p95_ms": 0.138,
+              "p99_ms": 0.208,
+              "avg_ms": 0.115
+            },
+            {
+              "status": "ok",
+              "tps": 8799.09,
+              "tx": 88054,
+              "p50_ms": 0.113,
+              "p95_ms": 0.134,
+              "p99_ms": 0.186,
+              "avg_ms": 0.113
+            },
+            {
+              "status": "ok",
+              "tps": 8556.18,
+              "tx": 85620,
+              "p50_ms": 0.117,
+              "p95_ms": 0.135,
+              "p99_ms": 0.185,
+              "avg_ms": 0.116
+            }
+          ]
+        },
+        {
+          "system": "postgres",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 8,
+          "status": "ok",
+          "tps": 30367.85,
+          "tx": 303711,
+          "p50_ms": 0.264,
+          "p95_ms": 0.315,
+          "p99_ms": 0.339,
+          "avg_ms": 0.263,
+          "tps_min": 30327.16,
+          "tps_max": 30432.84,
+          "tps_stdev": 53.3,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 30327.16,
+              "tx": 303354,
+              "p50_ms": 0.264,
+              "p95_ms": 0.315,
+              "p99_ms": 0.343,
+              "avg_ms": 0.263
+            },
+            {
+              "status": "ok",
+              "tps": 30432.84,
+              "tx": 304468,
+              "p50_ms": 0.264,
+              "p95_ms": 0.314,
+              "p99_ms": 0.339,
+              "avg_ms": 0.262
+            },
+            {
+              "status": "ok",
+              "tps": 30367.85,
+              "tx": 303711,
+              "p50_ms": 0.264,
+              "p95_ms": 0.315,
+              "p99_ms": 0.339,
+              "avg_ms": 0.263
+            }
+          ]
+        },
+        {
+          "system": "postgres",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 32,
+          "status": "ok",
+          "tps": 35010.78,
+          "tx": 349971,
+          "p50_ms": 0.889,
+          "p95_ms": 1.057,
+          "p99_ms": 1.131,
+          "avg_ms": 0.913,
+          "tps_min": 34982.03,
+          "tps_max": 35136.04,
+          "tps_stdev": 81.89,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 35010.78,
+              "tx": 349971,
+              "p50_ms": 0.889,
+              "p95_ms": 1.057,
+              "p99_ms": 1.131,
+              "avg_ms": 0.913
+            },
+            {
+              "status": "ok",
+              "tps": 35136.04,
+              "tx": 351187,
+              "p50_ms": 0.887,
+              "p95_ms": 1.05,
+              "p99_ms": 1.123,
+              "avg_ms": 0.91
+            },
+            {
+              "status": "ok",
+              "tps": 34982.03,
+              "tx": 349905,
+              "p50_ms": 0.889,
+              "p95_ms": 1.057,
+              "p99_ms": 1.134,
+              "avg_ms": 0.913
+            }
+          ]
+        },
+        {
+          "system": "postgres",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 64,
+          "status": "ok",
+          "tps": 34694.54,
+          "tx": 346329,
+          "p50_ms": 1.8,
+          "p95_ms": 2.056,
+          "p99_ms": 2.213,
+          "avg_ms": 1.843,
+          "tps_min": 34600.3,
+          "tps_max": 34699.68,
+          "tps_stdev": 55.95,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 34600.3,
+              "tx": 345586,
+              "p50_ms": 1.806,
+              "p95_ms": 2.067,
+              "p99_ms": 2.18,
+              "avg_ms": 1.847
+            },
+            {
+              "status": "ok",
+              "tps": 34699.68,
+              "tx": 346524,
+              "p50_ms": 1.802,
+              "p95_ms": 2.052,
+              "p99_ms": 2.174,
+              "avg_ms": 1.842
+            },
+            {
+              "status": "ok",
+              "tps": 34694.54,
+              "tx": 346329,
+              "p50_ms": 1.8,
+              "p95_ms": 2.056,
+              "p99_ms": 2.213,
+              "avg_ms": 1.843
+            }
+          ]
+        },
+        {
+          "system": "postgres",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 1,
+          "status": "ok",
+          "tps": 10050.52,
+          "tx": 100567,
+          "p50_ms": 0.097,
+          "p95_ms": 0.118,
+          "p99_ms": 0.161,
+          "avg_ms": 0.099,
+          "tps_min": 9892.78,
+          "tps_max": 10410.01,
+          "tps_stdev": 265.09,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 10410.01,
+              "tx": 104172,
+              "p50_ms": 0.092,
+              "p95_ms": 0.113,
+              "p99_ms": 0.167,
+              "avg_ms": 0.096
+            },
+            {
+              "status": "ok",
+              "tps": 9892.78,
+              "tx": 99008,
+              "p50_ms": 0.098,
+              "p95_ms": 0.119,
+              "p99_ms": 0.168,
+              "avg_ms": 0.1
+            },
+            {
+              "status": "ok",
+              "tps": 10050.52,
+              "tx": 100567,
+              "p50_ms": 0.097,
+              "p95_ms": 0.118,
+              "p99_ms": 0.161,
+              "avg_ms": 0.099
+            }
+          ]
+        },
+        {
+          "system": "postgres",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 8,
+          "status": "ok",
+          "tps": 31331.14,
+          "tx": 313515,
+          "p50_ms": 0.251,
+          "p95_ms": 0.315,
+          "p99_ms": 0.335,
+          "avg_ms": 0.255,
+          "tps_min": 31280.02,
+          "tps_max": 31359.48,
+          "tps_stdev": 40.27,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 31331.14,
+              "tx": 313515,
+              "p50_ms": 0.251,
+              "p95_ms": 0.315,
+              "p99_ms": 0.335,
+              "avg_ms": 0.255
+            },
+            {
+              "status": "ok",
+              "tps": 31359.48,
+              "tx": 313763,
+              "p50_ms": 0.251,
+              "p95_ms": 0.315,
+              "p99_ms": 0.335,
+              "avg_ms": 0.255
+            },
+            {
+              "status": "ok",
+              "tps": 31280.02,
+              "tx": 312984,
+              "p50_ms": 0.252,
+              "p95_ms": 0.314,
+              "p99_ms": 0.336,
+              "avg_ms": 0.255
+            }
+          ]
+        },
+        {
+          "system": "postgres",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 32,
+          "status": "ok",
+          "tps": 36244.07,
+          "tx": 362213,
+          "p50_ms": 0.855,
+          "p95_ms": 1.041,
+          "p99_ms": 1.14,
+          "avg_ms": 0.882,
+          "tps_min": 36079.57,
+          "tps_max": 36253.88,
+          "tps_stdev": 97.93,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 36253.88,
+              "tx": 362392,
+              "p50_ms": 0.855,
+              "p95_ms": 1.05,
+              "p99_ms": 1.144,
+              "avg_ms": 0.882
+            },
+            {
+              "status": "ok",
+              "tps": 36079.57,
+              "tx": 360653,
+              "p50_ms": 0.858,
+              "p95_ms": 1.05,
+              "p99_ms": 1.15,
+              "avg_ms": 0.886
+            },
+            {
+              "status": "ok",
+              "tps": 36244.07,
+              "tx": 362213,
+              "p50_ms": 0.855,
+              "p95_ms": 1.041,
+              "p99_ms": 1.14,
+              "avg_ms": 0.882
+            }
+          ]
+        },
+        {
+          "system": "postgres",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 64,
+          "status": "ok",
+          "tps": 35717.16,
+          "tx": 356680,
+          "p50_ms": 1.741,
+          "p95_ms": 2.052,
+          "p99_ms": 2.225,
+          "avg_ms": 1.79,
+          "tps_min": 35536.24,
+          "tps_max": 35841.58,
+          "tps_stdev": 153.54,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 35536.24,
+              "tx": 354842,
+              "p50_ms": 1.75,
+              "p95_ms": 2.051,
+              "p99_ms": 2.238,
+              "avg_ms": 1.799
+            },
+            {
+              "status": "ok",
+              "tps": 35717.16,
+              "tx": 356680,
+              "p50_ms": 1.741,
+              "p95_ms": 2.052,
+              "p99_ms": 2.225,
+              "avg_ms": 1.79
+            },
+            {
+              "status": "ok",
+              "tps": 35841.58,
+              "tx": 357918,
+              "p50_ms": 1.736,
+              "p95_ms": 2.05,
+              "p99_ms": 2.206,
+              "avg_ms": 1.784
+            }
+          ]
+        }
+      ]
+    },
+    "ghostpepper": {
+      "checks": {
+        "point_lookup": {
+          "ok": true,
+          "rows": [
+            [
+              "42",
+              "east",
+              "1000000"
+            ]
+          ]
+        },
+        "all_shard_agg": {
+          "ok": true,
+          "rows": [
+            [
+              "new",
+              "75000",
+              "19450000"
+            ],
+            [
+              "paid",
+              "75000",
+              "19475000"
+            ],
+            [
+              "refunded",
+              "75000",
+              "19525000"
+            ],
+            [
+              "shipped",
+              "75000",
+              "19400000"
+            ]
+          ]
+        },
+        "keyed_join": {
+          "ok": true,
+          "rows": [
+            [
+              "42",
+              "east",
+              "3",
+              "990"
+            ]
+          ]
+        },
+        "all_shard_join": {
+          "ok": true,
+          "rows": [
+            [
+              "east",
+              "75000",
+              "19450000"
+            ],
+            [
+              "north",
+              "75000",
+              "19500000"
+            ],
+            [
+              "south",
+              "75000",
+              "19425000"
+            ],
+            [
+              "west",
+              "75000",
+              "19475000"
+            ]
+          ]
+        }
+      },
+      "results": [
+        {
+          "system": "ghostpepper",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 1,
+          "status": "ok",
+          "tps": 1707.95,
+          "tx": 17090,
+          "p50_ms": 0.578,
+          "p95_ms": 0.707,
+          "p99_ms": 0.875,
+          "avg_ms": 0.585,
+          "tps_min": 1560.06,
+          "tps_max": 1802.35,
+          "tps_stdev": 122.13,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 1802.35,
+              "tx": 18038,
+              "p50_ms": 0.547,
+              "p95_ms": 0.671,
+              "p99_ms": 0.857,
+              "avg_ms": 0.554
+            },
+            {
+              "status": "ok",
+              "tps": 1560.06,
+              "tx": 15614,
+              "p50_ms": 0.629,
+              "p95_ms": 0.775,
+              "p99_ms": 0.949,
+              "avg_ms": 0.64
+            },
+            {
+              "status": "ok",
+              "tps": 1707.95,
+              "tx": 17090,
+              "p50_ms": 0.578,
+              "p95_ms": 0.707,
+              "p99_ms": 0.875,
+              "avg_ms": 0.585
+            }
+          ]
+        },
+        {
+          "system": "ghostpepper",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 8,
+          "status": "ok",
+          "tps": 7420.88,
+          "tx": 74264,
+          "p50_ms": 1.065,
+          "p95_ms": 1.223,
+          "p99_ms": 1.328,
+          "avg_ms": 1.077,
+          "tps_min": 7382.91,
+          "tps_max": 7433.72,
+          "tps_stdev": 26.42,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 7382.91,
+              "tx": 73874,
+              "p50_ms": 1.069,
+              "p95_ms": 1.24,
+              "p99_ms": 1.355,
+              "avg_ms": 1.083
+            },
+            {
+              "status": "ok",
+              "tps": 7433.72,
+              "tx": 74348,
+              "p50_ms": 1.064,
+              "p95_ms": 1.223,
+              "p99_ms": 1.32,
+              "avg_ms": 1.075
+            },
+            {
+              "status": "ok",
+              "tps": 7420.88,
+              "tx": 74264,
+              "p50_ms": 1.065,
+              "p95_ms": 1.223,
+              "p99_ms": 1.328,
+              "avg_ms": 1.077
+            }
+          ]
+        },
+        {
+          "system": "ghostpepper",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 32,
+          "status": "ok",
+          "tps": 8936.97,
+          "tx": 89388,
+          "p50_ms": 3.554,
+          "p95_ms": 3.904,
+          "p99_ms": 4.284,
+          "avg_ms": 3.579,
+          "tps_min": 8877.47,
+          "tps_max": 8957.26,
+          "tps_stdev": 41.47,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 8936.97,
+              "tx": 89388,
+              "p50_ms": 3.554,
+              "p95_ms": 3.904,
+              "p99_ms": 4.284,
+              "avg_ms": 3.579
+            },
+            {
+              "status": "ok",
+              "tps": 8957.26,
+              "tx": 89554,
+              "p50_ms": 3.554,
+              "p95_ms": 3.88,
+              "p99_ms": 4.106,
+              "avg_ms": 3.571
+            },
+            {
+              "status": "ok",
+              "tps": 8877.47,
+              "tx": 88809,
+              "p50_ms": 3.573,
+              "p95_ms": 3.93,
+              "p99_ms": 4.23,
+              "avg_ms": 3.603
+            }
+          ]
+        },
+        {
+          "system": "ghostpepper",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 64,
+          "status": "ok",
+          "tps": 8795.3,
+          "tx": 87955,
+          "p50_ms": 7.232,
+          "p95_ms": 7.883,
+          "p99_ms": 8.5,
+          "avg_ms": 7.273,
+          "tps_min": 8755.91,
+          "tps_max": 8861.52,
+          "tps_stdev": 53.37,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 8861.52,
+              "tx": 88617,
+              "p50_ms": 7.193,
+              "p95_ms": 7.747,
+              "p99_ms": 8.246,
+              "avg_ms": 7.219
+            },
+            {
+              "status": "ok",
+              "tps": 8755.91,
+              "tx": 87548,
+              "p50_ms": 7.25,
+              "p95_ms": 7.965,
+              "p99_ms": 8.712,
+              "avg_ms": 7.306
+            },
+            {
+              "status": "ok",
+              "tps": 8795.3,
+              "tx": 87955,
+              "p50_ms": 7.232,
+              "p95_ms": 7.883,
+              "p99_ms": 8.5,
+              "avg_ms": 7.273
+            }
+          ]
+        },
+        {
+          "system": "ghostpepper",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 1,
+          "status": "ok",
+          "tps": 1685.26,
+          "tx": 16864,
+          "p50_ms": 0.575,
+          "p95_ms": 0.744,
+          "p99_ms": 0.906,
+          "avg_ms": 0.593,
+          "tps_min": 1593.65,
+          "tps_max": 1690.76,
+          "tps_stdev": 54.55,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 1685.26,
+              "tx": 16864,
+              "p50_ms": 0.575,
+              "p95_ms": 0.744,
+              "p99_ms": 0.906,
+              "avg_ms": 0.593
+            },
+            {
+              "status": "ok",
+              "tps": 1690.76,
+              "tx": 16920,
+              "p50_ms": 0.568,
+              "p95_ms": 0.743,
+              "p99_ms": 0.914,
+              "avg_ms": 0.591
+            },
+            {
+              "status": "ok",
+              "tps": 1593.65,
+              "tx": 15950,
+              "p50_ms": 0.614,
+              "p95_ms": 0.762,
+              "p99_ms": 0.917,
+              "avg_ms": 0.627
+            }
+          ]
+        },
+        {
+          "system": "ghostpepper",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 8,
+          "status": "ok",
+          "tps": 7181.79,
+          "tx": 71862,
+          "p50_ms": 1.098,
+          "p95_ms": 1.279,
+          "p99_ms": 1.402,
+          "avg_ms": 1.113,
+          "tps_min": 6858.76,
+          "tps_max": 7259.12,
+          "tps_stdev": 212.37,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 7259.12,
+              "tx": 72636,
+              "p50_ms": 1.088,
+              "p95_ms": 1.258,
+              "p99_ms": 1.367,
+              "avg_ms": 1.101
+            },
+            {
+              "status": "ok",
+              "tps": 7181.79,
+              "tx": 71862,
+              "p50_ms": 1.098,
+              "p95_ms": 1.279,
+              "p99_ms": 1.402,
+              "avg_ms": 1.113
+            },
+            {
+              "status": "ok",
+              "tps": 6858.76,
+              "tx": 68640,
+              "p50_ms": 1.138,
+              "p95_ms": 1.404,
+              "p99_ms": 1.605,
+              "avg_ms": 1.165
+            }
+          ]
+        },
+        {
+          "system": "ghostpepper",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 32,
+          "status": "ok",
+          "tps": 8577.34,
+          "tx": 85809,
+          "p50_ms": 3.715,
+          "p95_ms": 4.008,
+          "p99_ms": 4.197,
+          "avg_ms": 3.729,
+          "tps_min": 8487.21,
+          "tps_max": 8591.84,
+          "tps_stdev": 56.69,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 8487.21,
+              "tx": 84907,
+              "p50_ms": 3.751,
+              "p95_ms": 4.08,
+              "p99_ms": 4.312,
+              "avg_ms": 3.769
+            },
+            {
+              "status": "ok",
+              "tps": 8591.84,
+              "tx": 85892,
+              "p50_ms": 3.707,
+              "p95_ms": 3.996,
+              "p99_ms": 4.187,
+              "avg_ms": 3.723
+            },
+            {
+              "status": "ok",
+              "tps": 8577.34,
+              "tx": 85809,
+              "p50_ms": 3.715,
+              "p95_ms": 4.008,
+              "p99_ms": 4.197,
+              "avg_ms": 3.729
+            }
+          ]
+        },
+        {
+          "system": "ghostpepper",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 64,
+          "status": "ok",
+          "tps": 8518.84,
+          "tx": 85175,
+          "p50_ms": 7.464,
+          "p95_ms": 7.924,
+          "p99_ms": 8.594,
+          "avg_ms": 7.509,
+          "tps_min": 8471.04,
+          "tps_max": 8537.96,
+          "tps_stdev": 34.47,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 8471.04,
+              "tx": 84681,
+              "p50_ms": 7.49,
+              "p95_ms": 8.098,
+              "p99_ms": 8.853,
+              "avg_ms": 7.551
+            },
+            {
+              "status": "ok",
+              "tps": 8537.96,
+              "tx": 85364,
+              "p50_ms": 7.46,
+              "p95_ms": 7.932,
+              "p99_ms": 8.405,
+              "avg_ms": 7.493
+            },
+            {
+              "status": "ok",
+              "tps": 8518.84,
+              "tx": 85175,
+              "p50_ms": 7.464,
+              "p95_ms": 7.924,
+              "p99_ms": 8.594,
+              "avg_ms": 7.509
+            }
+          ]
+        }
+      ]
+    },
+    "pgdog": {
+      "checks": {
+        "point_lookup": {
+          "ok": true,
+          "rows": [
+            [
+              "42",
+              "east",
+              "1000000"
+            ]
+          ]
+        },
+        "all_shard_agg": {
+          "ok": true,
+          "rows": [
+            [
+              "new",
+              "75000",
+              "19450000"
+            ],
+            [
+              "paid",
+              "75000",
+              "19475000"
+            ],
+            [
+              "refunded",
+              "75000",
+              "19525000"
+            ],
+            [
+              "shipped",
+              "75000",
+              "19400000"
+            ]
+          ]
+        },
+        "keyed_join": {
+          "ok": true,
+          "rows": [
+            [
+              "42",
+              "east",
+              "3",
+              "990"
+            ]
+          ]
+        },
+        "all_shard_join": {
+          "ok": true,
+          "rows": [
+            [
+              "east",
+              "75000",
+              "19450000"
+            ],
+            [
+              "north",
+              "75000",
+              "19500000"
+            ],
+            [
+              "south",
+              "75000",
+              "19425000"
+            ],
+            [
+              "west",
+              "75000",
+              "19475000"
+            ]
+          ]
+        }
+      },
+      "results": [
+        {
+          "system": "pgdog",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 1,
+          "status": "ok",
+          "tps": 93.61,
+          "tx": 937,
+          "p50_ms": 10.152,
+          "p95_ms": 13.711,
+          "p99_ms": 17.558,
+          "avg_ms": 10.67,
+          "tps_min": 93.28,
+          "tps_max": 94.2,
+          "tps_stdev": 0.47,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 93.61,
+              "tx": 937,
+              "p50_ms": 10.152,
+              "p95_ms": 13.711,
+              "p99_ms": 17.558,
+              "avg_ms": 10.67
+            },
+            {
+              "status": "ok",
+              "tps": 93.28,
+              "tx": 934,
+              "p50_ms": 10.249,
+              "p95_ms": 13.432,
+              "p99_ms": 15.68,
+              "avg_ms": 10.707
+            },
+            {
+              "status": "ok",
+              "tps": 94.2,
+              "tx": 943,
+              "p50_ms": 10.166,
+              "p95_ms": 13.255,
+              "p99_ms": 15.923,
+              "avg_ms": 10.602
+            }
+          ]
+        },
+        {
+          "system": "pgdog",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 8,
+          "status": "ok",
+          "tps": 311.46,
+          "tx": 3122,
+          "p50_ms": 22.912,
+          "p95_ms": 40.246,
+          "p99_ms": 57.742,
+          "avg_ms": 25.66,
+          "tps_min": 210.13,
+          "tps_max": 341.18,
+          "tps_stdev": 68.71,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 210.13,
+              "tx": 2107,
+              "p50_ms": 26.04,
+              "p95_ms": 54.582,
+              "p99_ms": 76.255,
+              "avg_ms": 38.013
+            },
+            {
+              "status": "ok",
+              "tps": 311.46,
+              "tx": 3122,
+              "p50_ms": 22.912,
+              "p95_ms": 40.246,
+              "p99_ms": 57.742,
+              "avg_ms": 25.66
+            },
+            {
+              "status": "ok",
+              "tps": 341.18,
+              "tx": 3422,
+              "p50_ms": 23.376,
+              "p95_ms": 29.219,
+              "p99_ms": 33.322,
+              "avg_ms": 23.424
+            }
+          ]
+        },
+        {
+          "system": "pgdog",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 32,
+          "status": "ok",
+          "tps": 1539.32,
+          "tx": 15427,
+          "p50_ms": 19.038,
+          "p95_ms": 30.701,
+          "p99_ms": 34.123,
+          "avg_ms": 20.743,
+          "tps_min": 1289.08,
+          "tps_max": 1885.77,
+          "tps_stdev": 299.63,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 1289.08,
+              "tx": 12920,
+              "p50_ms": 24.347,
+              "p95_ms": 32.492,
+              "p99_ms": 37.346,
+              "avg_ms": 24.801
+            },
+            {
+              "status": "ok",
+              "tps": 1539.32,
+              "tx": 15427,
+              "p50_ms": 19.038,
+              "p95_ms": 30.701,
+              "p99_ms": 34.123,
+              "avg_ms": 20.743
+            },
+            {
+              "status": "ok",
+              "tps": 1885.77,
+              "tx": 18885,
+              "p50_ms": 16.808,
+              "p95_ms": 21.187,
+              "p99_ms": 24.576,
+              "avg_ms": 16.961
+            }
+          ]
+        },
+        {
+          "system": "pgdog",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 64,
+          "status": "ok",
+          "tps": 4050.09,
+          "tx": 40554,
+          "p50_ms": 15.239,
+          "p95_ms": 24.61,
+          "p99_ms": 28.649,
+          "avg_ms": 15.789,
+          "tps_min": 3380.46,
+          "tps_max": 4612.4,
+          "tps_stdev": 616.75,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 4050.09,
+              "tx": 40554,
+              "p50_ms": 15.239,
+              "p95_ms": 24.61,
+              "p99_ms": 28.649,
+              "avg_ms": 15.789
+            },
+            {
+              "status": "ok",
+              "tps": 3380.46,
+              "tx": 33835,
+              "p50_ms": 18.557,
+              "p95_ms": 27.479,
+              "p99_ms": 31.55,
+              "avg_ms": 18.917
+            },
+            {
+              "status": "ok",
+              "tps": 4612.4,
+              "tx": 46138,
+              "p50_ms": 13.57,
+              "p95_ms": 19.91,
+              "p99_ms": 22.98,
+              "avg_ms": 13.864
+            }
+          ]
+        },
+        {
+          "system": "pgdog",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 1,
+          "status": "ok",
+          "tps": 101.5,
+          "tx": 1016,
+          "p50_ms": 9.789,
+          "p95_ms": 11.896,
+          "p99_ms": 14.44,
+          "avg_ms": 9.84,
+          "tps_min": 99.7,
+          "tps_max": 102.6,
+          "tps_stdev": 1.46,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 101.5,
+              "tx": 1016,
+              "p50_ms": 9.789,
+              "p95_ms": 11.896,
+              "p99_ms": 14.44,
+              "avg_ms": 9.84
+            },
+            {
+              "status": "ok",
+              "tps": 102.6,
+              "tx": 1028,
+              "p50_ms": 9.643,
+              "p95_ms": 11.827,
+              "p99_ms": 14.809,
+              "avg_ms": 9.733
+            },
+            {
+              "status": "ok",
+              "tps": 99.7,
+              "tx": 998,
+              "p50_ms": 9.844,
+              "p95_ms": 12.38,
+              "p99_ms": 15.297,
+              "avg_ms": 10.017
+            }
+          ]
+        },
+        {
+          "system": "pgdog",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 8,
+          "status": "ok",
+          "tps": 374.71,
+          "tx": 3751,
+          "p50_ms": 20.796,
+          "p95_ms": 28.201,
+          "p99_ms": 33.692,
+          "avg_ms": 21.333,
+          "tps_min": 351.12,
+          "tps_max": 418.99,
+          "tps_stdev": 34.46,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 418.99,
+              "tx": 4199,
+              "p50_ms": 18.782,
+              "p95_ms": 23.98,
+              "p99_ms": 26.92,
+              "avg_ms": 19.08
+            },
+            {
+              "status": "ok",
+              "tps": 374.71,
+              "tx": 3751,
+              "p50_ms": 20.796,
+              "p95_ms": 28.201,
+              "p99_ms": 33.692,
+              "avg_ms": 21.333
+            },
+            {
+              "status": "ok",
+              "tps": 351.12,
+              "tx": 3518,
+              "p50_ms": 22.511,
+              "p95_ms": 28.878,
+              "p99_ms": 33.52,
+              "avg_ms": 22.768
+            }
+          ]
+        },
+        {
+          "system": "pgdog",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 32,
+          "status": "ok",
+          "tps": 1244.95,
+          "tx": 12479,
+          "p50_ms": 25.792,
+          "p95_ms": 33.973,
+          "p99_ms": 36.766,
+          "avg_ms": 25.666,
+          "tps_min": 1218.22,
+          "tps_max": 1614.52,
+          "tps_stdev": 221.49,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 1614.52,
+              "tx": 16163,
+              "p50_ms": 18.043,
+              "p95_ms": 30.541,
+              "p99_ms": 34.53,
+              "avg_ms": 19.807
+            },
+            {
+              "status": "ok",
+              "tps": 1244.95,
+              "tx": 12479,
+              "p50_ms": 25.792,
+              "p95_ms": 33.973,
+              "p99_ms": 36.766,
+              "avg_ms": 25.666
+            },
+            {
+              "status": "ok",
+              "tps": 1218.22,
+              "tx": 12212,
+              "p50_ms": 25.927,
+              "p95_ms": 34.29,
+              "p99_ms": 41.168,
+              "avg_ms": 26.23
+            }
+          ]
+        },
+        {
+          "system": "pgdog",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 64,
+          "status": "ok",
+          "tps": 2253.73,
+          "tx": 22544,
+          "p50_ms": 27.515,
+          "p95_ms": 35.325,
+          "p99_ms": 48.001,
+          "avg_ms": 28.358,
+          "tps_min": 2206.55,
+          "tps_max": 2440.42,
+          "tps_stdev": 123.68,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 2440.42,
+              "tx": 24422,
+              "p50_ms": 25.853,
+              "p95_ms": 32.767,
+              "p99_ms": 36.821,
+              "avg_ms": 26.181
+            },
+            {
+              "status": "ok",
+              "tps": 2253.73,
+              "tx": 22544,
+              "p50_ms": 27.515,
+              "p95_ms": 35.325,
+              "p99_ms": 48.001,
+              "avg_ms": 28.358
+            },
+            {
+              "status": "ok",
+              "tps": 2206.55,
+              "tx": 22118,
+              "p50_ms": 28.055,
+              "p95_ms": 36.386,
+              "p99_ms": 46.211,
+              "avg_ms": 28.934
+            }
+          ]
+        }
+      ]
+    },
+    "citus": {
+      "checks": {
+        "point_lookup": {
+          "ok": true,
+          "rows": [
+            [
+              "42",
+              "east",
+              "1000000"
+            ]
+          ]
+        },
+        "all_shard_agg": {
+          "ok": true,
+          "rows": [
+            [
+              "new",
+              "75000",
+              "19450000"
+            ],
+            [
+              "paid",
+              "75000",
+              "19475000"
+            ],
+            [
+              "refunded",
+              "75000",
+              "19525000"
+            ],
+            [
+              "shipped",
+              "75000",
+              "19400000"
+            ]
+          ]
+        },
+        "keyed_join": {
+          "ok": true,
+          "rows": [
+            [
+              "42",
+              "east",
+              "3",
+              "990"
+            ]
+          ]
+        },
+        "all_shard_join": {
+          "ok": true,
+          "rows": [
+            [
+              "east",
+              "75000",
+              "19450000"
+            ],
+            [
+              "north",
+              "75000",
+              "19500000"
+            ],
+            [
+              "south",
+              "75000",
+              "19425000"
+            ],
+            [
+              "west",
+              "75000",
+              "19475000"
+            ]
+          ]
+        }
+      },
+      "results": [
+        {
+          "system": "citus",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 1,
+          "status": "ok",
+          "tps": 1904.59,
+          "tx": 19056,
+          "p50_ms": 0.467,
+          "p95_ms": 0.565,
+          "p99_ms": 0.771,
+          "avg_ms": 0.524,
+          "tps_min": 1315.35,
+          "tps_max": 2029.62,
+          "tps_stdev": 381.45,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 1315.35,
+              "tx": 13159,
+              "p50_ms": 0.417,
+              "p95_ms": 0.871,
+              "p99_ms": 7.08,
+              "avg_ms": 0.759
+            },
+            {
+              "status": "ok",
+              "tps": 1904.59,
+              "tx": 19056,
+              "p50_ms": 0.467,
+              "p95_ms": 0.565,
+              "p99_ms": 0.771,
+              "avg_ms": 0.524
+            },
+            {
+              "status": "ok",
+              "tps": 2029.62,
+              "tx": 20309,
+              "p50_ms": 0.492,
+              "p95_ms": 0.577,
+              "p99_ms": 0.697,
+              "avg_ms": 0.492
+            }
+          ]
+        },
+        {
+          "system": "citus",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 8,
+          "status": "ok",
+          "tps": 9112.64,
+          "tx": 91175,
+          "p50_ms": 0.856,
+          "p95_ms": 1.015,
+          "p99_ms": 1.133,
+          "avg_ms": 0.877,
+          "tps_min": 9080.26,
+          "tps_max": 9119.5,
+          "tps_stdev": 20.96,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 9112.64,
+              "tx": 91175,
+              "p50_ms": 0.856,
+              "p95_ms": 1.015,
+              "p99_ms": 1.133,
+              "avg_ms": 0.877
+            },
+            {
+              "status": "ok",
+              "tps": 9119.5,
+              "tx": 91187,
+              "p50_ms": 0.853,
+              "p95_ms": 1.015,
+              "p99_ms": 1.157,
+              "avg_ms": 0.876
+            },
+            {
+              "status": "ok",
+              "tps": 9080.26,
+              "tx": 90839,
+              "p50_ms": 0.854,
+              "p95_ms": 1.013,
+              "p99_ms": 1.131,
+              "avg_ms": 0.88
+            }
+          ]
+        },
+        {
+          "system": "citus",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 32,
+          "status": "ok",
+          "tps": 6690.35,
+          "tx": 67087,
+          "p50_ms": 3.208,
+          "p95_ms": 23.459,
+          "p99_ms": 32.228,
+          "avg_ms": 4.768,
+          "tps_min": 4986.87,
+          "tps_max": 9416.52,
+          "tps_stdev": 2234.41,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 9416.52,
+              "tx": 94217,
+              "p50_ms": 3.151,
+              "p95_ms": 5.131,
+              "p99_ms": 8.792,
+              "avg_ms": 3.391
+            },
+            {
+              "status": "ok",
+              "tps": 6690.35,
+              "tx": 67087,
+              "p50_ms": 3.208,
+              "p95_ms": 23.459,
+              "p99_ms": 32.228,
+              "avg_ms": 4.768
+            },
+            {
+              "status": "ok",
+              "tps": 4986.87,
+              "tx": 51712,
+              "p50_ms": 3.174,
+              "p95_ms": 23.76,
+              "p99_ms": 40.199,
+              "avg_ms": 6.346
+            }
+          ]
+        },
+        {
+          "system": "citus",
+          "workload": "cross_shard_tx",
+          "protocol": "simple",
+          "clients": 64,
+          "status": "ok",
+          "tps": 9085.29,
+          "tx": 90920,
+          "p50_ms": 5.307,
+          "p95_ms": 15.912,
+          "p99_ms": 31.049,
+          "avg_ms": 7.004,
+          "tps_min": 7079.66,
+          "tps_max": 9114.17,
+          "tps_stdev": 1166.38,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 9114.17,
+              "tx": 91205,
+              "p50_ms": 5.335,
+              "p95_ms": 15.866,
+              "p99_ms": 29.804,
+              "avg_ms": 6.982
+            },
+            {
+              "status": "ok",
+              "tps": 9085.29,
+              "tx": 90920,
+              "p50_ms": 5.307,
+              "p95_ms": 15.912,
+              "p99_ms": 31.049,
+              "avg_ms": 7.004
+            },
+            {
+              "status": "ok",
+              "tps": 7079.66,
+              "tx": 71205,
+              "p50_ms": 6.028,
+              "p95_ms": 31.217,
+              "p99_ms": 55.621,
+              "avg_ms": 8.967
+            }
+          ]
+        },
+        {
+          "system": "citus",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 1,
+          "status": "ok",
+          "tps": 1738.56,
+          "tx": 17394,
+          "p50_ms": 0.419,
+          "p95_ms": 0.584,
+          "p99_ms": 7.028,
+          "avg_ms": 0.573,
+          "tps_min": 1655.34,
+          "tps_max": 1924.7,
+          "tps_stdev": 137.92,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 1924.7,
+              "tx": 19255,
+              "p50_ms": 0.457,
+              "p95_ms": 0.574,
+              "p99_ms": 0.8,
+              "avg_ms": 0.519
+            },
+            {
+              "status": "ok",
+              "tps": 1738.56,
+              "tx": 17394,
+              "p50_ms": 0.419,
+              "p95_ms": 0.584,
+              "p99_ms": 7.028,
+              "avg_ms": 0.573
+            },
+            {
+              "status": "ok",
+              "tps": 1655.34,
+              "tx": 16571,
+              "p50_ms": 0.447,
+              "p95_ms": 0.631,
+              "p99_ms": 6.949,
+              "avg_ms": 0.603
+            }
+          ]
+        },
+        {
+          "system": "citus",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 8,
+          "status": "ok",
+          "tps": 5276.91,
+          "tx": 53083,
+          "p50_ms": 0.863,
+          "p95_ms": 1.163,
+          "p99_ms": 16.167,
+          "avg_ms": 1.509,
+          "tps_min": 4498.86,
+          "tps_max": 9112.45,
+          "tps_stdev": 2469.88,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 5276.91,
+              "tx": 53083,
+              "p50_ms": 0.863,
+              "p95_ms": 1.163,
+              "p99_ms": 16.167,
+              "avg_ms": 1.509
+            },
+            {
+              "status": "ok",
+              "tps": 4498.86,
+              "tx": 44996,
+              "p50_ms": 0.857,
+              "p95_ms": 1.278,
+              "p99_ms": 16.188,
+              "avg_ms": 1.678
+            },
+            {
+              "status": "ok",
+              "tps": 9112.45,
+              "tx": 91169,
+              "p50_ms": 0.853,
+              "p95_ms": 1.03,
+              "p99_ms": 1.165,
+              "avg_ms": 0.877
+            }
+          ]
+        },
+        {
+          "system": "citus",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 32,
+          "status": "ok",
+          "tps": 9451.57,
+          "tx": 94548,
+          "p50_ms": 3.2,
+          "p95_ms": 4.556,
+          "p99_ms": 7.515,
+          "avg_ms": 3.38,
+          "tps_min": 9408.83,
+          "tps_max": 9488.52,
+          "tps_stdev": 39.88,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 9408.83,
+              "tx": 94078,
+              "p50_ms": 3.179,
+              "p95_ms": 4.822,
+              "p99_ms": 7.616,
+              "avg_ms": 3.395
+            },
+            {
+              "status": "ok",
+              "tps": 9488.52,
+              "tx": 94920,
+              "p50_ms": 3.218,
+              "p95_ms": 4.329,
+              "p99_ms": 6.747,
+              "avg_ms": 3.367
+            },
+            {
+              "status": "ok",
+              "tps": 9451.57,
+              "tx": 94548,
+              "p50_ms": 3.2,
+              "p95_ms": 4.556,
+              "p99_ms": 7.515,
+              "avg_ms": 3.38
+            }
+          ]
+        },
+        {
+          "system": "citus",
+          "workload": "cross_shard_tx",
+          "protocol": "prepared",
+          "clients": 64,
+          "status": "ok",
+          "tps": 6437.05,
+          "tx": 64415,
+          "p50_ms": 5.964,
+          "p95_ms": 30.8,
+          "p99_ms": 64.272,
+          "avg_ms": 9.864,
+          "tps_min": 5249.8,
+          "tps_max": 9104.61,
+          "tps_stdev": 1974.21,
+          "reps": [
+            {
+              "status": "ok",
+              "tps": 5249.8,
+              "tx": 52592,
+              "p50_ms": 6.079,
+              "p95_ms": 32.368,
+              "p99_ms": 71.867,
+              "avg_ms": 12.091
+            },
+            {
+              "status": "ok",
+              "tps": 6437.05,
+              "tx": 64415,
+              "p50_ms": 5.964,
+              "p95_ms": 30.8,
+              "p99_ms": 64.272,
+              "avg_ms": 9.864
+            },
+            {
+              "status": "ok",
+              "tps": 9104.61,
+              "tx": 91175,
+              "p50_ms": 5.567,
+              "p95_ms": 15.053,
+              "p99_ms": 25.54,
+              "avg_ms": 6.991
+            }
+          ]
+        }
+      ],
+      "citus_version": "Citus 12.1.5 on arm-apple-darwin25.6.0, compiled by Apple clang version 17.0.0 (clang-1700.0.13.5), 64-bit gitref: v12.1.5"
+    }
+  }
+}

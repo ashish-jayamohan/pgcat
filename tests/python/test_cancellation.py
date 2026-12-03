@@ -82,7 +82,7 @@ servers = [["127.0.0.1", {backend_port}, "primary"]]
     with (tmp_path / "pgcat.log").open("w") as log:
         process = subprocess.Popen([binary, str(config)], stdout=log, stderr=log)
         try:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + utils.PGCAT_START_TIMEOUT
             while True:
                 assert process.poll() is None, "fixture PgCat exited before startup"
                 try:

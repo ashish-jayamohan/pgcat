@@ -6,7 +6,7 @@
 //! is sent: a name must never pair one statement's SQL with another's plan
 //! or effects.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::BytesMut;
@@ -198,6 +198,21 @@ impl StatementPlans {
         self.cached.remove(name)
     }
 
+    /// Forget every statement but those whose cache entry `keeps`.
+    pub fn retain(&mut self, keeps: impl Fn(&Cached) -> bool) {
+        let kept: HashSet<String> = self
+            .cached
+            .iter()
+            .filter(|(_, cached)| keeps(cached))
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.plans.retain(|name, _| kept.contains(name));
+        self.origins.retain(|name, _| kept.contains(name));
+        self.effects.retain(|name, _| kept.contains(name));
+        self.routes.retain(|name, _| kept.contains(name));
+        self.cached.retain(|name, _| kept.contains(name));
+    }
+
     /// The buffered batch went to the server: its changes stand.
     pub fn commit(&mut self) {
         self.journal.clear();
@@ -340,6 +355,22 @@ mod tests {
         assert_eq!(statements.route("s"), None);
         statements.rollback();
         assert_eq!(statements.route("s"), Some(&keyed));
+    }
+
+    #[test]
+    fn retain_forgets_all_of_the_statements_it_doesnt_keep() {
+        let mut statements = StatementPlans::default();
+        for (name, sql) in [("kept", "SELECT 'A'"), ("gone", "SELECT 'B'")] {
+            statements.cache(name.into(), Some(cached(sql, false, None)));
+            statements.set(name.into(), None, None, BEGINS, Route::default());
+        }
+        statements.commit();
+
+        statements.retain(|cached| cached.parse.query() == "SELECT 'A'");
+        assert_eq!(query(&statements, "kept").as_deref(), Some("SELECT 'A'"));
+        assert_eq!(statements.effects("kept"), Some(BEGINS));
+        assert_eq!(query(&statements, "gone"), None);
+        assert_eq!(statements.effects("gone"), None);
     }
 
     fn cached(sql: &str, rewritten: bool, label: Option<Snap>) -> Cached {

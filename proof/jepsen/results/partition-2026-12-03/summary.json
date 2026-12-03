@@ -1,0 +1,122 @@
+{
+ "run": "partition-2026-12-03",
+ "schedule": "partition",
+ "seconds": 600.0,
+ "verdict": {
+  "valid": true,
+  "anomalies": 0,
+  "transfers": {
+   "ok": 658048,
+   "unknown": 66,
+   "fail": 140
+  },
+  "faults": 36,
+  "total_preserved": true,
+  "prepared_left": 0,
+  "acknowledged_lost": 0,
+  "misrouted_transfers": 0,
+  "partial_reads": 0,
+  "partial_reads_percent": 0.0,
+  "reads_off_quiet_percent": 51.886,
+  "reads_off_faulty_percent": 51.162
+ },
+ "total": {
+  "expected": 60000,
+  "shards": 60000,
+  "through_pgcat": 60000
+ },
+ "prepared": {
+  "left_at_end": [],
+  "seen_after_healing": 0,
+  "last_seen_at": null,
+  "healed_at": 602.501879
+ },
+ "decision_rows_left_by_shard": [
+  8,
+  11,
+  8
+ ],
+ "transfers": {
+  "count": 658254,
+  "per_second_ok": 1092.2,
+  "outcome_and_ledger": {
+   "fail / neither": 140,
+   "ok / both": 658048,
+   "unknown / both": 21,
+   "unknown / neither": 45
+  },
+  "errors": {
+   "fail write None consuming input failed: server closed the connection unexpectedly": 78,
+   "unknown commit None consuming input failed: server closed the connection unexpectedly": 66,
+   "fail write 55P03 canceling statement due to lock timeout": 41,
+   "fail write 08006 error receiving data from server: SocketError(\"Error reading message code from socket - Error Kind(UnexpectedEof)\")": 21
+  },
+  "unknown_by_reply": {
+   "None consuming input failed: server closed the connection unexpectedly -> not": 45,
+   "None consuming input failed: server closed the connection unexpectedly -> committed": 21
+  }
+ },
+ "reads": {
+  "quiet": {
+   "reads": 667375,
+   "ok": 667375,
+   "failed": 0,
+   "off": 346274,
+   "off_percent": 51.886,
+   "off_by_min": 1,
+   "off_by_median": 29,
+   "off_by_max": 204,
+   "off_by_mean": 31.49,
+   "off_by_sign": {
+    "over": 179437,
+    "under": 166837
+   }
+  },
+  "around_faults": {
+   "reads": 1877154,
+   "ok": 1877077,
+   "failed": 77,
+   "off": 960351,
+   "off_percent": 51.162,
+   "off_by_min": 1,
+   "off_by_median": 25,
+   "off_by_max": 215,
+   "off_by_mean": 28.34,
+   "off_by_sign": {
+    "over": 448579,
+    "under": 511772
+   }
+  },
+  "fault_tail_seconds": 12
+ },
+ "faults": {
+  "by_kind": {
+   "blackhole_then_drop": 5,
+   "drop": 10,
+   "blackhole": 7,
+   "drop_in_commit": 10,
+   "blackhole_in_commit": 4
+  },
+  "commit_window_triggered": {
+   "drop_in_commit after COMMIT PREPARED: triggered": 5,
+   "blackhole_in_commit after COMMIT PREPARED: triggered": 2,
+   "blackhole_in_commit after PREPARE TRANSACTION: triggered": 1,
+   "blackhole_in_commit after COMMIT: triggered": 1,
+   "drop_in_commit after PREPARE TRANSACTION: triggered": 3,
+   "drop_in_commit after COMMIT: triggered": 2
+  },
+  "nemesis_errors": []
+ },
+ "startup_routing": {
+  "pgcat_starts": 1,
+  "transfers_soon_after_a_start": 3074,
+  "misrouted": 0,
+  "misrouted_soon_after_a_start": 0,
+  "reads_soon_after_a_start": 5764,
+  "partial_reads": 0,
+  "partial_reads_soon_after_a_start": 0,
+  "startup_seconds": 2
+ },
+ "stuck_clients": 0,
+ "anomalies": []
+}

@@ -6,6 +6,8 @@
 //! equal, as every table is sharded on the same column. A table that isn't
 //! sharded is whole on every shard.
 
+use std::collections::HashSet;
+
 use crate::query_router::node;
 use crate::schema::Schema;
 use crate::sql::{ast, Statement};
@@ -18,10 +20,18 @@ type Groups<'a> = Vec<Vec<&'a str>>;
 /// `a` and `b` of `a.key = b.key`.
 type Equal<'a> = Vec<(&'a str, &'a str)>;
 
+/// A literal or `$param` value compared to the sharding key in a `WHERE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyValue {
+    Literal(String),
+    Param(i32),
+}
+
 /// How many sharded tables a statement joins, if they are co-located: the
 /// `target` it writes, if it writes one, and the tables of its `from`,
-/// which `condition` filters the rows of. `key` is the sharding key's
-/// column, in lowercase.
+/// which `condition` filters the rows of (including `IN`, `EXISTS` and
+/// correlated scalar subqueries on the sharding key). `key` is the sharding
+/// key's column, in lowercase.
 pub fn colocated(
     target: Option<&ast::RangeVar>,
     from: &[ast::Node],
@@ -29,46 +39,224 @@ pub fn colocated(
     schema: &Schema,
     key: &str,
 ) -> Option<usize> {
+    let empty = HashSet::new();
+    colocated_with(target, from, condition, &[], &empty, schema, key, false).map(|(n, _)| n)
+}
+
+/// Like [`colocated`], for a statement routed to one shard by its key: also
+/// walks `extra` expression lists (target list, SET, RETURNING), ignores
+/// already-validated `ctes`, and returns the outer `condition`'s sharding key
+/// value if it filters on one.
+pub fn colocated_keyed(
+    target: Option<&ast::RangeVar>,
+    from: &[ast::Node],
+    condition: Option<&Statement>,
+    extra: &[&[ast::Node]],
+    ctes: &HashSet<String>,
+    schema: &Schema,
+    key: &str,
+) -> Option<(usize, Option<KeyValue>)> {
+    colocated_with(target, from, condition, extra, ctes, schema, key, true)
+}
+
+/// Like [`colocated_keyed`], for an `INSERT` into a sharded target with
+/// optional `VALUES`, `ON CONFLICT DO UPDATE`, and `RETURNING` subqueries.
+pub fn colocated_insert(
+    insert: &ast::InsertStmt,
+    ctes: &HashSet<String>,
+    schema: &Schema,
+    key: &str,
+) -> Option<usize> {
+    let target = insert.relation.as_ref()?;
+    let groups = table(target, ctes, schema)?;
+    let [tables] = groups.as_slice() else {
+        return None;
+    };
+    let values = match node(&insert.select_stmt) {
+        Some(Statement::SelectStmt(select))
+            if !select.values_lists.is_empty()
+                && select.from_clause.is_empty()
+                && select.target_list.is_empty() =>
+        {
+            Some(select.values_lists.as_slice())
+        }
+        _ => None,
+    };
+    let outer_key = values.and_then(|rows| insert_key(&insert.cols, rows, key));
+    let mut nested = 0;
+    if let Some(rows) = values {
+        for row in rows {
+            if let Some(Statement::List(items)) = &row.node {
+                for item in &items.items {
+                    nested += sublinks(
+                        item.node.as_ref(),
+                        &[],
+                        false,
+                        false,
+                        outer_key.as_ref(),
+                        ctes,
+                        schema,
+                        key,
+                    );
+                }
+            }
+        }
+    }
+    let mut conflict_outer = tables.clone();
+    conflict_outer.push("excluded");
+    if let Some(conflict) = &insert.on_conflict_clause {
+        nested += sublinks(
+            node(&conflict.where_clause),
+            &conflict_outer,
+            false,
+            false,
+            outer_key.as_ref(),
+            ctes,
+            schema,
+            key,
+        );
+        for item in &conflict.target_list {
+            nested += sublinks(
+                item.node.as_ref(),
+                &conflict_outer,
+                false,
+                false,
+                outer_key.as_ref(),
+                ctes,
+                schema,
+                key,
+            );
+        }
+    }
+    for item in &insert.returning_list {
+        nested += sublinks(
+            item.node.as_ref(),
+            tables,
+            true,
+            false,
+            outer_key.as_ref(),
+            ctes,
+            schema,
+            key,
+        );
+    }
+    Some(tables.len() + nested)
+}
+
+/// The single literal or `$param` value for `key` if every row in `rows`
+/// inserts that exact same value for the column named `key`.
+fn insert_key(cols: &[ast::Node], rows: &[ast::Node], key: &str) -> Option<KeyValue> {
+    let col = cols.iter().position(
+        |c| matches!(&c.node, Some(Statement::ResTarget(t)) if t.name.to_lowercase() == key),
+    )?;
+    let mut found: Option<KeyValue> = None;
+    for row in rows {
+        let Some(Statement::List(items)) = &row.node else {
+            return None;
+        };
+        let value = key_value(items.items.get(col).and_then(|n| n.node.as_ref()))?;
+        if found.as_ref().is_some_and(|prev| prev != &value) {
+            return None;
+        }
+        found = Some(value);
+    }
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
+fn colocated_with(
+    target: Option<&ast::RangeVar>,
+    from: &[ast::Node],
+    condition: Option<&Statement>,
+    extra: &[&[ast::Node]],
+    ctes: &HashSet<String>,
+    schema: &Schema,
+    key: &str,
+    allow_keyed_sublinks: bool,
+) -> Option<(usize, Option<KeyValue>)> {
     let mut groups = Groups::new();
     if let Some(target) = target {
-        groups.extend(table(target, schema)?);
+        groups.extend(table(target, ctes, schema)?);
     }
     for item in from {
-        groups.extend(joined(item, schema, key)?);
+        groups.extend(joined(item, ctes, schema, key)?);
     }
     // The condition keeps the rows of them all that match it.
     let mut equal = Equal::new();
     equalities(condition, key, &mut equal);
     match merged(groups, &equal).as_slice() {
-        [tables] => Some(tables.len()),
+        [tables] => {
+            let outer_plain =
+                plain_from_names(from).map(|names| names.len() + usize::from(target.is_some()));
+            let outer_all_sharded = outer_plain == Some(tables.len());
+            let outer_key = key_filter(condition, tables, outer_all_sharded, key);
+            let sublink_key = allow_keyed_sublinks.then_some(outer_key.as_ref()).flatten();
+            let mut nested = sublinks(
+                condition,
+                tables,
+                outer_all_sharded,
+                false,
+                sublink_key,
+                ctes,
+                schema,
+                key,
+            );
+            for list in extra {
+                for item in *list {
+                    nested += sublinks(
+                        item.node.as_ref(),
+                        tables,
+                        outer_all_sharded,
+                        false,
+                        sublink_key,
+                        ctes,
+                        schema,
+                        key,
+                    );
+                }
+            }
+            Some((tables.len() + nested, outer_key))
+        }
         _ => None,
     }
 }
 
 /// A table by the name the statement calls it, if it's sharded.
-fn table<'a>(table: &'a ast::RangeVar, schema: &Schema) -> Option<Groups<'a>> {
+fn table<'a>(
+    table: &'a ast::RangeVar,
+    ctes: &HashSet<String>,
+    schema: &Schema,
+) -> Option<Groups<'a>> {
     let name = match &table.alias {
         // `orders o (a, b)` renames the columns: `o.a` may be the key.
         Some(alias) if !alias.colnames.is_empty() => return None,
         Some(alias) => &alias.aliasname,
         None => &table.relname,
     };
+    if table.schemaname.is_empty() && ctes.contains(&table.relname.to_lowercase()) {
+        return Some(vec![]);
+    }
     let sharded = schema.is_sharded(&table.schemaname, &table.relname)?;
     Some(Vec::from_iter(sharded.then(|| vec![name.as_str()])))
 }
 
 /// The sharded tables of an item of a FROM. `None` if its rows aren't each
 /// shard's share of them, whatever is done with them next.
-fn joined<'a>(item: &'a ast::Node, schema: &Schema, key: &str) -> Option<Groups<'a>> {
+fn joined<'a>(
+    item: &'a ast::Node,
+    ctes: &HashSet<String>,
+    schema: &Schema,
+    key: &str,
+) -> Option<Groups<'a>> {
     use ast::JoinType::{JoinFull, JoinInner, JoinLeft, JoinRight};
 
     match item.node.as_ref()? {
-        Statement::RangeVar(named) => table(named, schema),
+        Statement::RangeVar(named) => table(named, ctes, schema),
         // `(a JOIN b) AS j` hides the names of its tables, and NATURAL the
         // columns it joins on.
         Statement::JoinExpr(join) if join.alias.is_none() && !join.is_natural => {
-            let left = joined(join.larg.as_deref()?, schema, key)?;
-            let right = joined(join.rarg.as_deref()?, schema, key)?;
+            let left = joined(join.larg.as_deref()?, ctes, schema, key)?;
+            let right = joined(join.rarg.as_deref()?, ctes, schema, key)?;
 
             let mut equal = Equal::new();
             equalities(node(&join.quals), key, &mut equal);
@@ -139,15 +327,27 @@ fn merged<'a>(mut groups: Groups<'a>, equal: &Equal) -> Groups<'a> {
 
 /// The tables of each `a.key = b.key` in a condition, through its ANDs.
 fn equalities<'a>(condition: Option<&'a Statement>, key: &str, equal: &mut Equal<'a>) {
+    equalities_with(condition, key, false, equal);
+}
+
+/// Like [`equalities`], optionally also accepting `IS NOT DISTINCT FROM`
+/// (safe when the outer key is proven non-NULL by a `key = <val>` filter).
+fn equalities_with<'a>(
+    condition: Option<&'a Statement>,
+    key: &str,
+    not_distinct: bool,
+    equal: &mut Equal<'a>,
+) {
     match condition {
         Some(Statement::BoolExpr(all)) if all.boolop() == ast::BoolExprType::AndExpr => {
             for condition in &all.args {
-                equalities(condition.node.as_ref(), key, equal);
+                equalities_with(condition.node.as_ref(), key, not_distinct, equal);
             }
         }
         Some(Statement::AExpr(equals))
-            if equals.kind() == ast::AExprKind::AexprOp
-                && matches!(equals.name.as_slice(), [name] if is_string(name, "=")) =>
+            if (equals.kind() == ast::AExprKind::AexprOp
+                && matches!(equals.name.as_slice(), [name] if is_string(name, "=")))
+                || (not_distinct && equals.kind() == ast::AExprKind::AexprNotDistinct) =>
         {
             let tables = (
                 table_of(node(&equals.lexpr), key),
@@ -161,9 +361,42 @@ fn equalities<'a>(condition: Option<&'a Statement>, key: &str, equal: &mut Equal
     }
 }
 
-/// The table of `table.key`, if `value` is that.
+/// Unwraps injective type casts (like `::int`, `::bigint`, `::text`, `::uuid`)
+/// around a key column reference.
+fn unwrap_key_cast(value: Option<&Statement>) -> Option<&Statement> {
+    let mut current = value?;
+    while let Statement::TypeCast(cast) = current {
+        let Some(ty) = &cast.type_name else {
+            return None;
+        };
+        if !ty.array_bounds.is_empty() {
+            return None;
+        }
+        let name = match ty.names.as_slice() {
+            [ast::Node {
+                node: Some(Statement::String(schema)),
+            }, ast::Node {
+                node: Some(Statement::String(name)),
+            }] if schema.sval == "pg_catalog" => name.sval.as_str(),
+            [ast::Node {
+                node: Some(Statement::String(name)),
+            }] => name.sval.as_str(),
+            _ => return None,
+        };
+        if !matches!(
+            name,
+            "int2" | "int4" | "int8" | "numeric" | "text" | "varchar" | "bpchar" | "uuid"
+        ) {
+            return None;
+        }
+        current = node(&cast.arg)?;
+    }
+    Some(current)
+}
+
+/// The table of `table.key` (possibly with an injective cast), if `value` is that.
 fn table_of<'a>(value: Option<&'a Statement>, key: &str) -> Option<&'a str> {
-    let Statement::ColumnRef(column) = value? else {
+    let Statement::ColumnRef(column) = unwrap_key_cast(value)? else {
         return None;
     };
     match column.fields.as_slice() {
@@ -176,6 +409,336 @@ fn table_of<'a>(value: Option<&'a Statement>, key: &str) -> Option<&'a str> {
         }
         _ => None,
     }
+}
+
+/// How many sharded tables appear inside co-located `IN`, `EXISTS`, `NOT EXISTS`
+/// and correlated scalar subqueries of `expr`, where `outer` are the outer
+/// query's co-located sharded table names. `NOT IN` and `NOT (... IN ...)`
+/// are never pushed across shards because a NULL on another shard changes the
+/// global result; when `outer_key` is `Some`, a subquery filtered on that exact
+/// same literal or `$param` is also co-located.
+#[allow(clippy::too_many_arguments)]
+fn sublinks(
+    expr: Option<&Statement>,
+    outer: &[&str],
+    outer_all_sharded: bool,
+    negated: bool,
+    outer_key: Option<&KeyValue>,
+    ctes: &HashSet<String>,
+    schema: &Schema,
+    key: &str,
+) -> usize {
+    let walk = |child: Option<&Statement>, neg: bool| {
+        sublinks(
+            child,
+            outer,
+            outer_all_sharded,
+            neg,
+            outer_key,
+            ctes,
+            schema,
+            key,
+        )
+    };
+    let walk_all = |items: &[ast::Node], neg: bool| -> usize {
+        items.iter().map(|arg| walk(arg.node.as_ref(), neg)).sum()
+    };
+    match expr {
+        Some(Statement::BoolExpr(expr)) => {
+            let neg = negated || expr.boolop() == ast::BoolExprType::NotExpr;
+            walk_all(&expr.args, neg)
+        }
+        Some(Statement::SubLink(link)) => sublink(
+            link,
+            outer,
+            outer_all_sharded,
+            negated,
+            outer_key,
+            ctes,
+            schema,
+            key,
+        )
+        .unwrap_or(0),
+        Some(Statement::ResTarget(res)) => walk(node(&res.val), negated),
+        Some(Statement::TypeCast(cast)) => walk(node(&cast.arg), negated),
+        Some(Statement::AExpr(expr)) => {
+            walk(node(&expr.lexpr), negated) + walk(node(&expr.rexpr), negated)
+        }
+        Some(Statement::FuncCall(call)) => {
+            walk_all(&call.args, negated) + walk(node(&call.agg_filter), negated)
+        }
+        Some(Statement::CoalesceExpr(expr)) => walk_all(&expr.args, negated),
+        Some(Statement::CaseExpr(expr)) => {
+            walk(node(&expr.arg), negated)
+                + walk_all(&expr.args, negated)
+                + walk(node(&expr.defresult), negated)
+        }
+        Some(Statement::CaseWhen(when)) => {
+            walk(node(&when.expr), negated) + walk(node(&when.result), negated)
+        }
+        Some(Statement::NullTest(test)) => walk(node(&test.arg), negated),
+        Some(Statement::BooleanTest(test)) => walk(node(&test.arg), negated),
+        Some(Statement::ArrayExpr(arr)) => walk_all(&arr.elements, negated),
+        Some(Statement::RowExpr(row)) => walk_all(&row.args, negated),
+        _ => 0,
+    }
+}
+
+/// How many sharded tables a single `SubLink` holds, if it is co-located with
+/// `outer`: every row it reads for an outer row lives on that outer row's shard.
+#[allow(clippy::too_many_arguments)]
+fn sublink(
+    link: &ast::SubLink,
+    outer: &[&str],
+    outer_all_sharded: bool,
+    negated: bool,
+    outer_key: Option<&KeyValue>,
+    ctes: &HashSet<String>,
+    schema: &Schema,
+    key: &str,
+) -> Option<usize> {
+    use ast::SubLinkType::{AnySublink, ExistsSublink, ExprSublink};
+
+    let Statement::SelectStmt(select) = node(&link.subselect)? else {
+        return None;
+    };
+    if select.op() != ast::SetOperation::SetopNone || select.with_clause.is_some() {
+        return None;
+    }
+
+    // Inner FROM must be only plain tables / unaliased joins of plain tables
+    // (no VALUES, set-returning functions, subqueries, or renamed columns).
+    let inner_names = plain_from_names(&select.from_clause)?;
+    let mut groups = Groups::new();
+    for item in &select.from_clause {
+        groups.extend(joined(item, ctes, schema, key)?);
+    }
+    let inner_sharded: usize = groups.iter().map(Vec::len).sum();
+    if inner_sharded == 0 {
+        return None;
+    }
+    let where_node = node(&select.where_clause);
+
+    let correlate = || {
+        let outer_visible: Vec<&str> = outer
+            .iter()
+            .copied()
+            .filter(|name| !inner_names.contains(name))
+            .collect();
+        if outer_visible.is_empty() {
+            return None;
+        }
+        let mut equal = Equal::new();
+        equalities_with(where_node, key, outer_key.is_some(), &mut equal);
+        let mut all_groups = Vec::with_capacity(groups.len() + 1);
+        all_groups.push(outer_visible);
+        all_groups.extend(groups.clone());
+        match merged(all_groups, &equal).as_slice() {
+            [all] => {
+                let nested = sublinks(where_node, all, false, false, outer_key, ctes, schema, key);
+                Some(inner_sharded + nested)
+            }
+            _ => None,
+        }
+    };
+
+    let correlated = match link.sub_link_type() {
+        ExistsSublink | ExprSublink => correlate(),
+        AnySublink if !negated => {
+            let is_eq = link.oper_name.is_empty()
+                || matches!(link.oper_name.as_slice(), [op] if is_string(op, "="));
+            let uncorrelated = if !is_eq
+                || !is_key_of(node(&link.testexpr), outer, outer_all_sharded, key)
+                || select.limit_count.is_some()
+                || select.limit_offset.is_some()
+                || !select.window_clause.is_empty()
+            {
+                None
+            } else {
+                let mut equal = Equal::new();
+                equalities(where_node, key, &mut equal);
+                let inner = merged(groups.clone(), &equal);
+                match (inner.as_slice(), select.target_list.as_slice()) {
+                    (
+                        [inner_tables],
+                        [ast::Node {
+                            node: Some(Statement::ResTarget(target)),
+                        }],
+                    ) => {
+                        let inner_all_sharded = inner_names.len() == inner_tables.len();
+                        if is_key_of(node(&target.val), inner_tables, inner_all_sharded, key) {
+                            let nested = sublinks(
+                                where_node,
+                                inner_tables,
+                                inner_all_sharded,
+                                false,
+                                outer_key,
+                                ctes,
+                                schema,
+                                key,
+                            );
+                            Some(inner_tables.len() + nested)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            uncorrelated.or_else(correlate)
+        }
+        AnySublink if outer_key.is_some() => correlate(),
+        _ => None,
+    };
+    if correlated.is_some() {
+        return correlated;
+    }
+
+    // In a statement filtered on a sharding key literal or `$param`, an inner
+    // SELECT filtered on that exact same literal or `$param` reads only that
+    // shard's rows.
+    if let Some(expected) = outer_key {
+        let mut equal = Equal::new();
+        equalities(where_node, key, &mut equal);
+        let inner = merged(groups, &equal);
+        if let [inner_tables] = inner.as_slice() {
+            let inner_all_sharded = inner_names.len() == inner_tables.len();
+            if has_matching_key(where_node, inner_tables, inner_all_sharded, key, expected) {
+                let nested = sublinks(
+                    where_node,
+                    inner_tables,
+                    inner_all_sharded,
+                    false,
+                    Some(expected),
+                    ctes,
+                    schema,
+                    key,
+                );
+                return Some(inner_tables.len() + nested);
+            }
+        }
+    }
+    None
+}
+
+/// The literal or `$param` value of a top-level AND-conjunct `key = <val>`
+/// for one of `tables`.
+fn key_filter(
+    condition: Option<&Statement>,
+    tables: &[&str],
+    all_sharded: bool,
+    key: &str,
+) -> Option<KeyValue> {
+    match condition {
+        Some(Statement::BoolExpr(all)) if all.boolop() == ast::BoolExprType::AndExpr => all
+            .args
+            .iter()
+            .find_map(|arg| key_filter(arg.node.as_ref(), tables, all_sharded, key)),
+        Some(Statement::AExpr(eq))
+            if eq.kind() == ast::AExprKind::AexprOp
+                && matches!(eq.name.as_slice(), [name] if is_string(name, "=")) =>
+        {
+            let left = node(&eq.lexpr);
+            let right = node(&eq.rexpr);
+            if is_key_of(left, tables, all_sharded, key) {
+                key_value(right)
+            } else if is_key_of(right, tables, all_sharded, key) {
+                key_value(left)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `condition` has a top-level AND-conjunct `key = expected` for one of `tables`.
+fn has_matching_key(
+    condition: Option<&Statement>,
+    tables: &[&str],
+    all_sharded: bool,
+    key: &str,
+    expected: &KeyValue,
+) -> bool {
+    match condition {
+        Some(Statement::BoolExpr(all)) if all.boolop() == ast::BoolExprType::AndExpr => all
+            .args
+            .iter()
+            .any(|arg| has_matching_key(arg.node.as_ref(), tables, all_sharded, key, expected)),
+        Some(Statement::AExpr(eq))
+            if eq.kind() == ast::AExprKind::AexprOp
+                && matches!(eq.name.as_slice(), [name] if is_string(name, "=")) =>
+        {
+            let left = node(&eq.lexpr);
+            let right = node(&eq.rexpr);
+            (is_key_of(left, tables, all_sharded, key)
+                && key_value(right).as_ref() == Some(expected))
+                || (is_key_of(right, tables, all_sharded, key)
+                    && key_value(left).as_ref() == Some(expected))
+        }
+        _ => false,
+    }
+}
+
+/// The literal or `$param` value of `value`, unwrapping type casts.
+fn key_value(value: Option<&Statement>) -> Option<KeyValue> {
+    use ast::a_const::Val;
+
+    match value {
+        Some(Statement::AConst(constant)) => match constant.val.as_ref()? {
+            Val::Ival(number) => Some(KeyValue::Literal(number.ival.to_string())),
+            Val::Fval(number) => Some(KeyValue::Literal(number.fval.clone())),
+            Val::Sval(string) => Some(KeyValue::Literal(string.sval.clone())),
+            _ => None,
+        },
+        Some(Statement::ParamRef(p)) if p.number > 0 => Some(KeyValue::Param(p.number)),
+        Some(Statement::TypeCast(cast)) => key_value(node(&cast.arg)),
+        _ => None,
+    }
+}
+
+/// Whether `value` is the sharding key of one of `tables` (either `table.key`
+/// or, when every table in scope is a plain sharded table, a bare `key`).
+fn is_key_of(value: Option<&Statement>, tables: &[&str], all_sharded: bool, key: &str) -> bool {
+    let Some(Statement::ColumnRef(column)) = unwrap_key_cast(value) else {
+        return false;
+    };
+    match column.fields.as_slice() {
+        [col] => all_sharded && is_key(col, key),
+        [ast::Node {
+            node: Some(Statement::String(table)),
+        }, col] => is_key(col, key) && tables.contains(&table.sval.as_str()),
+        _ => false,
+    }
+}
+
+/// Every table name (or alias) in `from`, if `from` contains only plain tables
+/// and unaliased non-NATURAL joins of plain tables; `None` otherwise.
+fn plain_from_names<'a>(from: &'a [ast::Node]) -> Option<Vec<&'a str>> {
+    let mut names = vec![];
+    for item in from {
+        match item.node.as_ref()? {
+            Statement::RangeVar(table)
+                if table.alias.as_ref().is_none_or(|a| a.colnames.is_empty()) =>
+            {
+                let name = match &table.alias {
+                    Some(alias) => alias.aliasname.as_str(),
+                    None => table.relname.as_str(),
+                };
+                names.push(name);
+            }
+            Statement::JoinExpr(join) if join.alias.is_none() && !join.is_natural => {
+                names.extend(plain_from_names(std::slice::from_ref(
+                    join.larg.as_deref()?,
+                ))?);
+                names.extend(plain_from_names(std::slice::from_ref(
+                    join.rarg.as_deref()?,
+                ))?);
+            }
+            _ => return None,
+        }
+    }
+    Some(names)
 }
 
 /// Whether a name is the sharding key's column.
@@ -350,6 +913,102 @@ mod tests {
             ("UPDATE a SET x = b.x FROM b", None),
             ("UPDATE a t SET x = b.x FROM b WHERE b.key = a.key", None),
             ("UPDATE r SET x = 1", None),
+        ] {
+            assert_eq!(colocated_in(sql), tables, "{sql}");
+        }
+    }
+
+    #[test]
+    fn sublinks_on_the_sharding_key_are_colocated() {
+        for (sql, tables) in [
+            (
+                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.key = a.key)",
+                2,
+            ),
+            (
+                "SELECT * FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.key = a.key AND b.x > 0)",
+                2,
+            ),
+            (
+                "SELECT * FROM a WHERE a.x = 1 OR EXISTS (SELECT 1 FROM b WHERE b.key = a.key)",
+                2,
+            ),
+            (
+                "SELECT * FROM a WHERE key IN (SELECT key FROM b WHERE b.x > 0)",
+                2,
+            ),
+            (
+                "SELECT * FROM a WHERE a.key = ANY (SELECT b.key FROM b)",
+                2,
+            ),
+            // Nested sublink on the key.
+            (
+                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.key = a.key AND b.key IN (SELECT c.key FROM c))",
+                3,
+            ),
+            // Sublink joining two sharded tables on the key.
+            (
+                "SELECT * FROM a WHERE a.key IN (SELECT b.key FROM b JOIN c ON b.key = c.key)",
+                3,
+            ),
+            // Reference table inside EXISTS.
+            (
+                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM r WHERE r.x = a.x)",
+                1,
+            ),
+        ] {
+            assert_eq!(colocated_in(sql), Some(tables), "{sql}");
+        }
+
+        // Sublinks NOT on the key (or NOT IN / shadowed / non-table FROM) don't count their sharded tables.
+        for (sql, tables) in [
+            ("SELECT * FROM a WHERE key NOT IN (SELECT key FROM b)", Some(1)),
+            (
+                "SELECT * FROM a WHERE NOT (a.key IN (SELECT b.key FROM b))",
+                Some(1),
+            ),
+            (
+                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b, (VALUES (1)) a(key) WHERE b.key = a.key)",
+                Some(1),
+            ),
+            (
+                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b, generate_series(1, 1) a(key) WHERE b.key = a.key)",
+                Some(1),
+            ),
+            (
+                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b, (SELECT 1 AS key) a WHERE b.key = a.key)",
+                Some(1),
+            ),
+            (
+                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM generate_series(1, 2) AS key WHERE key IN (SELECT key FROM b))",
+                Some(1),
+            ),
+            (
+                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.x = a.x)",
+                Some(1),
+            ),
+            (
+                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.key = a.key OR b.x = 1)",
+                Some(1),
+            ),
+            (
+                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM a WHERE a.key = a.key)",
+                Some(1),
+            ),
+            ("SELECT * FROM a WHERE x IN (SELECT x FROM b)", Some(1)),
+            ("SELECT * FROM a WHERE key IN (SELECT x FROM b)", Some(1)),
+            (
+                "SELECT * FROM a WHERE key IN (SELECT key FROM b LIMIT 5)",
+                Some(1),
+            ),
+            (
+                "SELECT * FROM a WHERE key = (SELECT max(key) FROM b)",
+                Some(1),
+            ),
+            (
+                "SELECT * FROM r WHERE EXISTS (SELECT 1 FROM a WHERE a.x = r.x)",
+                None,
+            ),
         ] {
             assert_eq!(colocated_in(sql), tables, "{sql}");
         }

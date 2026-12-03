@@ -581,7 +581,7 @@ pub(crate) async fn reload_now(client_server_map: ClientServerMap) -> Result<Vec
     info!("Reloading config");
 
     reload_config(client_server_map).await?;
-    load_schemas();
+    load_schemas().await;
 
     get_config().show();
 

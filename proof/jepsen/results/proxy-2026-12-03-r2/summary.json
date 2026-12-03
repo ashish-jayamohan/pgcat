@@ -1,0 +1,115 @@
+{
+ "run": "proxy-2026-12-03-r2",
+ "schedule": "proxy",
+ "seconds": 600.0,
+ "verdict": {
+  "valid": true,
+  "anomalies": 0,
+  "transfers": {
+   "ok": 949683,
+   "unknown": 126,
+   "fail": 162
+  },
+  "faults": 36,
+  "total_preserved": true,
+  "prepared_left": 0,
+  "acknowledged_lost": 0,
+  "misrouted_transfers": 0,
+  "partial_reads": 0,
+  "partial_reads_percent": 0.0,
+  "reads_off_quiet_percent": 46.297,
+  "reads_off_faulty_percent": 48.035
+ },
+ "total": {
+  "expected": 60000,
+  "shards": 60000,
+  "through_pgcat": 60000
+ },
+ "prepared": {
+  "left_at_end": [],
+  "seen_after_healing": 0,
+  "last_seen_at": null,
+  "healed_at": 601.417004
+ },
+ "decision_rows_left_by_shard": [
+  12,
+  17,
+  11
+ ],
+ "transfers": {
+  "count": 949971,
+  "per_second_ok": 1585.2,
+  "outcome_and_ledger": {
+   "fail / neither": 162,
+   "ok / both": 949683,
+   "unknown / both": 52,
+   "unknown / neither": 74
+  },
+  "errors": {
+   "fail write None consuming input failed: server closed the connection unexpectedly": 145,
+   "unknown commit None consuming input failed: server closed the connection unexpectedly": 126,
+   "fail begin None consuming input failed: server closed the connection unexpectedly": 17
+  },
+  "unknown_by_reply": {
+   "None consuming input failed: server closed the connection unexpectedly -> not": 74,
+   "None consuming input failed: server closed the connection unexpectedly -> committed": 52
+  }
+ },
+ "reads": {
+  "quiet": {
+   "reads": 653116,
+   "ok": 653116,
+   "failed": 0,
+   "off": 302370,
+   "off_percent": 46.297,
+   "off_by_min": 1,
+   "off_by_median": 27,
+   "off_by_max": 199,
+   "off_by_mean": 28.94,
+   "off_by_sign": {
+    "over": 152043,
+    "under": 150327
+   }
+  },
+  "around_faults": {
+   "reads": 1556374,
+   "ok": 1556302,
+   "failed": 72,
+   "off": 747575,
+   "off_percent": 48.035,
+   "off_by_min": 1,
+   "off_by_median": 28,
+   "off_by_max": 243,
+   "off_by_mean": 30.06,
+   "off_by_sign": {
+    "over": 368920,
+    "under": 378655
+   }
+  },
+  "fault_tail_seconds": 12
+ },
+ "faults": {
+  "by_kind": {
+   "kill_proxy_in_commit": 17,
+   "kill_proxy": 19
+  },
+  "commit_window_triggered": {
+   "kill_proxy_in_commit after COMMIT PREPARED: triggered": 8,
+   "kill_proxy_in_commit after PREPARE TRANSACTION: triggered": 7,
+   "kill_proxy_in_commit after COMMIT: triggered": 2
+  },
+  "nemesis_errors": []
+ },
+ "startup_routing": {
+  "pgcat_starts": 37,
+  "transfers_soon_after_a_start": 128721,
+  "misrouted": 0,
+  "misrouted_soon_after_a_start": 0,
+  "reads_soon_after_a_start": 263950,
+  "partial_reads": 0,
+  "partial_reads_soon_after_a_start": 0,
+  "startup_seconds": 2
+ },
+ "stuck_clients": 0,
+ "anomalies": []
+}

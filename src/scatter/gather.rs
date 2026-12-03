@@ -9,14 +9,15 @@ use std::str::FromStr;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use super::sorted::Merge;
-use super::{Aggregate, Local, Plan};
+use super::{Aggregate, Count, Local, Plan};
 use crate::codec::{
     convert, float_text, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID,
+    TEXT_OID, VARCHAR_OID,
 };
 use crate::errors::Error;
 use crate::messages::{
     column_formats, command_complete, error_message, simple_query, split_messages, with_sqlstate,
-    DataRow, RowDescription,
+    BindParams, DataRow, RowDescription,
 };
 use crate::plugins::{COPIES_DIFFER, OUT_OF_RANGE, PROTOCOL_VIOLATION, UNSUPPORTED};
 
@@ -29,6 +30,8 @@ const PORTAL_SUSPENDED: &[u8] = b"s\0\0\0\x04";
 pub struct Gather {
     /// The most of the shards' rows the client gets.
     limit: u64,
+    /// The LIMIT of rows that are appended, which may be a parameter.
+    appended: Option<Count>,
     /// The columns of the row a plan that combines replies with. A plan that
     /// appends has none.
     columns: Vec<Column>,
@@ -97,10 +100,14 @@ impl Gather {
     pub fn new(plan: Plan, formats: &[i16], described: bool) -> Option<Gather> {
         let parts = matches!(plan, Plan::Insert(_) | Plan::Sorted(_));
         let mut merge = None;
+        let appended = match plan {
+            Plan::Append { limit } => Some(limit),
+            _ => None,
+        };
         let (limit, aggregates, written) = match plan {
-            Plan::Append { limit } => (limit, vec![], None),
+            Plan::Append { limit } => (limit.rows(None, u64::MAX)?, vec![], None),
             Plan::Sorted(sorted) => {
-                let limit = sorted.limit;
+                let limit = sorted.limit.rows(None, u64::MAX)?;
                 merge = Some(Merge::new(sorted));
                 (limit, vec![], None)
             }
@@ -125,6 +132,7 @@ impl Gather {
 
         Some(Gather {
             limit,
+            appended,
             columns: aggregates.into_iter().zip(formats).map(column).collect(),
             first: true,
             described,
@@ -158,6 +166,25 @@ impl Gather {
         if rows > 0 {
             self.fetch = rows.unsigned_abs().into();
             self.limit = self.limit.min(self.fetch);
+        }
+        self
+    }
+
+    /// The rows that a Bind's values and their types say the LIMIT and
+    /// OFFSET are. Before `fetching`. `None` if either is no integer.
+    pub fn bound(mut self, params: &BindParams, types: &[i32]) -> Option<Gather> {
+        self.limit = match (&mut self.merge, self.appended) {
+            (Some(merge), _) => merge.bind((params, types))?,
+            (None, Some(limit)) => limit.rows(Some((params, types)), u64::MAX)?,
+            (None, None) => self.limit,
+        };
+        Some(self)
+    }
+
+    /// Holds no more than `bytes` of the rows it sorts (`scatter_memory_limit`).
+    pub fn holding(mut self, bytes: usize) -> Gather {
+        if let Some(merge) = &mut self.merge {
+            merge.memory = bytes;
         }
         self
     }
@@ -349,6 +376,10 @@ impl Gather {
                 false => merge.read(message),
             };
         }
+        // The client has a shard's error, and nothing after it.
+        if self.failed {
+            return Ok(());
+        }
         if let Some(Written::Same(said, rows)) = &mut self.written {
             match message[0] {
                 b'D' => {
@@ -463,10 +494,13 @@ impl Aggregate {
     }
 
     /// This aggregate of two values of it, in text: their sum, or the lesser
-    /// or greater of them. `None` if their type isn't a number, or the
-    /// aggregate isn't in its range.
+    /// or greater of them. `None` if their type isn't a number or text, or
+    /// the aggregate isn't in its range.
     pub(super) fn of(self, type_oid: i32, a: &str, b: &str) -> Option<String> {
         let (order, sum) = match type_oid {
+            // Floats order and add NaN and the infinities as Postgres does
+            // a numeric's.
+            NUMERIC_OID if special(a) || special(b) => floats::<f64>(a, b)?,
             INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID => {
                 let (x, y, decimals) = units(a, b)?;
                 let fits = |sum: &i128| type_oid == NUMERIC_OID || i64::try_from(*sum).is_ok();
@@ -475,6 +509,8 @@ impl Aggregate {
             }
             FLOAT4_OID => floats::<f32>(a, b)?,
             FLOAT8_OID => floats::<f64>(a, b)?,
+            // Byte by byte, as ORDER BY merges it.
+            TEXT_OID | VARCHAR_OID => (a.cmp(b), None),
             _ => return None,
         };
 
@@ -486,13 +522,18 @@ impl Aggregate {
             _ => Some(a.into()),
         }
     }
+
+    /// Whether pgcat makes it of values of a type: of two zeros of it.
+    pub(super) fn combines(self, type_oid: i32) -> bool {
+        self.of(type_oid, "0", "0").is_some()
+    }
 }
 
 /// The order of two floats in text, and their sum: `None` if it's too large
 /// for a float, as Postgres fails it too.
 fn floats<Float>(a: &str, b: &str) -> Option<(Ordering, Option<String>)>
 where
-    Float: FromStr + Add<Output = Float> + Into<f64> + ToString + Copy,
+    Float: FromStr + Add<Output = Float> + Into<f64> + ToString + std::fmt::LowerExp + Copy,
 {
     let (x, y): (Float, Float) = (a.parse().ok()?, b.parse().ok()?);
     let sum = float_text(x + y);
@@ -501,10 +542,14 @@ where
     Some((x.total_cmp(&y), (!overflows).then_some(sum)))
 }
 
-/// Whether pgcat sums and compares the values of a type: any aggregate of
-/// two zeros of it is one.
+/// Whether a numeric in text is NaN or an infinity.
+fn special(number: &str) -> bool {
+    matches!(number, "NaN" | "Infinity" | "-Infinity")
+}
+
+/// Whether pgcat sums and compares the values of a type.
 pub(super) fn is_number(type_oid: i32) -> bool {
-    Aggregate::Sum.of(type_oid, "0", "0").is_some()
+    Aggregate::Sum.combines(type_oid)
 }
 
 /// Two decimal numbers in units of the last decimal place of either, and how
@@ -536,6 +581,47 @@ fn decimal_text(units: i128, decimals: usize) -> String {
         0 => format!("{sign}{whole}"),
         _ => format!("{sign}{whole}.{fraction}"),
     }
+}
+
+/// A sum divided by how many values it is of, in text, as Postgres's avg
+/// makes it of a type: a float8, or a numeric of as many decimals as
+/// Postgres gives a quotient (`select_div_scale`), rounded half away from
+/// zero. `None` if it isn't in range.
+pub(super) fn quotient(type_oid: i32, sum: &str, count: &str) -> Option<String> {
+    if type_oid == FLOAT8_OID || special(sum) {
+        let (sum, count): (f64, f64) = (sum.parse().ok()?, count.parse().ok()?);
+        return Some(float_text(sum / count));
+    }
+    let (sum, count, decimals) = units(sum, count)?;
+    // At least 16 digits, counted from the first of the quotient's 4-digit
+    // groups, and no fewer decimals than the sum's.
+    let ((weight, first), (count_weight, count_first)) =
+        (leading(sum, decimals), leading(count, decimals));
+    let weight = weight - count_weight - i64::from(first <= count_first);
+    let decimals = (16 - 4 * weight).max(decimals as i64).clamp(0, 1000) as usize;
+    let scaled = sum.checked_mul(10_i128.checked_pow(decimals.try_into().ok()?)?)?;
+    let (quotient, rest) = (scaled / count, scaled % count);
+    let half_or_more = 2 * rest.abs() >= count.abs();
+    Some(decimal_text(
+        quotient + i128::from(half_or_more) * scaled.signum(),
+        decimals,
+    ))
+}
+
+/// The first 4-digit group of a number of units of a decimal place, as
+/// Postgres keeps a numeric: how many groups after the point it is (its
+/// weight), and its value. 0 and 0 for zero.
+fn leading(units: i128, decimals: usize) -> (i64, i128) {
+    let digits = units.unsigned_abs().to_string();
+    if units == 0 {
+        return (0, 0);
+    }
+    // The power of ten of the first digit.
+    let power = digits.len() as i64 - 1 - decimals as i64;
+    let weight = power.div_euclid(4);
+    let width = (power - 4 * weight + 1) as usize;
+    let first = format!("{:0<width$}", &digits[..width.min(digits.len())]);
+    (weight, first.parse().ok().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -641,7 +727,9 @@ pub(super) mod tests {
         Plan::Combine(aggregates.into())
     }
 
-    const ALL: Plan = Plan::Append { limit: u64::MAX };
+    const ALL: Plan = Plan::Append {
+        limit: Count::Rows(u64::MAX),
+    };
 
     #[test]
     fn rows_of_every_shard_append() {
@@ -738,6 +826,10 @@ pub(super) mod tests {
         let same = [shard(&[], "TRUNCATE TABLE"), shard(&[], "TRUNCATE TABLE")];
         assert_eq!(gather(replicate(), &[], &same), ["T ", "C TRUNCATE TABLE"]);
 
+        // The others' replies to what the first shard failed aren't compared.
+        let first_failed = [failure("23514"), shard(&["1"], "INSERT 0 1")];
+        assert_eq!(gather(replicate(), &[], &first_failed), ["E 23514"]);
+
         // A shard that didn't do what the first did fails it for all.
         let differ = [
             shard(&["1"], "UPDATE 1"),
@@ -830,7 +922,16 @@ pub(super) mod tests {
             (0, &["T ", "C SELECT 0"]),
             (9, &["T ", "D 1", "D 2", "D 3", "D 4", "C SELECT 4"]),
         ] {
-            assert_eq!(gather(Plan::Append { limit }, &[], &shards), reply);
+            assert_eq!(
+                gather(
+                    Plan::Append {
+                        limit: Count::Rows(limit)
+                    },
+                    &[],
+                    &shards
+                ),
+                reply
+            );
         }
     }
 
@@ -857,9 +958,21 @@ pub(super) mod tests {
         let (sent, end) = reply(ALL, 2, &rows[..1]);
         assert_eq!(split_messages(&sent).unwrap().len(), 3);
         assert_eq!(end, PORTAL_SUSPENDED);
-        let (.., end) = reply(Plan::Append { limit: 3 }, 4, &rows);
+        let (.., end) = reply(
+            Plan::Append {
+                limit: Count::Rows(3),
+            },
+            4,
+            &rows,
+        );
         assert_eq!(end, command_complete("SELECT 3"));
-        let (.., end) = reply(Plan::Append { limit: 4 }, 4, &rows);
+        let (.., end) = reply(
+            Plan::Append {
+                limit: Count::Rows(4),
+            },
+            4,
+            &rows,
+        );
         assert_eq!(end, PORTAL_SUSPENDED);
         for none in [0, -1] {
             let (.., end) = reply(ALL, none, &rows);
@@ -986,8 +1099,6 @@ pub(super) mod tests {
         for (type_oid, aggregate, a, b) in [
             (INT8_OID, Aggregate::Sum, "9223372036854775807", "1"),
             (INT8_OID, Aggregate::Count, "-9223372036854775808", "-1"),
-            (NUMERIC_OID, Aggregate::Sum, "NaN", "1"),
-            (NUMERIC_OID, Aggregate::Max, "1", "Infinity"),
             (FLOAT8_OID, Aggregate::Sum, "1e308", "1e308"),
             (FLOAT4_OID, Aggregate::Sum, "3e38", "3e38"),
         ] {
@@ -1045,7 +1156,12 @@ pub(super) mod tests {
             .map(|piece| vec![piece])
             .collect();
 
-        for plan in [|| Plan::Append { limit: 2 }, || combine([Aggregate::Sum])] {
+        for plan in [
+            || Plan::Append {
+                limit: Count::Rows(2),
+            },
+            || combine([Aggregate::Sum]),
+        ] {
             assert_eq!(gather(plan(), &[], &pieces), gather(plan(), &[], &shards));
         }
         // A piece that isn't whole messages
@@ -1077,17 +1193,29 @@ pub(super) mod tests {
     #[cfg(feature = "datafusion")]
     #[tokio::test]
     async fn an_answer_made_in_pgcat_is_all_the_client_gets() {
+        use crate::messages::parameter_description;
+
         let local = || {
             let schema = crate::schema::Schema {
                 sharded: [("public.t".to_string(), true)].into(),
                 ..Default::default()
             };
             let sql = "SELECT sum(\"column\") AS sum FROM t";
-            let local = Local::new(sql, schema.into(), 2, 1 << 20);
-            Gather::local(local.unwrap(), true)
+            let local = Local::new(sql, schema.into(), 2, 1 << 20, 0);
+            let mut gather = Gather::local(local.unwrap(), true);
+            // First, a shard describes the statement, which the client
+            // isn't told yet.
+            let described = [
+                parse_complete(),
+                parameter_description(&[]),
+                description(&[INT8_OID]),
+                ready_for_query(false),
+            ];
+            assert!(gather.reply(&described.concat()).unwrap().is_empty());
+            gather
         };
 
-        // A shard says the table's columns, and then each its rows.
+        // Then a shard says the table's columns, and each shard its rows.
         let mut gather = local();
         let mut reply = BytesMut::new();
         for shards in [vec![vec![]], vec![vec!["1", "2"], vec!["3"]]] {
@@ -1135,7 +1263,7 @@ pub(super) mod tests {
         let sql = "SELECT sum(\"column\") AS sum FROM t WHERE \"column\" > $1";
         let mut params = BindParams::default();
         params.push(0, Some(b"1".to_vec()));
-        let local = Local::new(sql, schema.into(), 2, 1 << 20).unwrap();
+        let local = Local::new(sql, schema.into(), 2, 1 << 20, 0).unwrap();
         // The client asked for no description, and for a row at most.
         let mut gather = Gather::local(local.bind(params, 1), false).fetching(1);
 
@@ -1218,7 +1346,22 @@ pub(super) mod tests {
             ),
             (Sum, NUMERIC_OID, &"9".repeat(39), "0", None),
             (Sum, NUMERIC_OID, &"9".repeat(38), "0.1", None),
-            (Max, NUMERIC_OID, "NaN", "1", None),
+            // To Postgres, NaN is the greatest numeric too, and a sum of
+            // an infinity is it, or NaN.
+            (Max, NUMERIC_OID, "NaN", "1", Some("NaN")),
+            (Max, NUMERIC_OID, "1", "Infinity", Some("Infinity")),
+            (Min, NUMERIC_OID, "NaN", "Infinity", Some("Infinity")),
+            (Min, NUMERIC_OID, "-Infinity", "-0.5", Some("-Infinity")),
+            (Sum, NUMERIC_OID, "NaN", "1", Some("NaN")),
+            (Sum, NUMERIC_OID, "Infinity", "1.25", Some("Infinity")),
+            (
+                Sum,
+                NUMERIC_OID,
+                &"9".repeat(39),
+                "-Infinity",
+                Some("-Infinity"),
+            ),
+            (Sum, NUMERIC_OID, "Infinity", "-Infinity", Some("NaN")),
             (Sum, FLOAT8_OID, "1.5", "2.25", Some("3.75")),
             (Sum, FLOAT8_OID, "0.1", "0.2", Some("0.30000000000000004")),
             // Added as float8 and then made a float4, it's 0.44255897.
@@ -1229,7 +1372,7 @@ pub(super) mod tests {
                 "0.19936058",
                 Some("0.44255894"),
             ),
-            (Sum, FLOAT8_OID, "1e+20", "1", Some("100000000000000000000")),
+            (Sum, FLOAT8_OID, "1e+20", "1", Some("1e+20")),
             (Sum, FLOAT8_OID, "Infinity", "1", Some("Infinity")),
             (Sum, FLOAT8_OID, "Infinity", "-Infinity", Some("NaN")),
             (Sum, FLOAT8_OID, "1e308", "1e308", None),
@@ -1237,6 +1380,12 @@ pub(super) mod tests {
             // To Postgres, nothing is greater than NaN.
             (Max, FLOAT8_OID, "NaN", "Infinity", Some("NaN")),
             (Min, FLOAT8_OID, "NaN", "Infinity", Some("Infinity")),
+            // Text, byte by byte, as ORDER BY merges it: it has no sum.
+            (Min, TEXT_OID, "a", "B", Some("B")),
+            (Max, TEXT_OID, "Zurich", "Zürich", Some("Zürich")),
+            (Max, VARCHAR_OID, "", "a", Some("a")),
+            (Sum, TEXT_OID, "a", "b", None),
+            // A time is picked by the bytes the shards send of it.
             (Max, TIMESTAMP_OID, "2026-01-01", "2026-01-02", None),
             (Sum, INT8_OID, "1", "one", None),
             (Sum, INT8_OID, "", "1", None),
@@ -1246,6 +1395,49 @@ pub(super) mod tests {
                 aggregate.of(type_oid, a, b).as_deref(),
                 of,
                 "{aggregate:?} of {a} and {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quotient_is_postgress_avg() {
+        // What Postgres's avg says of the sums and counts of such values.
+        for (sum, count, average) in [
+            ("3", "2", "1.5000000000000000"),
+            ("0", "3", "0.00000000000000000000"),
+            ("-0.245", "3", "-0.08166666666666666667"),
+            ("-3", "2", "-1.5000000000000000"),
+            ("-5", "2", "-2.5000000000000000"),
+            ("123456789017", "2", "61728394508.50000000"),
+            ("0.0005", "3", "0.00016666666666666667"),
+            ("99999999.99", "1", "99999999.990000000000"),
+            ("9", "8", "1.1250000000000000"),
+            ("20000", "2", "10000.0000000000000000"),
+            ("10000", "2", "5000.0000000000000000"),
+            (
+                "999999999999999999999999999999",
+                "7",
+                "142857142857142857142857142857",
+            ),
+        ] {
+            assert_eq!(
+                quotient(NUMERIC_OID, sum, count).as_deref(),
+                Some(average),
+                "{sum} / {count}"
+            );
+        }
+        assert_eq!(quotient(FLOAT8_OID, "1.5", "2").as_deref(), Some("0.75"));
+        assert_eq!(
+            quotient(FLOAT8_OID, "0.30000000000000004", "2").as_deref(),
+            Some("0.15000000000000002")
+        );
+        assert_eq!(quotient(FLOAT8_OID, "NaN", "2").as_deref(), Some("NaN"));
+        // A sum of more digits than pgcat adds up isn't divided.
+        assert_eq!(quotient(NUMERIC_OID, &"9".repeat(39), "7"), None);
+        for special in ["NaN", "Infinity", "-Infinity"] {
+            assert_eq!(
+                quotient(NUMERIC_OID, special, "7").as_deref(),
+                Some(special)
             );
         }
     }

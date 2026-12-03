@@ -171,7 +171,7 @@ pub(crate) fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
         // Connection pool that allows to query all shards and replicas.
         match ConnectionPool::from_config(client_server_map.clone()).await {
-            Ok(_) => load_schemas(),
+            Ok(_) => load_schemas().await,
             Err(err) => {
                 error!("Pool error: {:?}", err);
                 std::process::exit(exitcode::CONFIG);
@@ -211,7 +211,7 @@ pub(crate) fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
                     if let Ok(changed) = reload_config(autoreload_client_server_map.clone()).await {
                         if changed {
-                            load_schemas();
+                            load_schemas().await;
                             get_config().show()
                         }
                     };
@@ -250,7 +250,7 @@ pub(crate) fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                     info!("Reloading config");
 
                     _ = reload_config(client_server_map.clone()).await;
-                    load_schemas();
+                    tokio::task::spawn(load_schemas());
 
                     get_config().show();
                 },

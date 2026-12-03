@@ -521,13 +521,8 @@ TIMEOUT_ERRORS = {
 }
 
 
-# statement_timeout makes pgcat give up on the server connection, but it
-# doesn't cancel the query, which keeps running and commits after the client
-# was told the connection closed.
-@pytest.mark.xfail(
-    raises=KnownBug, strict=True,
-    reason="pool statement_timeout doesn't cancel the server query",
-)
+# statement_timeout cancels the query on the server before the client is told:
+# nothing commits after the client saw the timeout.
 def test_statement_timeout_cancels_query(pgcat, table):
     su = psycopg.connect(PG, autocommit=True)
     marker = "statement_timeout_probe"

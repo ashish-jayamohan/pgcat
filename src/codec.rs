@@ -195,10 +195,22 @@ pub fn binary_to_text(type_oid: i32, binary: &[u8]) -> Result<Vec<u8>, Error> {
     })
 }
 
-/// The text of a float. Postgres reads it, but writes some floats in
-/// another notation: `1e+20` is all its digits here.
-pub fn float_text(float: impl ToString) -> String {
-    float.to_string().replace("inf", "Infinity")
+/// The text of a float as Postgres writes it: its shortest digits, with an
+/// exponent below 1e-4, and from 1e15 on (1e6 for a real): `1e+20`.
+pub fn float_text<Float: ToString + std::fmt::LowerExp>(float: Float) -> String {
+    let most = if size_of::<Float>() == 4 { 6 } else { 15 };
+    let exponential = format!("{float:e}");
+    match exponential.split_once('e') {
+        Some((digits, exponent)) => match exponent.parse::<i32>() {
+            Ok(exponent) if !(-4..most).contains(&exponent) => {
+                let sign = if exponent < 0 { '-' } else { '+' };
+                format!("{digits}e{sign}{:02}", exponent.abs())
+            }
+            _ => float.to_string(),
+        },
+        // NaN, or an infinity.
+        None => float.to_string().replace("inf", "Infinity"),
+    }
 }
 
 /// The signs of a numeric in binary form. A positive one's is 0.
@@ -413,7 +425,7 @@ mod tests {
         // Postgres writes it `1e+20`.
         assert_eq!(
             binary_to_text(FLOAT8_OID, &1e20_f64.to_be_bytes()).unwrap(),
-            b"100000000000000000000"
+            b"1e+20"
         );
         assert_eq!(
             text_to_binary(FLOAT8_OID, b"1e+20").unwrap(),
@@ -526,5 +538,35 @@ mod tests {
 
         // Same format: nothing to convert, even for unknown types.
         assert_eq!(convert(1114, b"2026-01-01", 0, 0).unwrap(), b"2026-01-01");
+    }
+
+    #[test]
+    fn a_float_is_written_as_postgres_writes_it() {
+        // As Postgres writes them.
+        for (float, text) in [
+            (1e15, "1e+15"),
+            (1e14, "100000000000000"),
+            (123456789012345.6, "123456789012345.6"),
+            (0.0001, "0.0001"),
+            (0.00001, "1e-05"),
+            (1e20, "1e+20"),
+            (1.5e-300, "1.5e-300"),
+            (1.25e300, "1.25e+300"),
+            (1.9073486328125e-06, "1.9073486328125e-06"),
+            (-0.0, "-0"),
+            (f64::NAN, "NaN"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            assert_eq!(float_text(float), text);
+        }
+        for (float, text) in [
+            (1e6_f32, "1e+06"),
+            (123456_f32, "123456"),
+            (0.0001_f32, "0.0001"),
+            (1e-5_f32, "1e-05"),
+            (f32::INFINITY, "Infinity"),
+        ] {
+            assert_eq!(float_text(float), text);
+        }
     }
 }

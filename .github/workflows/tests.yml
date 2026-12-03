@@ -1,13 +1,13 @@
-# Runs on every pull request and on main: formatting, the build, Rust unit
-# tests, the Python tests that start their own pgcat, the Go cancellation
-# tests, and the release images. The inherited CircleCI client/failover matrix
-# (.circleci/) isn't run here.
+# Runs on every pull request and on main and ghostpepper: formatting, the build,
+# Rust unit tests, the Python tests that start their own pgcat, the Go
+# cancellation tests, and the release images. The inherited CircleCI
+# client/failover matrix (.circleci/) isn't run here.
 name: tests
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, ghostpepper]
 
 permissions:
   contents: read
@@ -39,7 +39,11 @@ jobs:
           docker run -d --name postgres -p 5432:5432 \
             -e POSTGRES_PASSWORD=postgres \
             -e POSTGRES_INITDB_ARGS="--auth-local=md5 --auth-host=md5" \
-            postgres:14 -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=all
+            postgres:14 \
+            -c shared_preload_libraries=pg_stat_statements \
+            -c pg_stat_statements.track=all \
+            -c max_prepared_transactions=400 \
+            -c max_connections=400
 
       # The wasm tests build their module for wasm32-unknown-unknown.
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
@@ -56,12 +60,12 @@ jobs:
           key: cargo-${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-
 
-      # The Python and Go tests run target/debug/pgcat, and the plugin tests
-      # need it built with test-plugins.
+      # Check the allocator build contract first so its --features test-plugins
+      # build does not overwrite target/debug/pgcat without datafusion.
       - name: Build
         run: |
-          cargo build --features test-plugins --bins --examples
           bash tests/check_allocator_build.sh
+          cargo build --features test-plugins,datafusion --bins --examples
 
       - name: Set up the database
         run: |
@@ -73,7 +77,7 @@ jobs:
             psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres < tests/sharding/query_routing_setup.sql
 
       - name: Rust tests
-        run: cargo test --features test-plugins,wasm
+        run: cargo test --features test-plugins,datafusion,wasm
 
       # Before the Python tests, so a Python failure doesn't skip them. They
       # need only Postgres and target/debug/pgcat.
@@ -97,20 +101,26 @@ jobs:
           python-version: "3.12"
 
       # tests/psql scenarios need psql 18's pipeline and prepared-statement
-      # meta-commands; the runner's psql is older.
-      - name: Install psql 18
+      # meta-commands; test_sharded_crash_recovery.py's DeciderApart tests also
+      # spawn a local Postgres 14 cluster via initdb/pg_ctl (PG_BIN). Disable
+      # automatic cluster creation so installing postgresql-14 leaves port 5432
+      # to the Docker container.
+      - name: Install psql 18 and Postgres 14 server binaries
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends postgresql-common
+          sudo sh -c 'echo "create_main_cluster = false" > /etc/postgresql-common/createcluster.conf'
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y --no-install-recommends postgresql-client-18
+          sudo apt-get install -y --no-install-recommends postgresql-client-18 postgresql-14
 
       - name: Python tests
         env:
           PGCAT_TEST_PLUGINS: "1"
           PGCAT_TEST_PSQL: /usr/lib/postgresql/18/bin/psql
+          PG_BIN: /usr/lib/postgresql/14/bin
         run: |
           pip install -r tests/python/requirements.txt
+          python3 proof/jepsen/test_check.py
           pytest -q tests/python \
             --ignore=tests/python/test_auth.py \
             --ignore=tests/python/test_pgcat.py \

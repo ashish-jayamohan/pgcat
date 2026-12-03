@@ -1,0 +1,26 @@
+Query                       Proto      Ref (ms)  PgCat (ms)    Ratio    Rows  Note
+----------------------------------------------------------------------------------
+avg by group                simple         35.9      2769.8    77.2x       8  
+HAVING                      simple         31.1      1812.3    58.3x       8  
+DISTINCT                    simple         41.5      1105.4    26.6x       8  
+count(DISTINCT)             simple        413.2      1424.4     3.4x       8  
+top-N by aggregate          simple         32.8      1255.9    38.3x       5  
+ORDER BY expression         simple         26.5      3110.0   117.4x      20  
+IN subquery on key          simple        405.4      4612.8    11.4x       1  
+EXISTS subquery on key      simple        230.9      3653.7    15.8x       1  
+GROUP BY sharding key       simple          0.4      4689.1 11303.6x      20  
+ORDER BY text COLLATE "C"   simple         32.0         ERR        -      20  ERR 0A000: can't run the statement on the rows of every shard: This feature is not implemented: Unsupported ast node in sqltorel: Collate { expr: Identifier(Ident { value: "name", quote_style: None, span: Span(Location(1,50)..Location(1,54)) }), collation: ObjectName([Identifier(Ident { value: "C", quote_style: Some('"'), span: Span(Location(1,63)..Location(1,66)) })]) }
+ctrl: count/sum by group    simple         48.2        23.9     0.5x       8  
+ctrl: ORDER BY col LIMIT    simple         28.4        15.7     0.6x      20  
+avg by group                extended       47.9      4189.7    87.5x       8  
+HAVING                      extended       94.8      1241.5    13.1x       8  
+DISTINCT                    extended       73.4      2997.5    40.8x       8  
+count(DISTINCT)             extended      547.0      1331.7     2.4x       8  
+top-N by aggregate          extended       46.3       809.1    17.5x       5  
+ORDER BY expression         extended       21.1      1238.9    58.7x      20  
+IN subquery on key          extended      347.6      1902.1     5.5x       1  
+EXISTS subquery on key      extended      370.2      1800.9     4.9x       1  
+GROUP BY sharding key       extended        6.9      4885.7   707.6x      20  
+ORDER BY text COLLATE "C"   extended       26.8         ERR        -      20  ERR 0A000: can't run the statement on the rows of every shard: This feature is not implemented: Unsupported ast node in sqltorel: Collate { expr: Identifier(Ident { value: "name", quote_style: None, span: Span(Location(1,50)..Location(1,54)) }), collation: ObjectName([Identifier(Ident { value: "C", quote_style: Some('"'), span: Span(Location(1,63)..Location(1,66)) })]) }
+ctrl: count/sum by group    extended       44.0        29.4     0.7x       8  
+ctrl: ORDER BY col LIMIT    extended       24.2        16.0     0.7x      20  

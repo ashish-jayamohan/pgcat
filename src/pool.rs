@@ -45,8 +45,9 @@ pub type ServerHost = String;
 pub type ServerPort = u16;
 
 pub type BanList = Arc<RwLock<Vec<HashMap<Address, (BanReason, NaiveDateTime)>>>>;
-pub type ClientServerMap =
-    Arc<Mutex<HashMap<(ProcessId, SecretKey), (ProcessId, SecretKey, ServerHost, ServerPort)>>>;
+pub type ClientServerMap = Arc<
+    Mutex<HashMap<(ProcessId, SecretKey), Vec<(ProcessId, SecretKey, ServerHost, ServerPort)>>>,
+>;
 pub type PoolMap = HashMap<PoolIdentifier, ConnectionPool>;
 /// The connection pool, globally available.
 /// This is atomic and safe and read-optimized.
@@ -275,8 +276,11 @@ pub struct PoolSettings {
     pub plugin_response_batch_rows: usize,
     pub plugin_response_batch_bytes: usize,
 
-    /// The most bytes a statement for several shards may hold in pgcat.
+    /// The most bytes a statement for several shards may hold in memory in pgcat.
     pub scatter_memory_limit: usize,
+
+    /// The most bytes of temporary files a statement running in pgcat may write to disk.
+    pub scatter_disk_limit: u64,
 
     /// Counts the SQL statements clients send (`sql_observer_enabled`).
     pub sql_observer: SqlObserver,
@@ -335,6 +339,7 @@ impl Default for PoolSettings {
             plugin_response_batch_rows: crate::config::Pool::default_plugin_response_batch_rows(),
             plugin_response_batch_bytes: crate::config::Pool::default_plugin_response_batch_bytes(),
             scatter_memory_limit: crate::config::Pool::default_scatter_memory_limit(),
+            scatter_disk_limit: crate::config::Pool::default_scatter_disk_limit(),
             sql_observer: SqlObserver::default(),
             routes: Routes::default(),
             schema: Arc::default(),
@@ -718,6 +723,7 @@ impl ConnectionPool {
                 plugin_response_batch_rows: pool_config.plugin_response_batch_rows,
                 plugin_response_batch_bytes: pool_config.plugin_response_batch_bytes,
                 scatter_memory_limit: pool_config.scatter_memory_limit,
+                scatter_disk_limit: pool_config.scatter_disk_limit,
                 sql_observer: SqlObserver::new(
                     pool_config.sql_observer_enabled,
                     &pool_config.sql_observer_clients,
@@ -725,7 +731,13 @@ impl ConnectionPool {
                     &PoolIdentifier::new(pool_name, &user.username),
                 ),
                 routes: Routes::default(),
-                schema: Arc::default(),
+                schema: old
+                    .as_ref()
+                    .filter(|pool| {
+                        pool.settings.automatic_sharding_key == pool_config.automatic_sharding_key
+                    })
+                    .map(|pool| Arc::new(ArcSwap::from(pool.settings.schema.load_full())))
+                    .unwrap_or_default(),
                 plugins: pool_config
                     .plugins_inheriting(config.plugins.as_ref())
                     .cloned(),
@@ -1529,10 +1541,13 @@ pub fn replace(pools: impl IntoIterator<Item = ConnectionPool>) {
 
 /// Read the tables of every pool: at startup, and at a reload, which is how
 /// pgcat hears that they changed.
-pub fn load_schemas() {
-    for pool in get_all_pools().into_values() {
-        tokio::task::spawn(async move { pool.load_schema().await });
-    }
+pub async fn load_schemas() {
+    futures::future::join_all(
+        get_all_pools()
+            .into_values()
+            .map(|pool| async move { pool.load_schema().await }),
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -1920,13 +1935,13 @@ mod tests {
 
         {
             let mut guard = map.lock();
-            guard.insert((1, 100), (2, 200, "localhost".to_string(), 5432));
+            guard.insert((1, 100), vec![(2, 200, "localhost".to_string(), 5432)]);
         }
 
         {
             let guard = map.lock();
             assert!(guard.contains_key(&(1, 100)));
-            let value = guard.get(&(1, 100)).unwrap();
+            let value = &guard.get(&(1, 100)).unwrap()[0];
             assert_eq!(value.0, 2);
             assert_eq!(value.1, 200);
             assert_eq!(value.2, "localhost");

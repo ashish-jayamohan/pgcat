@@ -600,7 +600,7 @@ pub async fn abort(db: &str, client_server_map: ClientServerMap) -> Result<(), E
 /// on its old shards: a database that isn't any more is told so.
 async fn settle(client_server_map: ClientServerMap) {
     match ConnectionPool::from_config(client_server_map).await {
-        Ok(()) => pool::load_schemas(),
+        Ok(()) => pool::load_schemas().await,
         Err(err) => error!("Config reload error: {:?}", err),
     }
 }

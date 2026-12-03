@@ -242,9 +242,9 @@ fn plan_copy_param(
             return None;
         };
         let source = match row.items.get(from)?.node.as_ref()? {
-            Statement::ParamRef(placeholder) => {
-                usize::try_from(placeholder.number).ok()?.checked_sub(1)?
-            }
+            Statement::ParamRef(placeholder) => usize::try_from(placeholder.number)
+                .unwrap_or(usize::MAX)
+                .checked_sub(1)?,
             _ => return None,
         };
 

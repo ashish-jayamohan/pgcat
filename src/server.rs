@@ -384,6 +384,9 @@ pub struct Server {
     reply_error: bool,
     reply_rfq: Option<u8>,
 
+    /// The last `recv` saw a DEALLOCATE ALL or DISCARD ALL end.
+    reply_dropped_statements: bool,
+
     /// Mapping of clients and servers used for query cancellation.
     client_server_map: ClientServerMap,
 
@@ -905,6 +908,7 @@ impl Server {
                         tenant_set_in_transaction: false,
                         reply_error: false,
                         reply_rfq: None,
+                        reply_dropped_statements: false,
                         client_server_map,
                         addr_set,
                         connected_at: chrono::offset::Utc::now().naive_utc(),
@@ -963,6 +967,17 @@ impl Server {
         bytes.put_i32(secret_key);
 
         write_all_flush(&mut stream, &bytes).await
+    }
+
+    /// Issue a query cancellation request for whatever this server is running.
+    pub async fn cancel_query(&self) -> Result<(), Error> {
+        Self::cancel(
+            &self.address.host,
+            self.address.port,
+            self.process_id,
+            self.secret_key,
+        )
+        .await
     }
 
     /// Send messages to the server from the client.
@@ -1027,6 +1042,12 @@ impl Server {
         (self.reply_error, self.reply_rfq)
     }
 
+    /// The last `recv` saw a DEALLOCATE ALL or DISCARD ALL end: the server
+    /// has only the statements parsed after it.
+    pub fn dropped_statements(&self) -> bool {
+        self.reply_dropped_statements
+    }
+
     /// Receive data from the server in response to a client request.
     /// This method must be called multiple times while `self.is_data_available()` is true
     /// in order to receive all data the server has to offer.
@@ -1036,6 +1057,7 @@ impl Server {
     ) -> Result<BytesMut, Error> {
         self.reply_error = false;
         self.reply_rfq = None;
+        self.reply_dropped_statements = false;
 
         loop {
             let mut message = match read_message(&mut self.stream).await {
@@ -1143,6 +1165,20 @@ impl Server {
                             //  - Implement a retry (re-prepare) so the client doesn't see an error
                             self.cleanup_state.needs_cleanup_prepare = true;
                         }
+
+                        // One of ours is gone, dropped where we couldn't see
+                        // it (a DEALLOCATE in a function): the client gets
+                        // the error, and the cleanup drops the rest, so they
+                        // are all prepared again.
+                        if error_message.code == "26000"
+                            && error_message.message.contains("\"PGCAT_")
+                        {
+                            warn!(
+                                "Server {:?} lost a prepared statement: {}",
+                                self.address, error_message.message
+                            );
+                            self.cleanup_state.needs_cleanup_prepare = true;
+                        }
                     }
                 }
 
@@ -1186,6 +1222,20 @@ impl Server {
                                     self.tenant = TenantParameter::Unknown;
                                 }
                                 _ => (),
+                            }
+
+                            // The server has no prepared statement left, whoever
+                            // sent it: a client, or the cleanup at checkin. But
+                            // those parsed after it, still to be answered.
+                            if matches!(command.as_str(), "DEALLOCATE ALL" | "DISCARD ALL") {
+                                if let Some(cache) = &mut self.prepared_statement_cache {
+                                    cache.clear();
+                                    let parsed = self.registering_prepared_statement.iter();
+                                    for name in parsed.filter(|name| !name.is_empty()) {
+                                        cache.push(name.clone(), ());
+                                    }
+                                }
+                                self.reply_dropped_statements = true;
                             }
                         }
 
@@ -1292,6 +1342,19 @@ impl Server {
         has_it
     }
 
+    /// The server has the prepared statement, as far as pgcat knows. Not a
+    /// cache hit or miss.
+    pub fn has_statement(&self, name: &str) -> bool {
+        let cache = self.prepared_statement_cache.as_ref();
+        cache.is_some_and(|cache| cache.contains(name))
+    }
+
+    /// A Parse pgcat doesn't keep track of goes to the server: its
+    /// ParseComplete isn't one of a statement being registered.
+    pub fn parse_untracked(&mut self) {
+        self.registering_prepared_statement.push_back(String::new());
+    }
+
     fn add_prepared_statement_to_cache(&mut self, name: &str) -> Option<String> {
         let cache = match &mut self.prepared_statement_cache {
             Some(cache) => cache,
@@ -1314,7 +1377,7 @@ impl Server {
         None
     }
 
-    fn remove_prepared_statement_from_cache(&mut self, name: &str) {
+    pub fn remove_prepared_statement_from_cache(&mut self, name: &str) {
         let cache = match &mut self.prepared_statement_cache {
             Some(cache) => cache,
             None => return,
@@ -1599,15 +1662,32 @@ impl Server {
     /// Claim this server as mine for the purposes of query cancellation.
     pub fn claim(&mut self, process_id: i32, secret_key: i32) {
         let mut guard = self.client_server_map.lock();
-        guard.insert(
-            (process_id, secret_key),
-            (
-                self.process_id,
-                self.secret_key,
-                self.address.host.clone(),
-                self.address.port,
-            ),
+        let entry = (
+            self.process_id,
+            self.secret_key,
+            self.address.host.clone(),
+            self.address.port,
         );
+        let servers = guard.entry((process_id, secret_key)).or_default();
+        if !servers.contains(&entry) {
+            servers.push(entry);
+        }
+    }
+
+    /// Release this server from the client's cancellation map.
+    pub fn unclaim(&self, process_id: i32, secret_key: i32) {
+        let mut guard = self.client_server_map.lock();
+        if let Some(servers) = guard.get_mut(&(process_id, secret_key)) {
+            servers.retain(|(pid, key, host, port)| {
+                !(*pid == self.process_id
+                    && *key == self.secret_key
+                    && *port == self.address.port
+                    && host == &self.address.host)
+            });
+            if servers.is_empty() {
+                guard.remove(&(process_id, secret_key));
+            }
+        }
     }
 
     /// Execute an arbitrary query against the server.
@@ -1665,10 +1745,6 @@ impl Server {
 
             if self.cleanup_state.needs_cleanup_prepare {
                 reset_string.push_str("DEALLOCATE ALL;");
-                // Since we deallocated all prepared statements, we need to clear the cache
-                if let Some(cache) = &mut self.prepared_statement_cache {
-                    cache.clear();
-                }
             };
 
             self.query(&reset_string).await?;
@@ -1758,7 +1834,7 @@ impl Server {
     }
 }
 
-async fn parse_query_message(message: &mut BytesMut) -> Result<Vec<String>, Error> {
+pub(crate) async fn parse_query_message(message: &mut BytesMut) -> Result<Vec<String>, Error> {
     let mut pair = Vec::<String>::new();
     match message::backend::Message::parse(message) {
         Ok(Some(message::backend::Message::RowDescription(_description))) => {}

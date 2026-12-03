@@ -119,6 +119,11 @@ def cleanup_conn(conn: psycopg2.extensions.connection, cur: psycopg2.extensions.
 # shared pgcat helpers on 6432 above always run ./target/debug/pgcat.
 PGCAT_BINARY = os.environ.get("PGCAT_BINARY", "./target/debug/pgcat")
 
+# Freshly linked debug binaries (~430 MB with DWARF) can take 15-40s on their
+# first execve on macOS while the OS verifies the binary before main() runs;
+# real startup errors exit immediately and are caught by poll() within 0.1s.
+PGCAT_START_TIMEOUT = 60.0
+
 
 class PgcatProcess:
     """A pgcat process with its own config and port, for tests that need
@@ -145,7 +150,7 @@ class PgcatProcess:
         with open(self.config_file.name, "w") as f:
             f.write(config)
 
-    def start(self):
+    def start(self, timeout: float = PGCAT_START_TIMEOUT):
         env = dict(os.environ, LOG_LEVEL=self.log_level, NO_COLOR="true", **self.env)
         self.process = subprocess.Popen(
             [self.binary, self.config_file.name],
@@ -153,8 +158,8 @@ class PgcatProcess:
             stderr=subprocess.STDOUT,
             env=env,
         )
-        deadline = time.time() + 10
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 raise Exception("pgcat exited early:\n" + self.logs())
             try:
@@ -162,6 +167,7 @@ class PgcatProcess:
                 return self
             except OSError:
                 time.sleep(0.1)
+        self.stop()
         raise Exception("pgcat did not start:\n" + self.logs())
 
     def reload(self):
@@ -175,6 +181,7 @@ class PgcatProcess:
                 self.process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self.process.kill()
+                self.process.wait()
         self.process = None
 
     def logs(self) -> str:

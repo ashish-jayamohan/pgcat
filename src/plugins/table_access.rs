@@ -117,7 +117,7 @@ impl sql::Visitor for Relations<'_> {
 /// A statement, and the statements it holds that the checks below apply to:
 /// the SQL body of a function or procedure, and the elements of a
 /// `CREATE SCHEMA`. Queries hold no such statement.
-fn with_held<'s>(statement: &'s Statement, statements: &mut Vec<&'s Statement>) {
+pub(crate) fn with_held<'s>(statement: &'s Statement, statements: &mut Vec<&'s Statement>) {
     statements.push(statement);
     let held = match statement {
         Statement::List(list) => list.items.as_slice(),
@@ -142,7 +142,7 @@ fn with_held<'s>(statement: &'s Statement, statements: &mut Vec<&'s Statement>) 
 ///   constraint they name;
 /// - the new name a relation is renamed to;
 /// - the table of the column a sequence is `OWNED BY`.
-fn listed_tables(statement: &Statement) -> Vec<&str> {
+pub(crate) fn listed_tables(statement: &Statement) -> Vec<&str> {
     let (kind, names): (i32, Vec<&ast::Node>) = match statement {
         Statement::DropStmt(drop) => (drop.remove_type, drop.objects.iter().collect()),
         Statement::CommentStmt(comment) => (

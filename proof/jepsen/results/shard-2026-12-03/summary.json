@@ -1,0 +1,119 @@
+{
+ "run": "shard-2026-12-03",
+ "schedule": "shard",
+ "seconds": 600.0,
+ "verdict": {
+  "valid": true,
+  "anomalies": 0,
+  "transfers": {
+   "ok": 500009,
+   "fail": 949,
+   "unknown": 77
+  },
+  "faults": 34,
+  "total_preserved": true,
+  "prepared_left": 0,
+  "acknowledged_lost": 0,
+  "misrouted_transfers": 0,
+  "partial_reads": 0,
+  "partial_reads_percent": 0.0,
+  "reads_off_quiet_percent": 45.473,
+  "reads_off_faulty_percent": 32.442
+ },
+ "total": {
+  "expected": 60000,
+  "shards": 60000,
+  "through_pgcat": 60000
+ },
+ "prepared": {
+  "left_at_end": [],
+  "seen_after_healing": 0,
+  "last_seen_at": null,
+  "healed_at": 600.013989
+ },
+ "decision_rows_left_by_shard": [
+  2,
+  8,
+  4
+ ],
+ "transfers": {
+  "count": 501035,
+  "per_second_ok": 833.3,
+  "outcome_and_ledger": {
+   "fail / neither": 949,
+   "ok / both": 500009,
+   "unknown / both": 11,
+   "unknown / neither": 66
+  },
+  "errors": {
+   "fail write 53300 could not get connection from the pool - AllServersDown": 709,
+   "fail write None consuming input failed: server closed the connection unexpectedly": 127,
+   "fail write 55P03 canceling statement due to lock timeout": 80,
+   "unknown commit None consuming input failed: server closed the connection unexpectedly": 77,
+   "fail write 08006 error receiving data from server: SocketError(\"Error reading message code from socket - Error Kind(UnexpectedEof)\")": 33
+  },
+  "unknown_by_reply": {
+   "None consuming input failed: server closed the connection unexpectedly -> not": 66,
+   "None consuming input failed: server closed the connection unexpectedly -> committed": 11
+  }
+ },
+ "reads": {
+  "quiet": {
+   "reads": 380419,
+   "ok": 380419,
+   "failed": 0,
+   "off": 172987,
+   "off_percent": 45.473,
+   "off_by_min": 1,
+   "off_by_median": 27,
+   "off_by_max": 191,
+   "off_by_mean": 30.35,
+   "off_by_sign": {
+    "over": 89363,
+    "under": 83624
+   }
+  },
+  "around_faults": {
+   "reads": 1552330,
+   "ok": 1552057,
+   "failed": 273,
+   "off": 503526,
+   "off_percent": 32.442,
+   "off_by_min": 1,
+   "off_by_median": 25,
+   "off_by_max": 180,
+   "off_by_mean": 25.2,
+   "off_by_sign": {
+    "over": 261347,
+    "under": 242179
+   }
+  },
+  "fault_tail_seconds": 12
+ },
+ "faults": {
+  "by_kind": {
+   "kill_decider_in_commit": 15,
+   "kill_shard_in_commit": 11,
+   "kill_shard": 8
+  },
+  "commit_window_triggered": {
+   "kill_decider_in_commit after PREPARE TRANSACTION: triggered": 15,
+   "kill_shard_in_commit after COMMIT: triggered": 3,
+   "kill_shard_in_commit after PREPARE TRANSACTION: triggered": 4,
+   "kill_shard_in_commit after COMMIT PREPARED: triggered": 4
+  },
+  "nemesis_errors": []
+ },
+ "startup_routing": {
+  "pgcat_starts": 1,
+  "transfers_soon_after_a_start": 2366,
+  "misrouted": 0,
+  "misrouted_soon_after_a_start": 0,
+  "reads_soon_after_a_start": 5913,
+  "partial_reads": 0,
+  "partial_reads_soon_after_a_start": 0,
+  "startup_seconds": 2
+ },
+ "stuck_clients": 0,
+ "anomalies": []
+}

@@ -574,6 +574,11 @@ default: 0
 ```
 
 Size of the prepared statements cache. 0 means disabled.
+A `DEALLOCATE ALL` pgcat can't see, such as one run inside a function, makes one statement fail on
+each server it emptied, with `prepared statement "PGCAT_n" does not exist`; pgcat then prepares the
+statements there again, without retrying the one that failed.
+In a sharded pool, a statement prepared in SQL (`PREPARE`, then `EXECUTE`) isn't routed by its
+sharding key: pgcat refuses the `EXECUTE`, which has no key.
 TODO: update documentation
 
 ### normalize_in_lists
@@ -635,22 +640,41 @@ several shards, commit in two phases, so that all of them commit or none does: s
 [`default_shard`](#default_shard). A write to a reference table is refused without it.
 Every primary needs `max_prepared_transactions` above 0, at least the pool's connections to it.
 
-How it goes: every shard but the last prepares its transaction (`PREPARE TRANSACTION`), which
-keeps it ready to commit whatever happens to pgcat or to the shard. Then the last shard commits,
-and that decides: the prepared transactions are committed after it. If a shard can't prepare, or
-the last one can't commit, all are rolled back, and the client gets that shard's error.
+How it goes: the last shard's transaction first writes a row of a new random id, the decision,
+to the table `public.pgcat_decisions` of its database. Every other shard prepares its transaction
+(`PREPARE TRANSACTION`), which keeps it ready to commit whatever happens to pgcat or to the shard.
+Then the last shard commits, and that decides: the prepared transactions are committed after it.
+If a shard can't prepare, or the last one can't write the decision or commit, all are rolled back,
+and the client gets that shard's error.
 
-Each shard is told to prepare along with what it writes, so the statement takes two waits more
-than the writes: for the last shard's commit, and for the others to commit what they prepared.
-The `COMMIT` of a transaction on several shards takes one wait more, to prepare, and every shard
-the transaction reached takes part, also one that only read.
+Each shard is told to prepare along with what it writes, and the last to write the decision as
+its transaction begins, so the statement takes three waits more than the writes: for the last
+shard's commit, for the others to commit what they prepared, and to delete the decision. The `COMMIT` of a transaction on
+several shards first asks each shard whether its transaction wrote (`txid_current_if_assigned()`),
+one wait. If no more than one did, each shard just commits. If several did, the last of them
+decides, and every shard the transaction reached takes part, also one that only read: five waits
+more, to write the decision, to prepare, for the decision, for the others' commits and to delete
+the decision.
 
-A prepared transaction is named `pgcat_<shard>_<cluster>_<transaction>_<its shard>`, after the last
-shard's transaction: its shard number, its cluster's `system_identifier` and its transaction id.
-Every 10 seconds, and when it starts, pgcat looks on the pool's primaries for prepared
-transactions with such names (`pg_prepared_xacts`), asks the shard each one names how that
-transaction ended (`txid_status`), and ends them the same way. So a prepared transaction that a
-pgcat left, having stopped or lost a server, is ended by any pgcat with the pool.
+A prepared transaction is named `pgcat_<shard>_<cluster>_<database>_<id>_<its shard>`, after its
+decision: the deciding shard's number, its cluster's `system_identifier`, its database's `oid` and
+the decision's id. Every 10 seconds, and when it starts, pgcat makes `public.pgcat_decisions` on
+each of the pool's primaries where it isn't, looks there for prepared transactions with such names
+(`pg_prepared_xacts`), and asks the pool's shards, until one is the database the decision was made
+in, whatever its shard's number is now, whether the decision is there: it tries to write the decision itself, in a
+transaction it rolls back. That waits for a deciding transaction that is still open (a second at
+most; then it asks again later). If the decision is there, the prepared transaction is committed;
+if it isn't, the deciding transaction rolled back or was lost with a crash of its shard, and can't
+write it any more, so the prepared transaction is rolled back. If that database doesn't
+answer, or is no shard of the pool's, the prepared transaction waits. So a prepared
+transaction that a pgcat left, having stopped or lost a server, is ended by any pgcat with the
+pool, and never as its decision wasn't. Unlike a transaction id, which a shard gives again when it
+crashes before the transaction commits, a decision's id is never given twice.
+
+Once every other shard has committed, pgcat deletes the decision. A decision whose transactions
+recovery ended stays: recovery can't tell that every shard that took part is among the pool's now.
+Rows left in `public.pgcat_decisions` can be deleted by hand once no shard has a prepared
+transaction whose name starts with `pgcat_`, shards since removed from the pool included.
 
 What to know:
 
@@ -660,9 +684,29 @@ What to know:
   while `two_phase_commit` is on. Before turning it off, or changing which cluster a shard number
   is, see that `pg_prepared_xacts` has none left whose name starts with `pgcat_`: one that is left
   has to be ended by hand (`COMMIT PREPARED`, `ROLLBACK PREPARED`).
+- Earlier pgcat versions named a prepared transaction after the last shard's transaction id
+  (`pgcat_<shard>_<cluster>_<transaction id>_<its shard>`), or without its database
+  (`pgcat_<shard>_<cluster>_<id>_<its shard>`). This one leaves those alone, and logs that they are to be ended by hand, as it can't tell how they were
+  decided: see that none are left before upgrading.
+- The pool's user has to be able to write `public.pgcat_decisions` on every primary. pgcat makes
+  it (`CREATE TABLE public.pgcat_decisions (id uuid PRIMARY KEY, pool text NOT NULL)`) where it
+  isn't, also in the deciding transaction itself, if the user may create tables in `public`;
+  otherwise make it so, with `SELECT`, `INSERT` and `DELETE` granted to the user. Until it's
+  there, a commit on several shards fails with the deciding shard's error, and none commits. The
+  table is no table of the pool's: pgcat doesn't take it for a reference table, and refuses a
+  client's statement that names it, on whatever shard it would run (after `SET SHARD` too), also
+  a `DROP` or `TRUNCATE` of it, and one that reaches every table of a role or of the schema
+  `public`: `DROP OWNED`, `REASSIGN OWNED`, `GRANT` or `REVOKE` `ON ALL TABLES IN SCHEMA public`,
+  and a `DROP` or rename of the schema `public`. That is a guard against mistakes, not a permission: a function
+  that names it in its body, or `query_to_xml`, can still reach it.
+- Once the decision is made, a cancel the client sends doesn't stop the other shards' `COMMIT
+  PREPARED` (or `ROLLBACK PREPARED`): pgcat runs it again.
+- A transaction that wrote on several shards and was then made read only
+  (`SET transaction_read_only = on`) can't write its decision, so it fails and none commits.
 - A transaction that can't be prepared fails: one that used a temporary table, for one.
 - The last shard has to keep what it committed: with `synchronous_commit` off, or after a failover
-  to a replica that was behind, the other shards may have rows that it lost.
+  to a replica that was behind, the other shards may have rows that it lost. Such a loss is outside
+  what two-phase commit keeps.
 
 ### sync_application_name
 ```
@@ -966,10 +1010,12 @@ with the prepared statement cache off, after pgcat refuses a batch that redefine
 the server fails it before the redefinition, the server keeps running the old definition while its
 Executes are counted as the new one. With the cache on, a statement is counted as what the client's
 prepared statement runs: pgcat puts back the client's prepared statements when it refuses a batch,
-and the count follows, and a batch the server fails was sent, so what it prepared stands in pgcat
-and in the counts. A name the batch closed is forgotten, so its later Executes are gap events; with
-the cache on, a statement is forgotten only when pgcat drops it from the client's prepared
-statements. This only changes the counts, never what pgcat or the server runs.
+except a batch for every shard refused only for its Binds and Executes, whose Parses and Closes
+stand as Postgres would have run them, and the count follows, and a batch the server fails was sent,
+so what it prepared stands in pgcat and in the counts. A name the batch closed is forgotten, so its
+later Executes are gap events; with the cache on, a statement is forgotten only when pgcat drops it
+from the client's prepared statements. This only changes the counts, never what pgcat or the server
+runs.
 
 - `pgcat_sql_observer_observing{pool,user}`: 1 if the pool counts, 0 if not. A pool that isn't
   counting exports no counts, so it can't be mistaken for one without traffic. This reflects the
@@ -1139,20 +1185,40 @@ key still goes to that key's shard, and so does every statement of a client that
 [Transactions on several shards](#transactions-on-several-shards)), and gets one reply:
 
 - A `SELECT` whose rows only have to be put together runs on every shard. pgcat appends their
-  rows, up to its `LIMIT`, or adds up their `count`, `sum`, `min` and `max` of numbers. Every
-  shard is asked, even when the first ones have the `LIMIT`'s rows. Sharded tables can be joined
-  if the join says their sharding keys are equal (`o.customer_id = i.customer_id`): such rows are
-  on one shard. A table without the sharding key's column is whole on every shard, and joins with
-  anything.
+  rows, up to its `LIMIT`, or adds up their `count`, `sum`, `min`, `max` and `avg` of numbers.
+  Every shard is asked, even when the first ones have the `LIMIT`'s rows. Sharded tables can be
+  joined if the join says their sharding keys are equal (`o.customer_id = i.customer_id`): such
+  rows are on one shard. A positive `IN` subquery on the sharding key (`outer.key IN (SELECT
+  inner.key ...)`) or an `EXISTS` / `NOT EXISTS` subquery correlated on qualified sharding keys
+  (`inner.key = outer.key`) over plain tables runs on each shard the same way (`NOT IN` runs in
+  DataFusion because of SQL `NULL` semantics). A `GROUP BY`, `DISTINCT` or `DISTINCT ON` that
+  includes the sharding key (without window functions or `ROLLUP`/`CUBE`/`GROUPING SETS`) also runs
+  whole on each shard, including `HAVING`, `avg`, `count(DISTINCT ...)` and `ORDER BY` expressions.
+  A table without the sharding key's column is whole on every shard, and joins with anything.
 - A `SELECT` like that with an `ORDER BY` or a `GROUP BY` is sorted, or grouped, by every shard,
   and pgcat merges their rows as they come: it holds no more of them than it has read and not
-  yet sent. It sorts by columns and groups by columns, with `count`, `sum`, `min` and `max`, and
-  takes a `LIMIT` and an `OFFSET`. Text is put in order byte by byte (`COLLATE "C"`), not by the
-  database's collation, and the client's encoding has to be UTF8. A `sum`, a `min` or a `max` of
-  groups fails on `NaN` and on an infinity (error `22003`). Where pgcat isn't sure which column a
-  name means, the statement runs the next way.
-- Any other `SELECT` (a join on other columns, `HAVING`, `DISTINCT`, `avg`, a window function, a
-  sort by an expression) takes a pgcat built with the
+  yet sent. It sorts by columns and by expressions of them (arithmetic, casts, `CASE`; no volatile
+  function), groups by columns, with `count`, `sum`, `min`, `max` and `avg`, merges a plain
+  `DISTINCT` (each shard sends its distinct rows, and pgcat drops the repeats) and a `DISTINCT ON`, and takes a `LIMIT` and an `OFFSET` (a parameter of either has to be an integer: as text, or in binary as an `int2`, `int4` or `int8`; else error `0A000`). For an `avg`,
+  each shard sends the sum and the count of its values, and pgcat divides: the result is Postgres's,
+  a `numeric` of integers and of numerics, with its scale, and a `double precision` of floats (each shard adds up a `real` as a `double precision`, as Postgres does, but in another order, so the last digit may differ). A merged `sum` or `avg` of numerics is exact to 38 digits, counted with the decimals; past that it fails with error `22003`.
+  With a `GROUP BY`, a `count(DISTINCT x)` of a column (one x, which may have a `FILTER`) merges too:
+  each shard groups by x as well, and pgcat counts each x of a group once (text by its bytes). Then
+  a `sum` of a `real` next to it adds up more parts, so its last digit may differ. Without a
+  `GROUP BY`, a `count(DISTINCT ...)` takes DataFusion.
+  pgcat applies a `HAVING` to the merged groups: comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`)
+  of an aggregate or a group's number with a number or a parameter, and `IS [NOT] NULL` of an aggregate or a group's value,
+  joined by `AND`, `OR` and `NOT` (a group is kept only if it is true, not if it is NULL). With an
+  `ORDER BY` of an aggregate, pgcat holds the groups, sorts them, and then takes the `OFFSET` and
+  the `LIMIT`: with a `LIMIT`, only the groups the client may get, and up to `scatter_memory_limit`
+  of them in all. A statement that needs more fails (error `54000`). With either, each shard sends all its
+  groups. Text is put in order, and a `min` or `max` of it picked, byte by byte (`COLLATE "C"` or `COLLATE "POSIX"`, which may be written
+  explicitly), not by the database's collation, also for a column declared with another collation, and the client's encoding has to be UTF8; any other
+  explicit `COLLATE` (such as `COLLATE "default"` or a locale collation) is refused with error
+  `0A000`. Where pgcat isn't sure which column a name means, the statement runs the next way.
+- Any other `SELECT` (a join on other columns, another `HAVING`, a `count(DISTINCT ...)` without
+  a `GROUP BY`, an aggregate of an expression (`avg(total + 1)`), a window function, a subquery that isn't on the sharding key) takes a pgcat built
+  with the
   `datafusion` cargo feature: `cargo build --release --features datafusion`. pgcat asks the
   shards for the rows the statement reads, and runs it on them itself, in up to
   `scatter_memory_limit` of memory. The client's encoding has to be UTF8. Without the feature,
@@ -1192,8 +1258,12 @@ the client gets error `XX000`, which says how many shards committed. With
 [`two_phase_commit`](#two_phase_commit), all of them commit or none does.
 
 pgcat knows which tables are sharded from what it read at startup or at the last reload (see
-[`automatic_sharding_key`](#automatic_sharding_key)): a table made since counts as not sharded
-until then, and a view, a materialized view or a foreign table always does.
+[`automatic_sharding_key`](#automatic_sharding_key)): it finishes reading them at startup before
+serving clients, and if that read fails, statements on a `default_shard = "all"` pool are refused
+with error `0A000` until a reload loads the schema. A table made since counts as not sharded
+until then, and a foreign table always does. A view or materialized view that depends on a sharded
+table (directly or through other views) is refused with error `0A000`; a view over only reference
+tables still runs on one shard.
 
 #### Reference tables
 
@@ -1219,12 +1289,14 @@ What to know:
 #### Transactions on several shards
 
 In transaction mode, on a pool with no plugins, a `BEGIN` or a `START TRANSACTION` that a client
-sends alone, as a simple query, begins a transaction that pgcat keeps. No shard has a part in it
-until a statement is for that shard. Then one of the shard's connections begins the transaction
-too, as the client began it, and is the client's until the transaction ends: a transaction holds
-one connection of every shard it has reached. Statements with a sharding key run on their key's
-shard, and statements for every shard run on all of them, all in the one transaction. A statement
-that names no sharded table runs on a shard the transaction is on already, or joins a random one.
+sends alone begins a transaction that pgcat keeps: as a simple query, or over the extended protocol
+bound once and executed once in a batch of its own, as drivers send a prepared `BEGIN`. No shard
+has a part in it until a statement is for that shard. Then one of the shard's connections begins
+the transaction too, as the client began it, and is the client's until the transaction ends: a
+transaction holds one connection of every shard it has reached. Statements with a sharding key run
+on their key's shard, and statements for every shard run on all of them, all in the one
+transaction. A statement that names no sharded table runs on a shard the transaction is on
+already, or joins a random one.
 
 - `COMMIT` commits on every shard the transaction reached: in two phases with
   [`two_phase_commit`](#two_phase_commit), so that all commit or none does, and one after another
@@ -1246,8 +1318,8 @@ What to know:
   sees both. Write shards in one order, or give the shards a `lock_timeout`.
 - Size the pool for it: each client in a transaction holds up to one connection per shard.
 - `BEGIN`, `COMMIT`, `ROLLBACK`, the savepoint statements and `SET` have to be sent alone, as
-  simple queries, as drivers send them. In a query of several statements or over the extended
-  protocol they are refused, and so are `PREPARE TRANSACTION` and `AND CHAIN`.
+  `BEGIN` is, as drivers send them, prepared or not. In a query of several statements or in a
+  batch with others they are refused, and so are `PREPARE TRANSACTION` and `AND CHAIN`.
 - pgcat answers `BEGIN`, and `SET` while no shard has joined: a `SET` that is wrong fails the
   first statement that reaches a shard. The client gets no `ParameterStatus` for a `SET`, and a
   `SET` of the session doesn't outlive the transaction.
@@ -1256,34 +1328,63 @@ What to know:
 - A cursor a driver opens for a bound statement (a portal) stays on its shard, whatever the
   other shards run between its fetches.
 - A batch of several statements (a driver's `executemany`, a pipeline) runs on one shard: the
-  one of its last sharding key.
+  one of its sharding keys. A batch with keys of several shards is refused (error `0A000`).
 - A client that idles in the transaction longer than `idle_client_in_transaction_timeout` loses
   its connection, and so does one whose pool a reload changed. A shutdown waits for the
   transaction to end, as for any other.
-- A transaction begun otherwise (over the extended protocol, in a query of several statements,
-  by a client that chose its shard, in session mode, with plugins) is one shard's, as with any
-  other `default_shard`, and refuses statements for every shard.
+- A transaction begun otherwise (in a query of several statements, in a batch with others, by a
+  client that chose its shard, in session mode, with plugins) is one shard's, as with any other
+  `default_shard`: the shard of its first sharding key. It refuses statements for every shard
+  and for another shard (error `0A000`), and so does a query of several statements with keys of
+  several shards.
 
 A `SELECT` that pgcat runs itself is run by [DataFusion](https://datafusion.apache.org/), whose
 SQL isn't Postgres's in everything:
 
 - It reads columns of the types `boolean`, `smallint`, `integer`, `bigint`, `real`,
   `double precision`, `numeric(precision, scale)` of up to 38 digits, `text`, `varchar`, `uuid`,
-  `date`, `timestamp` and `timestamptz`. A statement that reads a column of another type fails.
-- The time zone is UTC, whatever the session's `TimeZone`. A `timestamptz` comes back in UTC. A
-  time without a zone is UTC's, as `'2024-06-01'` is next to a `timestamptz`, and a `timestamp`
-  next to `now()`, and so is a `timestamptz` parameter sent as text without a zone.
+  `date`, `time`, `timestamp` and `timestamptz`. Unconstrained `numeric` columns (or `numeric(p, s)` with
+  more than 38 digits) are carried as exact text for pass-through projections, `IS [NOT] NULL`,
+  `count(col)`, and `count(DISTINCT col)`, and refused with `0A000` in comparisons, sorts,
+  `GROUP BY`, join keys, `DISTINCT`, `UNION`, arithmetic, or other aggregates. A statement that
+  reads a column of another type fails.
+- Times are in the session's `TimeZone`, as Postgres's are: a `timestamptz` as it comes back, its
+  date, time of day and parts, `date_trunc`, `AT TIME ZONE`, and a time without a zone next to a
+  `timestamptz` (`'2024-06-01'`, a date, a `timestamp`, or a parameter sent as text without a
+  zone). A `TimeZone` pgcat can't read, a POSIX rule such as `EST5EDT,M3.2.0,M11.1.0`, fails with
+  `0A000`, and so do `to_char` and a time, a timestamp or a date cast to text (`placed::text`,
+  `'on ' || day`), whose formats aren't Postgres's.
 - A `varchar` or a `uuid` is read as `text`. A `uuid` equals a string only as Postgres writes it:
   in lowercase, with its hyphens.
-- The `sum` of a `bigint` is a `bigint`, which wraps around past its range, as integer
-  arithmetic does. The `avg` of an integer is a `double precision`.
+- Integer arithmetic is Postgres's: an integer literal is an `integer` if it fits one, a result
+  past its type's range fails with `22003`, and a division by zero with `22012`. The `sum` of a
+  `bigint` is a `numeric`. The `abs` of the lowest value of its type, and a cast to a narrower
+  integer type of a value past its range, fail with `0A000`.
+- Float arithmetic is Postgres's too: a `real` next to an integer or a `numeric`, and a
+  `double precision` next to a `numeric`, is a `double precision`, a result past the type's range
+  (or that comes to 0 of numbers that aren't) fails with `22003`, and a division by zero with
+  `22012`. `round` of a float rounds half to even, and a float's text (`x::text`, `x || 'a'`) is
+  Postgres's. A cast to `char(n)` or `bpchar`, or a `char(n)` literal, fails with `0A000`. `ln`,
+  `log`, `log10`, `sqrt` and `exp` of a float fail as Postgres's do (`2201E`, `2201F`, `22003`);
+  `power` of floats fails with `0A000`. A float's `-0` is `0` when sorted, grouped, partitioned or
+  counted distinct.
+- The `avg` of integers or of numerics is Postgres's `numeric`, with its decimals, but only as it
+  is, compared (in `WHERE` or `HAVING`), ordered by, or rounded to a constant number of decimals
+  (`round(avg(x), 2)`). Any other use of it fails with `0A000`: in another expression (`avg(x) * 2`,
+  `coalesce(avg(x), 0)`), in an aggregate or a join of a subquery's avg, in a `DISTINCT` or a
+  `UNION`, and as `avg(DISTINCT x)` next to another aggregate.
 - A date or a timestamp that is `infinity` fails. An error of DataFusion's has the code `0A000`.
 - A parameter's type is the one the shards say it has (pgcat asks one of them to describe the
   statement). `ANY(ARRAY[$1, $2])` isn't planned: write `IN ($1, $2)`.
-- A column without an alias has DataFusion's name: `count(*)`, not `count`.
+- Two aggregates whose only difference is a cast (`sum(x), sum(x::int)`) fail with `0A000`.
 - Text is ordered byte by byte, not by the database's collation.
-- A float column compared with a number like `1.5` is read as a numeric, which fails on `NaN`,
-  on an infinity and above 15 digits. Compare it with `1.5::float8`.
+- Numeric division (`/` with a `numeric` operand) fails with `0A000`.
+- Interval comparisons, ordering, grouping, text casts, and interval output columns are refused
+  with `0A000`.
+- Operations whose `numeric` scale or type differs from Postgres (`trunc`/`round`/`ceil`/`floor` on
+  scaled `numeric`, `CASE`/`COALESCE`/`least`/`greatest` mixing numeric scales, `stddev`/`variance`
+  on integers or `numeric`, unconstrained `::numeric` casts, and `power`/`sqrt`/`exp`/`ln`/`log` on
+  `numeric`) are refused with `0A000`.
 - A function that DataFusion doesn't have fails the statement.
 
 ### scatter_memory_limit
@@ -1292,12 +1393,38 @@ path: pools.<pool_name>.scatter_memory_limit
 default: 67108864 # 64 MiB
 ```
 
-The most memory, in bytes, that one statement takes which pgcat runs on the rows of every shard
-(`default_shard = "all"`, with the `datafusion` feature): the rows it reads from the shards, and
-what it keeps of them to join, group or sort them. A statement that takes more fails with error
-`54000`, as nothing is written to disk. Most statements take a few hundred kilobytes at least.
+The most memory, in bytes, that one statement keeps in RAM when pgcat runs it on the rows of every
+shard (`default_shard = "all"`, with the `datafusion` feature): the rows read from the shards, and
+DataFusion's own sort, group and join state. When `scatter_disk_limit` is non-zero, shard rows and
+operators that support spilling (sorts, grouped aggregations, `DISTINCT`, sort-merge equijoins,
+nested-loop joins, materialized CTEs) spill to temporary files in the OS temp directory (`TMPDIR`)
+once they reach this limit, and temporary files are removed when the statement finishes, fails, or
+the client disconnects.
+
+Operators that cannot spill in DataFusion still fail cleanly with error `54000` when they exceed
+this limit: `CROSS JOIN`, null-aware anti-joins such as `NOT IN` over a nullable subquery (which
+stay on `HashJoin`), range-only joins (`PiecewiseMergeJoin`), `ORDER BY ... LIMIT N` when `N` is
+large enough that the `TopK` heap exceeds the limit, ungrouped aggregations with growing
+accumulator state (such as `array_agg`, `string_agg`, or `count(DISTINCT ...)` without `GROUP BY`),
+and `WITH RECURSIVE` CTEs. Window functions (`OVER (...)`) do not spill or account their partition
+buffer against `scatter_memory_limit`: shard-row spilling still bounds input buffering and any
+`SortExec` beneath the window still spills, so memory is bounded by the largest `PARTITION BY`
+partition (or the full input if there is no `PARTITION BY` and the frame is unbounded). Most
+statements need a few hundred kilobytes at least.
 
 A row of a `COPY` that pgcat splits is no longer than this either.
+
+### scatter_disk_limit
+```
+path: pools.<pool_name>.scatter_disk_limit
+default: 1073741824 # 1 GiB
+```
+
+The most temporary disk space, in bytes, that one statement may write when spilling past
+`scatter_memory_limit`. Temporary files are placed in the OS temp directory (`TMPDIR`) and removed
+when the statement ends, fails, or the client disconnects. A statement that needs more disk space
+fails with error `54000`. Set to `0` to disable spilling so statements that exceed
+`scatter_memory_limit` fail immediately with error `54000` instead of writing to disk.
 
 ### sharding_function
 ```
@@ -1385,15 +1512,20 @@ Key inference needs `query_parser_enabled` and `query_parser_read_write_splittin
 
 A key is read as the pool's `sharding_key_type`.
 
-At startup, and again at every reload (the admin command `RELOAD`, `SIGHUP`, or an `autoreload`
-that finds the configuration changed), pgcat reads the tables of the pool's first shard from
-`pg_catalog`. A table with the column is sharded; one without it is omnisharded (every shard holds
+At startup, before serving clients, and again at every reload (the admin command `RELOAD`, `SIGHUP`,
+or an `autoreload` that finds the configuration changed), pgcat reads the tables of the pool's first
+shard from `pg_catalog`. During a reload, the previously loaded schema stays in use until the new
+one is loaded (and remains in use if `pg_catalog` can't be read). If the initial load at startup
+fails, statements on a `default_shard = "all"` pool are refused with error `0A000` until a reload
+succeeds. A table with the column is sharded; one without it is omnisharded (every shard holds
 all of it). pgcat logs how many tables it found of each kind, and warns about sharded tables whose
 column isn't of `sharding_key_type`. With `default_shard = "all"`, a statement without a key that
 names a sharded table runs on every shard, and so does one that writes an omnisharded table.
 
-Tables created or changed on the database afterwards aren't seen until the next reload. Until
-then they count as not sharded, as a view always does, even one of a sharded table.
+Tables and views created or changed on the database afterwards aren't seen until the next reload.
+Until then they count as not sharded. A view or materialized view that depends on a sharded table
+(directly or through other views) is refused with error `0A000` when `default_shard = "all"`; a
+view over only reference tables still runs on one shard.
 
 ### idle_timeout
 ```
@@ -1485,6 +1617,10 @@ default: 0
 
 Maximum query duration. Dangerous, but protects against DBs that died in a non-obvious way.
 0 means it is disabled.
+
+With `two_phase_commit`, `statement_timeout` also bounds the commit phase:
+- If it expires while a participant is running `PREPARE TRANSACTION`, pgcat cancels that participant, rolls back the decider and all other prepared participants, and returns `57014` (`pool statement timeout`).
+- If it expires while the decider's `COMMIT` is in flight, pgcat cannot know whether the decider committed or rolled back: it closes the decider connection, leaves the prepared participants for recovery to resolve once the decider's outcome is known, and returns `40003` (`statement timeout while committing; transaction outcome unknown`).
 
 ### connect_timeout
 ```

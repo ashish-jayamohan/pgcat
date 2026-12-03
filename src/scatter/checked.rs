@@ -1,0 +1,587 @@
+//! Integer and float arithmetic as Postgres does it, in a statement pgcat
+//! answers. An integer literal is an `integer` if it fits one, as
+//! `score * 50000000` is an `integer` product. `+`, `-`, `*` and a minus sign
+//! fail with 22003 past their type's range, where DataFusion wraps around,
+//! and so does a float's `/`, and a division by zero with 22012. The `sum` of
+//! a `bigint` is a `numeric`, which doesn't overflow. A `real` next to an
+//! integer is a `double precision`, `round` of a float rounds half to even,
+//! and a float's text is Postgres's. A `char(n)` is refused.
+
+use std::ops::ControlFlow;
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, StringArray};
+use datafusion::arrow::compute::cast as cast_array;
+use datafusion::arrow::compute::kernels::arity::try_binary;
+use datafusion::arrow::compute::kernels::numeric::{add, mul, sub};
+use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
+use datafusion::arrow::error::ArrowError;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::{plan_err, DFSchema, ScalarValue};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::{ScalarFunction, WindowFunction};
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
+use datafusion::logical_expr::{
+    cast, lit, Aggregate, BinaryExpr, ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, WindowFunctionDefinition,
+};
+
+use super::local::PgRint;
+use crate::codec::float_text;
+use crate::messages::with_sqlstate;
+
+const OUT_OF_RANGE: &str = "22003";
+const DIVISION_BY_ZERO: &str = "22012";
+const INVALID_LOG: &str = "2201E";
+const INVALID_POWER: &str = "2201F";
+
+/// The plan, before its parameters are put in, with integer literals that
+/// fit an `integer` made ones. `LIMIT` and `VALUES` keep theirs.
+pub(super) fn literals(plan: LogicalPlan) -> Result<LogicalPlan> {
+    rewrite(plan, |expr, _| match expr {
+        Expr::Literal(ScalarValue::Int64(Some(n)), field) if i32::try_from(n).is_ok() => Ok(
+            Transformed::yes(Expr::Literal(ScalarValue::Int32(Some(n as i32)), field)),
+        ),
+        expr => Ok(Transformed::no(expr)),
+    })
+}
+
+/// The plan, with arithmetic that fails past its type's range, the sum of a
+/// `bigint` a `numeric`, and floats rounded and written as Postgres does.
+pub(super) fn arithmetic(plan: LogicalPlan) -> Result<LogicalPlan> {
+    rewrite(sorted_and_grouped(plan)?, |expr, schema| {
+        let of = |expr: &Expr| expr.get_type(schema).ok();
+        let integer = of(&expr).filter(is_integer);
+        Ok(match (expr, integer) {
+            (Expr::BinaryExpr(binary), _) => self::binary(binary, schema),
+            (Expr::Cast(text), _)
+                if is_text(text.field.data_type())
+                    && of(&text.expr).is_some_and(|of| is_float(&of)) =>
+            {
+                let to = text.field.data_type().clone();
+                Transformed::yes(cast(written(*text.expr), to))
+            }
+            (Expr::ScalarFunction(ScalarFunction { func, args }), _)
+                if func.name() == "round"
+                    && matches!(args.as_slice(), [x] if of(x).is_some_and(|of| is_float(&of))) =>
+            {
+                Transformed::yes(ScalarUDF::from(PgRint::new()).call(args))
+            }
+            (Expr::ScalarFunction(ScalarFunction { func, args }), _)
+                if matches!(func.name(), "power" | "pow")
+                    && of(&Expr::ScalarFunction(ScalarFunction::new_udf(
+                        Arc::clone(&func),
+                        args.clone(),
+                    )))
+                    .is_some_and(|of| is_float(&of)) =>
+            {
+                return plan_err!("power of floats isn't run across shards");
+            }
+            (Expr::ScalarFunction(ScalarFunction { func, args }), _)
+                if Math::of(func.name(), &args).is_some()
+                    && of(&args[0]).is_some_and(|of| is_float(&of) || is_integer(&of)) =>
+            {
+                let math = Math::of(func.name(), &args).unwrap();
+                let udf = ScalarUDF::from(Math {
+                    name: math,
+                    signature: Signature::any(1, Volatility::Immutable),
+                });
+                Transformed::yes(udf.call(vec![cast(
+                    args.into_iter().next().unwrap(),
+                    DataType::Float64,
+                )]))
+            }
+            (Expr::Negative(value), Some(of)) => {
+                Transformed::yes(checked(Operator::Minus, cast(lit(0), of), *value))
+            }
+            (Expr::AggregateFunction(mut aggregate), _) => {
+                let numeric = aggregate.func.name() == "sum"
+                    && numeric_sum(&mut aggregate.params.args, schema);
+                let distinct =
+                    aggregate.params.distinct && zeros(&mut aggregate.params.args, schema);
+                Transformed::new_transformed(
+                    Expr::AggregateFunction(aggregate),
+                    numeric || distinct,
+                )
+            }
+            (Expr::WindowFunction(mut window), _) => {
+                let numeric = is_sum(&window) && numeric_sum(&mut window.params.args, schema);
+                let params = &mut window.params;
+                let ordered = params.order_by.iter_mut().map(|sort| &mut sort.expr);
+                let keyed = zeros(params.partition_by.iter_mut().chain(ordered), schema);
+                Transformed::new_transformed(Expr::WindowFunction(window), numeric || keyed)
+            }
+            (expr, _) => Transformed::no(expr),
+        })
+    })
+}
+
+/// The plan, with `f` applied to every expression of it and of its
+/// subqueries, each node's schema made again for the types it changes. A
+/// changed output keeps its name, which the nodes above read it by.
+fn rewrite(
+    plan: LogicalPlan,
+    f: impl Fn(Expr, &DFSchema) -> Result<Transformed<Expr>>,
+) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|plan| {
+        if let LogicalPlan::Limit(_) | LogicalPlan::Values(_) = plan {
+            return Ok(Transformed::no(plan));
+        }
+        let plan = plan.recompute_schema()?;
+        let schema = match plan.inputs().as_slice() {
+            [input] => Arc::clone(input.schema()),
+            _ => Arc::clone(plan.schema()),
+        };
+        let names = NamePreserver::new(&plan);
+        let plan = plan.map_expressions(|expr| {
+            let name = names.save(&expr);
+            let expr = expr.transform_up(|expr| f(expr, &schema))?;
+            Ok(expr.update_data(|expr| name.restore(expr)))
+        })?;
+        plan.map_data(LogicalPlan::recompute_schema)
+    })
+    .data()
+}
+
+/// `left op right` as Postgres does it. A `real` next to an integer is a
+/// `double precision`, as Postgres casts both to one, and a float next to
+/// `||` is its text. Arithmetic of integers or of floats fails past their
+/// type's range.
+fn binary(BinaryExpr { left, op, right }: BinaryExpr, schema: &DFSchema) -> Transformed<Expr> {
+    let (mut left, mut right) = (*left, *right);
+    let (Ok(mut left_of), Ok(mut right_of)) = (left.get_type(schema), right.get_type(schema))
+    else {
+        return Transformed::no(Expr::BinaryExpr(BinaryExpr::new(
+            left.into(),
+            op,
+            right.into(),
+        )));
+    };
+    let mut changed = true;
+    if op == Operator::StringConcat && is_float(&left_of) {
+        (left, left_of) = (written(left), DataType::Utf8);
+    } else if op == Operator::StringConcat && is_float(&right_of) {
+        (right, right_of) = (written(right), DataType::Utf8);
+    } else if is_float(&left_of)
+        && (is_integer(&right_of) || is_decimal(&right_of))
+        && left_of != right_of
+    {
+        (left, left_of) = (cast(left, DataType::Float64), DataType::Float64);
+        (right, right_of) = (cast(right, DataType::Float64), DataType::Float64);
+    } else if is_float(&right_of)
+        && (is_integer(&left_of) || is_decimal(&left_of))
+        && left_of != right_of
+    {
+        (left, left_of) = (cast(left, DataType::Float64), DataType::Float64);
+        (right, right_of) = (cast(right, DataType::Float64), DataType::Float64);
+    } else {
+        changed = false;
+    }
+    let of = BinaryTypeCoercer::new(&left_of, &op, &right_of)
+        .get_result_type()
+        .ok();
+    // Of integers or floats only: a float next to a numeric is the numeric
+    // guard's to refuse. A float's `/` fails as Postgres's does too, and an
+    // integer's already does.
+    let number = |of: &DataType| is_integer(of) || is_float(of);
+    let checks = |of: &DataType| {
+        number(&left_of)
+            && number(&right_of)
+            && match op {
+                Operator::Plus | Operator::Minus | Operator::Multiply => true,
+                Operator::Divide => is_float(of),
+                _ => false,
+            }
+    };
+    match of {
+        Some(of) if checks(&of) => {
+            Transformed::yes(checked(op, cast(left, of.clone()), cast(right, of)))
+        }
+        _ => Transformed::new_transformed(
+            Expr::BinaryExpr(BinaryExpr::new(left.into(), op, right.into())),
+            changed,
+        ),
+    }
+}
+
+fn is_float(of: &DataType) -> bool {
+    matches!(of, DataType::Float32 | DataType::Float64)
+}
+
+fn is_decimal(of: &DataType) -> bool {
+    matches!(of, DataType::Decimal128(..) | DataType::Decimal256(..))
+}
+
+fn is_text(of: &DataType) -> bool {
+    matches!(
+        of,
+        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
+    )
+}
+
+fn is_integer(of: &DataType) -> bool {
+    matches!(of, DataType::Int16 | DataType::Int32 | DataType::Int64)
+}
+
+fn is_sum(window: &WindowFunction) -> bool {
+    matches!(&window.fun, WindowFunctionDefinition::AggregateUDF(sum) if sum.name() == "sum")
+}
+
+/// Makes the argument of a `sum` of a `bigint` a `numeric`, which the sum
+/// of any number of them fits. False if it isn't one.
+fn numeric_sum(args: &mut [Expr], schema: &DFSchema) -> bool {
+    let [arg] = args else { return false };
+    let bigint = arg.get_type(schema).is_ok_and(|of| of == DataType::Int64);
+    if bigint {
+        *arg = cast(arg.clone(), DataType::Decimal128(38, 0));
+    }
+    bigint
+}
+
+/// `left op right`, of one integer type, failing past its range.
+fn checked(op: Operator, left: Expr, right: Expr) -> Expr {
+    let udf = Checked {
+        op,
+        signature: Signature::any(2, Volatility::Immutable),
+    };
+    ScalarUDF::from(udf).call(vec![left, right])
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Checked {
+    op: Operator,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Checked {
+    fn name(&self) -> &str {
+        match self.op {
+            Operator::Plus => "pg_add",
+            Operator::Minus => "pg_sub",
+            Operator::Multiply => "pg_mul",
+            _ => "pg_div",
+        }
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(arg_types[0].clone())
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [left, right] =
+            [&args.args[0], &args.args[1]].map(|arg| arg.to_array(args.number_rows));
+        let (left, right) = (left?, right?);
+        if is_float(left.data_type()) {
+            return Ok(ColumnarValue::Array(floats(self.op, &left, &right)?));
+        }
+        let kernel = match self.op {
+            Operator::Plus => add,
+            Operator::Minus => sub,
+            _ => mul,
+        };
+        match kernel(&left, &right) {
+            Ok(result) => Ok(ColumnarValue::Array(result)),
+            Err(ArrowError::ArithmeticOverflow(_)) => {
+                let name = match left.data_type() {
+                    DataType::Int16 => "smallint",
+                    DataType::Int32 => "integer",
+                    _ => "bigint",
+                };
+                let why = ArrowError::ArithmeticOverflow(format!("{name} out of range"));
+                Err(DataFusionError::ArrowError(Box::new(why), None))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// `left op right` of floats of one type, failing as Postgres's does: past
+/// the type's range, at 0 of numbers that aren't, and by a zero divisor.
+fn floats(op: Operator, left: &ArrayRef, right: &ArrayRef) -> Result<ArrayRef, ArrowError> {
+    let of = left.data_type();
+    let (left, right) = (
+        cast_array(left, &DataType::Float64)?,
+        cast_array(right, &DataType::Float64)?,
+    );
+    let out: Float64Array = try_binary(
+        left.as_primitive::<Float64Type>(),
+        right.as_primitive::<Float64Type>(),
+        |a, b| {
+            if op == Operator::Divide && b == 0.0 && !a.is_nan() {
+                return Err(ArrowError::DivideByZero);
+            }
+            let result = match op {
+                Operator::Plus => a + b,
+                Operator::Minus => a - b,
+                Operator::Multiply => a * b,
+                _ => a / b,
+            };
+            // A real's is a double's rounded, as both are exact to past twice
+            // a real's digits.
+            let result = if *of == DataType::Float32 {
+                result as f32 as f64
+            } else {
+                result
+            };
+            let (a_finite, b_finite) = (a.is_finite() || a.is_nan(), b.is_finite() || b.is_nan());
+            let overflow = a_finite && (b_finite || op == Operator::Divide);
+            let underflow = match op {
+                Operator::Multiply => a != 0.0 && b != 0.0,
+                Operator::Divide => a != 0.0 && b_finite,
+                _ => false,
+            };
+            let why = match () {
+                _ if result.is_infinite() && overflow => "value out of range: overflow",
+                _ if result == 0.0 && underflow => "value out of range: underflow",
+                _ => return Ok(result),
+            };
+            Err(ArrowError::ArithmeticOverflow(why.into()))
+        },
+    )?;
+    cast_array(&out, of)
+}
+
+/// A float's text, as Postgres writes it.
+fn written(float: Expr) -> Expr {
+    ScalarUDF::from(Written {
+        signature: Signature::any(1, Volatility::Immutable),
+    })
+    .call(vec![float])
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Written {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Written {
+    fn name(&self) -> &str {
+        "pg_float_text"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let floats = args.args[0].to_array(args.number_rows)?;
+        let text: StringArray = match floats.data_type() {
+            DataType::Float32 => floats
+                .as_primitive::<Float32Type>()
+                .iter()
+                .map(|x| x.map(float_text))
+                .collect(),
+            _ => floats
+                .as_primitive::<Float64Type>()
+                .iter()
+                .map(|x| x.map(float_text))
+                .collect(),
+        };
+        Ok(ColumnarValue::Array(Arc::new(text)))
+    }
+}
+
+/// The statement, with each unnamed column of its outer `SELECT` named
+/// apart, for DataFusion, which can't have two of one name. The client's
+/// are the shard's.
+pub(super) fn named_apart(
+    mut statement: datafusion::sql::parser::Statement,
+) -> datafusion::sql::parser::Statement {
+    use datafusion::sql::sqlparser::ast::{self, Ident, SelectItem, SetExpr};
+    if let datafusion::sql::parser::Statement::Statement(statement) = &mut statement {
+        if let ast::Statement::Query(query) = statement.as_mut() {
+            if let SetExpr::Select(select) = query.body.as_mut() {
+                for (at, item) in select.projection.iter_mut().enumerate() {
+                    if let SelectItem::UnnamedExpr(expr) = item {
+                        let expr =
+                            std::mem::replace(expr, ast::Expr::Value(ast::Value::Null.into()));
+                        let alias = Ident::new(format!("pgcat_column_{at}"));
+                        *item = SelectItem::ExprWithAlias { expr, alias };
+                    }
+                }
+            }
+        }
+    }
+    statement
+}
+
+/// Fails a statement with a cast to `char(n)` or a `char(n)` literal, which
+/// DataFusion reads as text, without the rules of its padding.
+pub(super) fn refuse_char(statement: &datafusion::sql::parser::Statement) -> Result<()> {
+    use datafusion::sql::sqlparser::ast::{self, visit_expressions, TypedString};
+    let datafusion::sql::parser::Statement::Statement(statement) = statement else {
+        return Ok(());
+    };
+    let is_char = |of: &ast::DataType| match of {
+        ast::DataType::Char(_) | ast::DataType::Character(_) => true,
+        ast::DataType::Custom(name, _) => name.to_string().eq_ignore_ascii_case("bpchar"),
+        _ => false,
+    };
+    let char = visit_expressions(statement.as_ref(), |expr| match expr {
+        ast::Expr::Cast { data_type, .. }
+        | ast::Expr::TypedString(TypedString { data_type, .. })
+            if is_char(data_type) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    if char.is_break() {
+        return plan_err!("a char(n) isn't read across shards");
+    }
+    Ok(())
+}
+
+/// The plan, with a float's -0 made 0 where rows are sorted or grouped by
+/// it, as Postgres's -0 equals 0.
+fn sorted_and_grouped(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|plan| match plan {
+        LogicalPlan::Sort(mut sort) => {
+            let schema = Arc::clone(sort.input.schema());
+            let keyed = zeros(sort.expr.iter_mut().map(|sort| &mut sort.expr), &schema);
+            Ok(Transformed::new_transformed(LogicalPlan::Sort(sort), keyed))
+        }
+        LogicalPlan::Aggregate(aggregate) => {
+            let names = NamePreserver::new_for_projection();
+            let mut group = aggregate.group_expr.clone();
+            let saved: Vec<_> = group.iter().map(|expr| names.save(expr)).collect();
+            if !zeros(group.iter_mut(), aggregate.input.schema()) {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+            }
+            let group = group
+                .into_iter()
+                .zip(saved)
+                .map(|(expr, name)| name.restore(expr))
+                .collect();
+            let aggregate = Aggregate::try_new(aggregate.input, group, aggregate.aggr_expr)?;
+            Ok(Transformed::yes(LogicalPlan::Aggregate(aggregate)))
+        }
+        plan => Ok(Transformed::no(plan)),
+    })
+    .data()
+}
+
+/// Makes each float of `exprs` one whose -0 is 0. False if none is a float.
+fn zeros<'a>(exprs: impl IntoIterator<Item = &'a mut Expr>, schema: &DFSchema) -> bool {
+    let mut any = false;
+    for expr in exprs {
+        if expr.get_type(schema).is_ok_and(|of| is_float(&of)) {
+            let float = std::mem::replace(expr, lit(0));
+            *expr = ScalarUDF::from(Math {
+                name: "zero",
+                signature: Signature::any(1, Volatility::Immutable),
+            })
+            .call(vec![float]);
+            any = true;
+        }
+    }
+    any
+}
+
+/// A float function as Postgres's, which fails where it isn't defined or
+/// is past a double's range, or `zero`: -0 made 0.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Math {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl Math {
+    /// The name of one of a float, if `name` is one. `log` of one number is
+    /// Postgres's `log10`.
+    fn of(name: &str, args: &[Expr]) -> Option<&'static str> {
+        match (name, args.len()) {
+            ("log" | "log10", 1) => Some("log10"),
+            ("ln", 1) => Some("ln"),
+            ("sqrt", 1) => Some("sqrt"),
+            ("exp", 1) => Some("exp"),
+            _ => None,
+        }
+    }
+}
+
+impl ScalarUDFImpl for Math {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(arg_types[0].clone())
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let x = args.args[0].to_array(args.number_rows)?;
+        if self.name == "zero" {
+            return Ok(ColumnarValue::Array(match x.data_type() {
+                DataType::Float32 => Arc::new(
+                    x.as_primitive::<Float32Type>()
+                        .unary::<_, Float32Type>(|x| x + 0.0),
+                ),
+                _ => Arc::new(
+                    x.as_primitive::<Float64Type>()
+                        .unary::<_, Float64Type>(|x| x + 0.0),
+                ),
+            }));
+        }
+        let fail = |code, why| Err(ArrowError::ExternalError(Box::new(Failure(code, why))));
+        let out: Float64Array = x.as_primitive::<Float64Type>().try_unary(|x| {
+            let y = match self.name {
+                "ln" => x.ln(),
+                "log10" => x.log10(),
+                "sqrt" => x.sqrt(),
+                _ => x.exp(),
+            };
+            let finite = x.is_finite();
+            match self.name {
+                "sqrt" if x < 0.0 => fail(
+                    INVALID_POWER,
+                    "cannot take square root of a negative number",
+                ),
+                "exp" if y.is_infinite() && finite => {
+                    fail(OUT_OF_RANGE, "value out of range: overflow")
+                }
+                "exp" if y == 0.0 && finite => fail(OUT_OF_RANGE, "value out of range: underflow"),
+                "ln" | "log10" if x == 0.0 => fail(INVALID_LOG, "cannot take logarithm of zero"),
+                "ln" | "log10" if x < 0.0 => {
+                    fail(INVALID_LOG, "cannot take logarithm of a negative number")
+                }
+                _ => Ok(y),
+            }
+        })?;
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
+/// An error of Postgres's: its code, and why.
+#[derive(Debug)]
+struct Failure(&'static str, &'static str);
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// Why a statement fails as Postgres would say it, for an error of
+/// arithmetic: a value out of its type's range, or a division by zero.
+pub(super) fn failure(error: &DataFusionError) -> Option<String> {
+    let DataFusionError::ArrowError(error, _) = error else {
+        return None;
+    };
+    match &**error {
+        ArrowError::ArithmeticOverflow(why) => Some(with_sqlstate(OUT_OF_RANGE, why)),
+        ArrowError::DivideByZero => Some(with_sqlstate(DIVISION_BY_ZERO, "division by zero")),
+        ArrowError::ExternalError(error) => {
+            let Failure(code, why) = error.downcast_ref::<Failure>()?;
+            Some(with_sqlstate(code, why))
+        }
+        _ => None,
+    }
+}
