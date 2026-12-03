@@ -629,8 +629,10 @@ path: pools.<pool_name>.two_phase_commit
 default: false
 ```
 
-The shards that write for one statement (an `INSERT` or a `COPY` that pgcat splits, see
-[`default_shard`](#default_shard)) commit in two phases, so that all of them commit or none does.
+The shards that write for one statement (an `INSERT` or a `COPY` that pgcat splits, an `UPDATE`
+or a `DELETE` of every shard's rows, a write to a reference table), or in one transaction on
+several shards, commit in two phases, so that all of them commit or none does: see
+[`default_shard`](#default_shard). A write to a reference table is refused without it.
 Every primary needs `max_prepared_transactions` above 0, at least the pool's connections to it.
 
 How it goes: every shard but the last prepares its transaction (`PREPARE TRANSACTION`), which
@@ -640,6 +642,8 @@ the last one can't commit, all are rolled back, and the client gets that shard's
 
 Each shard is told to prepare along with what it writes, so the statement takes two waits more
 than the writes: for the last shard's commit, and for the others to commit what they prepared.
+The `COMMIT` of a transaction on several shards takes one wait more, to prepare, and every shard
+the transaction reached takes part, also one that only read.
 
 A prepared transaction is named `pgcat_<shard>_<cluster>_<transaction>_<its shard>`, after the last
 shard's transaction: its shard number, its cluster's `system_identifier` and its transaction id.
@@ -1129,37 +1133,136 @@ Where a query goes when nothing chose its shard.
 
 `all` needs `automatic_sharding_key`, `query_parser_read_write_splitting` and
 `prepared_statements_cache_size`, without `db_activity_based_routing`. A statement with a sharding
-key still goes to that key's shard. One without has to come alone (in transaction mode, outside a
-transaction, with no plugin hooks), and gets one reply:
+key still goes to that key's shard, and so does every statement of a client that chose its shard
+(`SET SHARD TO`, `SET SHARDING KEY TO`, a shard in a comment). One without a key has to come alone
+(in transaction mode, with no plugin hooks, outside a transaction or in one that pgcat keeps: see
+[Transactions on several shards](#transactions-on-several-shards)), and gets one reply:
 
 - A `SELECT` whose rows only have to be put together runs on every shard. pgcat appends their
   rows, up to its `LIMIT`, or adds up their `count`, `sum`, `min` and `max` of numbers. Every
-  shard is asked, even when the first ones have the `LIMIT`'s rows.
-- Any other `SELECT` (a join of sharded tables, `GROUP BY`, `ORDER BY`, `HAVING`, `DISTINCT`, a
-  window function) takes a pgcat built with the `datafusion` cargo feature:
-  `cargo build --release --features datafusion`. pgcat asks the shards for the rows the statement
-  reads, and runs it on them itself, in up to `scatter_memory_limit` of memory. Only a simple
-  query gets this, of a client whose encoding is UTF8, not a prepared statement. Without the
-  feature, the statement is refused.
+  shard is asked, even when the first ones have the `LIMIT`'s rows. Sharded tables can be joined
+  if the join says their sharding keys are equal (`o.customer_id = i.customer_id`): such rows are
+  on one shard. A table without the sharding key's column is whole on every shard, and joins with
+  anything.
+- A `SELECT` like that with an `ORDER BY` or a `GROUP BY` is sorted, or grouped, by every shard,
+  and pgcat merges their rows as they come: it holds no more of them than it has read and not
+  yet sent. It sorts by columns and groups by columns, with `count`, `sum`, `min` and `max`, and
+  takes a `LIMIT` and an `OFFSET`. Text is put in order byte by byte (`COLLATE "C"`), not by the
+  database's collation, and the client's encoding has to be UTF8. A `sum`, a `min` or a `max` of
+  groups fails on `NaN` and on an infinity (error `22003`). Where pgcat isn't sure which column a
+  name means, the statement runs the next way.
+- Any other `SELECT` (a join on other columns, `HAVING`, `DISTINCT`, `avg`, a window function, a
+  sort by an expression) takes a pgcat built with the
+  `datafusion` cargo feature: `cargo build --release --features datafusion`. pgcat asks the
+  shards for the rows the statement reads, and runs it on them itself, in up to
+  `scatter_memory_limit` of memory. The client's encoding has to be UTF8. Without the feature,
+  the statement is refused.
 - An `INSERT ... VALUES` with a column list and a sharding key in every row is split: each shard
   inserts its rows.
 - A `COPY ... FROM STDIN` in the text or the CSV format, with a column list that has the sharding
   key, is split too, row by row as the data comes. It's a simple query, of a client whose encoding
   is UTF8, with no option but `FORMAT`, `DELIMITER`, `QUOTE`, `ESCAPE` and `HEADER`, and its data
   doesn't end in `\.`.
+- An `UPDATE` or a `DELETE` of one sharded table runs on every shard, each on its own rows. The
+  reply says how many rows they wrote together, with the rows of a `RETURNING`. Other sharded
+  tables it reads have to be joined to it on the sharding key. It can't set the sharding key:
+  the row would be on the wrong shard.
+- A write to a table that every shard holds all of (one without the sharding key's column: a
+  reference table) runs on every shard, so their copies stay the same: `INSERT`, `UPDATE`,
+  `DELETE`, `MERGE`, `TRUNCATE` and `COPY ... FROM STDIN`. It needs
+  [`two_phase_commit`](#two_phase_commit). See [Reference tables](#reference-tables).
 - Any other statement is refused with error `0A000`.
 
-The shards of a `SELECT` are all sent it before any reply is read, so they work at once, and it
-takes as long as its slowest shard. The shards of an `INSERT` write one after another, in the
-order of the shards: so two statements never wait for each other's rows on different shards,
-which no shard could see or end. The rows of a `COPY` go to their shards as they come, so a
-`COPY` can wait so, for another or for an `INSERT` that writes the same keys: give the shards a
-`lock_timeout` if that can happen.
+A prepared statement (the extended protocol) runs on every shard like a simple query, with its
+parameters, in the text or the binary format. It has to be bound once and executed once, in a
+batch of its own that ends with that Execute and Sync, as drivers send it: a Describe of the
+statement comes in a batch before. One that pgcat merges or runs itself can't have its `IN` lists
+sent as arrays (`normalize_in_lists`).
 
-The shards of an `INSERT` or a `COPY` each write in a transaction, and commit one after another
-once all have written. If a commit fails after another went through, the client gets error
-`XX000`, which says how many shards committed. With [`two_phase_commit`](#two_phase_commit), all
-of them commit or none does.
+The shards of a `SELECT` are all sent it before any reply is read, so they work at once, and it
+takes as long as its slowest shard. The shards of an `INSERT`, an `UPDATE` or a `DELETE` write
+one after another, in the order of the shards: so two statements never wait for each other's
+rows on different shards, which no shard could see or end. The rows of a `COPY` go to their
+shards as they come, so a `COPY` can wait so, for another or for a statement that writes the
+same keys: give the shards a `lock_timeout` if that can happen.
+
+Outside a transaction, the shards of a statement that writes each write in a transaction, and
+commit one after another once all have written. If a commit fails after another went through,
+the client gets error `XX000`, which says how many shards committed. With
+[`two_phase_commit`](#two_phase_commit), all of them commit or none does.
+
+pgcat knows which tables are sharded from what it read at startup or at the last reload (see
+[`automatic_sharding_key`](#automatic_sharding_key)): a table made since counts as not sharded
+until then, and a view, a materialized view or a foreign table always does.
+
+#### Reference tables
+
+A table without the sharding key's column is taken to be the same on every shard. A statement
+that only reads it runs on one shard. One that writes it runs on all of them, in two phases, so
+either every copy has the write or none does. The client gets the first shard's reply, and pgcat
+checks that the others wrote as many rows and returned the same ones: if not, the client gets
+error `XX001` and every shard rolls back.
+
+What to know:
+
+- Each shard runs the statement itself, so the copies only stay the same if the statement writes
+  the same rows everywhere. `now()` is each shard's own clock, `random()` and a sequence's next
+  value are each shard's own, and a subquery reads the shard's copy of what it reads. Send the
+  values instead: `VALUES (7, 'Togo')`.
+- It can't read a sharded table: each shard would write what its own rows say.
+- `COPY ... FROM` a file or a program, `COPY (... RETURNING ...) TO` and `PREPARE` of such a
+  write are refused.
+- `CREATE`, `ALTER`, `DROP`, `LOCK`, `DO` and `CALL` aren't run on every shard: they go to one,
+  as a statement that names no sharded table does. Change the tables on each shard yourself.
+- A client that chose its shard writes that shard's copy only.
+
+#### Transactions on several shards
+
+In transaction mode, on a pool with no plugins, a `BEGIN` or a `START TRANSACTION` that a client
+sends alone, as a simple query, begins a transaction that pgcat keeps. No shard has a part in it
+until a statement is for that shard. Then one of the shard's connections begins the transaction
+too, as the client began it, and is the client's until the transaction ends: a transaction holds
+one connection of every shard it has reached. Statements with a sharding key run on their key's
+shard, and statements for every shard run on all of them, all in the one transaction. A statement
+that names no sharded table runs on a shard the transaction is on already, or joins a random one.
+
+- `COMMIT` commits on every shard the transaction reached: in two phases with
+  [`two_phase_commit`](#two_phase_commit), so that all commit or none does, and one after another
+  without it. A transaction on one shard just commits.
+- `ROLLBACK` rolls every shard back. So does a client that leaves.
+- `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` run on every shard the transaction reached. A shard
+  that joins later makes the savepoints that still stand before anything else.
+- `SET`, `SET LOCAL`, `RESET` and `SET CONSTRAINTS` run on every shard the transaction reached,
+  and on the ones that join later.
+- After an error, every statement gets error `25P02` until a `ROLLBACK` or a `ROLLBACK TO`, as in
+  Postgres, whichever shard failed. A `COMMIT` then rolls back, and says `ROLLBACK`.
+
+What to know:
+
+- Each shard's part is a transaction of its own. There is no snapshot of all shards: a statement
+  on one shard can see what another transaction committed after this one read another shard,
+  whatever the isolation level.
+- Two transactions that wait for each other's rows on different shards wait for good: no shard
+  sees both. Write shards in one order, or give the shards a `lock_timeout`.
+- Size the pool for it: each client in a transaction holds up to one connection per shard.
+- `BEGIN`, `COMMIT`, `ROLLBACK`, the savepoint statements and `SET` have to be sent alone, as
+  simple queries, as drivers send them. In a query of several statements or over the extended
+  protocol they are refused, and so are `PREPARE TRANSACTION` and `AND CHAIN`.
+- pgcat answers `BEGIN`, and `SET` while no shard has joined: a `SET` that is wrong fails the
+  first statement that reaches a shard. The client gets no `ParameterStatus` for a `SET`, and a
+  `SET` of the session doesn't outlive the transaction.
+- A `LOCK`, a cursor (`DECLARE`), `set_config()` and a temporary table are one shard's: the
+  shard of the last sharding key. On a sharded table, `LOCK` and `DECLARE` are refused.
+- A cursor a driver opens for a bound statement (a portal) stays on its shard, whatever the
+  other shards run between its fetches.
+- A batch of several statements (a driver's `executemany`, a pipeline) runs on one shard: the
+  one of its last sharding key.
+- A client that idles in the transaction longer than `idle_client_in_transaction_timeout` loses
+  its connection, and so does one whose pool a reload changed. A shutdown waits for the
+  transaction to end, as for any other.
+- A transaction begun otherwise (over the extended protocol, in a query of several statements,
+  by a client that chose its shard, in session mode, with plugins) is one shard's, as with any
+  other `default_shard`, and refuses statements for every shard.
 
 A `SELECT` that pgcat runs itself is run by [DataFusion](https://datafusion.apache.org/), whose
 SQL isn't Postgres's in everything:
@@ -1169,11 +1272,14 @@ SQL isn't Postgres's in everything:
   `date`, `timestamp` and `timestamptz`. A statement that reads a column of another type fails.
 - The time zone is UTC, whatever the session's `TimeZone`. A `timestamptz` comes back in UTC. A
   time without a zone is UTC's, as `'2024-06-01'` is next to a `timestamptz`, and a `timestamp`
-  next to `now()`.
+  next to `now()`, and so is a `timestamptz` parameter sent as text without a zone.
 - A `varchar` or a `uuid` is read as `text`. A `uuid` equals a string only as Postgres writes it:
   in lowercase, with its hyphens.
-- The `sum` of a `bigint` is a `bigint`, which wraps around past its range. The `avg` of an
-  integer is a `double precision`.
+- The `sum` of a `bigint` is a `bigint`, which wraps around past its range, as integer
+  arithmetic does. The `avg` of an integer is a `double precision`.
+- A date or a timestamp that is `infinity` fails. An error of DataFusion's has the code `0A000`.
+- A parameter's type is the one the shards say it has (pgcat asks one of them to describe the
+  statement). `ANY(ARRAY[$1, $2])` isn't planned: write `IN ($1, $2)`.
 - A column without an alias has DataFusion's name: `count(*)`, not `count`.
 - Text is ordered byte by byte, not by the database's collation.
 - A float column compared with a number like `1.5` is read as a numeric, which fails on `NaN`,
@@ -1284,7 +1390,7 @@ that finds the configuration changed), pgcat reads the tables of the pool's firs
 `pg_catalog`. A table with the column is sharded; one without it is omnisharded (every shard holds
 all of it). pgcat logs how many tables it found of each kind, and warns about sharded tables whose
 column isn't of `sharding_key_type`. With `default_shard = "all"`, a statement without a key that
-names a sharded table runs on every shard.
+names a sharded table runs on every shard, and so does one that writes an omnisharded table.
 
 Tables created or changed on the database afterwards aren't seen until the next reload. Until
 then they count as not sharded, as a view always does, even one of a sharded table.

@@ -640,17 +640,6 @@ pub fn command_complete(command: &str) -> BytesMut {
     res
 }
 
-/// A CopyInResponse: the client is to send the rows of a COPY, each of
-/// `columns` values in text.
-pub fn copy_in_response(columns: usize) -> BytesMut {
-    let mut res = BytesMut::from(&b"G"[..]);
-    res.put_i32(4 + 1 + 2 + 2 * columns as i32);
-    res.put_u8(0);
-    res.put_i16(columns as i16);
-    res.put_bytes(0, 2 * columns);
-    res
-}
-
 /// A CopyData message.
 pub fn copy_data(data: &[u8]) -> BytesMut {
     let mut res = BytesMut::from(&b"d"[..]);

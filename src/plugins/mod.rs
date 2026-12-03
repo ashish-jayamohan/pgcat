@@ -64,6 +64,8 @@ pub const PROTOCOL_VIOLATION: &str = "08P01";
 pub const LIMIT_EXCEEDED: &str = "54000";
 /// A number is too large: numeric_value_out_of_range.
 pub const OUT_OF_RANGE: &str = "22003";
+/// The shards' copies of a table aren't the same: data_corrupted.
+pub const COPIES_DIFFER: &str = "XX001";
 /// `SET PGCAT_IDENTITY` with a token pgcat refused:
 /// invalid_authorization_specification.
 pub const IDENTITY_REFUSED: &str = "28000";

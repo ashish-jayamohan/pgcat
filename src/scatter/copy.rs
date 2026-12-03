@@ -22,8 +22,6 @@ const TOO_LONG: Failure = (
 
 /// The rows of a COPY's data, which comes in pieces that end anywhere.
 pub struct Rows {
-    /// How many values a row has.
-    pub columns: usize,
     /// Which of them is the sharding key.
     key: usize,
     /// The byte between two values.
@@ -109,7 +107,6 @@ impl Rows {
 
         let quote = csv.then_some(quote.unwrap_or(b'"'));
         Some(Rows {
-            columns: copy.attlist.len(),
             key,
             delimiter: delimiter.unwrap_or(if csv { b',' } else { b'\t' }),
             quote,
@@ -313,16 +310,16 @@ mod tests {
             let Statement::CopyStmt(copy) = &ast[0] else {
                 panic!("{copy}");
             };
-            Rows::of(copy, "id", 0).map(|rows| rows.columns)
+            Rows::of(copy, "id", 0).map(|rows| rows.key)
         };
-        assert_eq!(rows("COPY data (value, \"ID\", more) FROM STDIN"), Some(3));
+        assert_eq!(rows("COPY data (value, \"ID\", more) FROM STDIN"), Some(1));
         assert_eq!(
             rows("COPY data (id) FROM STDIN (FORMAT text, HEADER)"),
-            Some(1)
+            Some(0)
         );
         assert_eq!(
             rows("COPY data (id) FROM STDIN CSV QUOTE '|' ESCAPE '|'"),
-            Some(1)
+            Some(0)
         );
 
         for copy in [

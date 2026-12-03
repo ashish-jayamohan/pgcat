@@ -14,7 +14,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{
-    DataType, Field, Float32Type, Float64Type, Schema as Columns, SchemaRef, TimeUnit,
+    DataType, Date32Type, Field, Float32Type, Float64Type, Schema as Columns, SchemaRef, TimeUnit,
     TimestampMicrosecondType,
 };
 use datafusion::catalog::{MemorySchemaProvider, Session, TableProvider};
@@ -29,7 +29,8 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, LogicalPlan, Operator, TableProviderFilterPushDown, TableType,
+    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, TableProviderFilterPushDown,
+    TableType,
 };
 use datafusion::physical_plan::{execute_stream, ExecutionPlan};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
@@ -39,16 +40,23 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 
 use crate::codec::{
-    float_text, BOOL_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NAME_OID,
+    convert, float_text, BOOL_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NAME_OID,
     NUMERIC_OID, TEXT_OID, UUID_OID, VARCHAR_OID,
 };
-use crate::messages::{with_sqlstate, DataRow, FieldDescription, RowDescription};
+use crate::messages::{
+    column_formats, with_sqlstate, BindParams, DataRow, FieldDescription, RowDescription,
+};
 use crate::plugins::{LIMIT_EXCEEDED, UNSUPPORTED};
 use crate::schema::Schema;
 
 const DATE_OID: i32 = 1082;
 const TIMESTAMP_OID: i32 = 1114;
 const TIMESTAMPTZ_OID: i32 = 1184;
+
+/// What Postgres counts from 2000 in binary, and DataFusion from 1970: the
+/// days of a date, and the microseconds of a time.
+const DAYS_TO_2000: i32 = 10_957;
+const MICROS_TO_2000: i64 = DAYS_TO_2000 as i64 * 86_400_000_000;
 
 /// The catalog of DataFusion that the shards' tables are in.
 const CATALOG: &str = "pgcat";
@@ -88,6 +96,21 @@ pub struct Local {
     description: BytesMut,
     /// Why it has no answer, until the client is told.
     failure: Option<String>,
+    /// How a client binds it, if it's a prepared statement.
+    bound: Option<Bound>,
+}
+
+/// A prepared statement as a client binds it, and as a shard describes it:
+/// Postgres says what DataFusion's answer to it has to be read as.
+struct Bound {
+    /// The values of its parameters, and the formats of its answer's.
+    params: BindParams,
+    /// The types of its parameters.
+    types: Vec<i32>,
+    /// The columns of its answer.
+    columns: Vec<FieldDescription>,
+    /// The most rows of its answer that the client fetches, if not all.
+    fetch: Option<usize>,
 }
 
 /// The reads of the shards' tables that a plan makes, each by the query a
@@ -142,7 +165,28 @@ impl Local {
             answer: None,
             description: BytesMut::new(),
             failure: None,
+            bound: None,
         })
+    }
+
+    /// The statement as a prepared one, bound with `params`, of whose
+    /// answer the client's Execute fetches `rows` at most: all, if none. A
+    /// shard is to describe it, by its ParameterDescription and its
+    /// RowDescription, before `ask`: a client has the description of its
+    /// rows from a shard, not from this.
+    pub fn bind(mut self, params: BindParams, rows: i32) -> Local {
+        self.bound = Some(Bound {
+            params,
+            types: vec![],
+            columns: vec![],
+            fetch: usize::try_from(rows).ok().filter(|rows| *rows > 0),
+        });
+        self
+    }
+
+    /// Whether it's a prepared statement that a client bound.
+    pub fn bound(&self) -> bool {
+        self.bound.is_some()
     }
 
     /// The queries to send next, each to its shard, having read the replies
@@ -178,6 +222,12 @@ impl Local {
             None => {
                 let statement = state.sql_to_statement(&self.sql, &Dialect::PostgreSQL)?;
                 let plan = state.statement_to_plan(statement).await?;
+                let mut plan = plan.with_param_values(self.params()?)?;
+                if let Some(rows) = self.bound.as_ref().and_then(|bound| bound.fetch) {
+                    plan = LogicalPlanBuilder::from(plan)
+                        .limit(0, Some(rows))?
+                        .build()?;
+                }
                 SQLOptions::new()
                     .with_allow_ddl(false)
                     .with_allow_dml(false)
@@ -204,7 +254,10 @@ impl Local {
         self.asked.extend(asked.iter().map(|(_, sql)| sql.clone()));
         // With the rows of every read, the plan is the answer's.
         if asked.is_empty() {
-            self.description = description(&plan.schema())?;
+            // A client that bound it has its description from a shard.
+            if self.bound.is_none() {
+                self.description = description(&plan.schema())?;
+            }
             self.answer = Some(execute_stream(plan, self.context.task_ctx())?);
         }
         Ok(asked)
@@ -218,12 +271,28 @@ impl Local {
 
     fn take(&mut self, message: &[u8]) -> Result<()> {
         match message[0] {
+            // A shard describes the prepared statement.
+            b't' => {
+                if let Some(bound) = &mut self.bound {
+                    let types = message.get(7..).unwrap_or_default().chunks_exact(4);
+                    let type_oid =
+                        |oid: &[u8]| i32::from_be_bytes([oid[0], oid[1], oid[2], oid[3]]);
+                    bound.types = types.map(type_oid).collect();
+                }
+            }
             b'T' => {
-                // The rows of a read have the columns that were asked for.
-                let Some(table) = self.tables.as_mut().and_then(VecDeque::pop_front) else {
+                let columns = RowDescription::try_from(message).map_err(unreadable)?;
+                // Before its tables are asked for, the columns are its own.
+                let Some(tables) = &mut self.tables else {
+                    if let Some(bound) = &mut self.bound {
+                        bound.columns = columns.fields;
+                    }
                     return Ok(());
                 };
-                let columns = RowDescription::try_from(message).map_err(unreadable)?;
+                // The rows of a read have the columns that were asked for.
+                let Some(table) = tables.pop_front() else {
+                    return Ok(());
+                };
                 let column = |column: &FieldDescription| {
                     let of = column_type(column.type_oid, column.type_modifier);
                     Field::new(&column.name, of, true)
@@ -315,18 +384,101 @@ impl Local {
             return Ok(Some((reply, 0)));
         };
 
-        let columns = batch.columns().iter().map(text);
-        let columns = columns.collect::<Result<Vec<_>>>().map_err(failure)?;
+        let columns = self.columns(&batch).map_err(failure)?;
         for row in 0..batch.num_rows() {
-            let value = |column: &StringArray| {
-                let text = column.is_valid(row).then(|| column.value(row));
-                text.map(|text| Bytes::copy_from_slice(text.as_bytes()))
-            };
+            let values = columns.iter().map(|column| column[row].clone());
             reply.put(BytesMut::from(&DataRow {
-                values: columns.iter().map(value).collect(),
+                values: values.collect(),
             }));
         }
         Ok(Some((reply, batch.num_rows() as u64)))
+    }
+
+    /// The values of a prepared statement's parameters, each of the type a
+    /// shard says it's of. None for a statement that isn't one.
+    fn params(&self) -> Result<Vec<ScalarValue>> {
+        let Some(bound) = &self.bound else {
+            return Ok(vec![]);
+        };
+        if bound.types.len() != bound.params.len() {
+            return plan_err!("the statement has {} parameters", bound.types.len());
+        }
+        let value = |(index, &type_oid): (usize, &i32)| {
+            let unread = || plan_datafusion_err!("parameter ${} isn't read", index + 1);
+            let of = match column_type(type_oid, -1) {
+                DataType::Null if type_oid != NUMERIC_OID => return Err(unread()),
+                of => of,
+            };
+            let Some(value) = bound.params.value(index) else {
+                return ScalarValue::try_new_null(&of);
+            };
+            let format = bound.params.format(index);
+            let value = match (type_oid, format) {
+                // In binary, a date is its days, and a time its microseconds.
+                (DATE_OID, 1) => {
+                    let days = value.try_into().ok().map(i32::from_be_bytes);
+                    let days = days.and_then(|days| days.checked_add(DAYS_TO_2000));
+                    ScalarValue::Int32(Some(days.ok_or_else(unread)?))
+                }
+                (TIMESTAMP_OID | TIMESTAMPTZ_OID, 1) => {
+                    let micros = value.try_into().ok().map(i64::from_be_bytes);
+                    let micros = micros.and_then(|micros| micros.checked_add(MICROS_TO_2000));
+                    ScalarValue::Int64(Some(micros.ok_or_else(unread)?))
+                }
+                _ => {
+                    let text = convert(type_oid, value, format, 0).map_err(|_| unread())?;
+                    ScalarValue::Utf8(Some(String::from_utf8(text).map_err(|_| unread())?))
+                }
+            };
+            match (&value, of) {
+                // A numeric with any number of digits has those of its text.
+                (ScalarValue::Utf8(Some(text)), DataType::Null) => {
+                    let (precision, scale) = digits(text.trim()).ok_or_else(unread)?;
+                    let text = ScalarValue::Utf8(Some(text.trim().into()));
+                    text.cast_to(&DataType::Decimal128(precision, scale))
+                }
+                (_, of) => value.cast_to(&of),
+            }
+        };
+        bound.types.iter().enumerate().map(value).collect()
+    }
+
+    /// The columns of some rows of the answer, each value as the client
+    /// reads it: for a prepared statement, of the type a shard says the
+    /// column is of, in the format its Bind asks for.
+    fn columns(&self, batch: &RecordBatch) -> Result<Vec<Vec<Option<Bytes>>>> {
+        let Some(bound) = &self.bound else {
+            let columns = batch.columns().iter();
+            return columns.map(|column| written(column, TEXT_OID, 0)).collect();
+        };
+        if bound.columns.len() != batch.num_columns() {
+            return plan_err!("the statement has {} columns", bound.columns.len());
+        }
+        let formats = column_formats(bound.params.result_formats(), batch.num_columns());
+        if let Some(format) = formats.iter().find(|format| !matches!(format, 0 | 1)) {
+            return plan_err!("unsupported format code: {format}");
+        }
+        let strict = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let columns = batch.columns().iter().zip(&bound.columns).zip(formats);
+        let columns = columns.map(|((column, said), format)| {
+            let column = match column_type(said.type_oid, said.type_modifier) {
+                // Any number is a numeric.
+                DataType::Null
+                    if said.type_oid == NUMERIC_OID && column.data_type().is_numeric() =>
+                {
+                    column.clone()
+                }
+                DataType::Null => {
+                    return plan_err!("column {} is of a type that isn't read", said.name)
+                }
+                of => cast_with_options(column, &of, &strict)?,
+            };
+            written(&column, said.type_oid, format)
+        });
+        columns.collect()
     }
 }
 
@@ -468,6 +620,22 @@ fn name(table: &TableReference) -> String {
     names.collect::<Vec<_>>().join(".")
 }
 
+/// How many digits a numeric in text has, and how many of them follow its
+/// point: 4 and 2 for `12.50`, as for `1250e-2`. `None` if they are more
+/// than DataFusion keeps.
+fn digits(numeric: &str) -> Option<(u8, i8)> {
+    let (digits, exponent) = match numeric.split_once(['e', 'E']) {
+        Some((digits, exponent)) => (digits, exponent.parse::<i64>().ok()?),
+        None => (numeric, 0),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let count = |digits: &str| digits.bytes().filter(u8::is_ascii_digit).count() as i64;
+    let scale = count(fraction).checked_sub(exponent)?.max(0);
+    let whole = count(whole).checked_add(exponent)?.max(1);
+    let precision = whole.checked_add(scale).filter(|digits| *digits <= 38)?;
+    Some((precision as u8, scale as i8))
+}
+
 /// The type DataFusion reads a column of a Postgres type as, from its
 /// values in text. `Null` for a type it doesn't read.
 fn column_type(type_oid: i32, modifier: i32) -> DataType {
@@ -568,6 +736,35 @@ fn text(column: &ArrayRef) -> Result<StringArray> {
     })
 }
 
+/// The values of a column of the answer, of a Postgres type, in a format:
+/// 0 text, 1 binary.
+fn written(column: &ArrayRef, type_oid: i32, format: i16) -> Result<Vec<Option<Bytes>>> {
+    let bytes = |value: &[u8]| Bytes::copy_from_slice(value);
+    Ok(match (format, column.data_type()) {
+        (1, DataType::Date32) => {
+            let days = column.as_primitive::<Date32Type>().iter();
+            days.map(|days| Some(bytes(&days?.wrapping_sub(DAYS_TO_2000).to_be_bytes())))
+                .collect()
+        }
+        (1, DataType::Timestamp(_, zone)) => {
+            let micros = DataType::Timestamp(TimeUnit::Microsecond, zone.clone());
+            let micros = cast(column, &micros)?;
+            let micros = micros.as_primitive::<TimestampMicrosecondType>().iter();
+            micros
+                .map(|micros| Some(bytes(&micros?.wrapping_sub(MICROS_TO_2000).to_be_bytes())))
+                .collect()
+        }
+        _ => {
+            let value = |text: Option<&str>| {
+                let value = text.map(|text| convert(type_oid, text.as_bytes(), 0, format));
+                let unwritten = |_| plan_datafusion_err!("a column isn't written in binary");
+                Ok(value.transpose().map_err(unwritten)?.map(Bytes::from))
+            };
+            text(column)?.iter().map(value).collect::<Result<_>>()?
+        }
+    })
+}
+
 /// The time that is so many microseconds after 1970: its fraction of a
 /// second ends at its last digit that isn't zero.
 fn timestamp_text(micros: i64) -> Option<String> {
@@ -597,7 +794,7 @@ fn failure(error: DataFusionError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::{ready_for_query, split_messages};
+    use crate::messages::{parameter_description, ready_for_query, split_messages};
 
     /// The modifier of the type `numeric(precision, scale)`.
     const fn numeric(precision: i32, scale: i32) -> i32 {
@@ -611,6 +808,7 @@ mod tests {
         let sharded = tables.map(|(table, sharded)| (table.to_string(), sharded));
         let schema = Schema {
             sharded: sharded.into(),
+            ..Default::default()
         };
         Local::new(sql, Arc::new(schema), 3, memory).unwrap()
     }
@@ -879,5 +1077,249 @@ mod tests {
         let sorted = "SELECT id FROM t ORDER BY id";
         assert_eq!(why(sorted, 300, &["1", "2", "3"]).await, too_much);
         assert_eq!(why(sorted, 400, &["1", "2", "3"]).await, too_much);
+    }
+
+    /// A prepared statement, bound with `params`, each a format and a
+    /// value, to return columns in `formats`, that a shard says has
+    /// parameters of `types` and the columns `described`. The client
+    /// fetches so many rows of its answer: all, if none.
+    fn bound(
+        sql: &str,
+        params: &[(i16, Option<&[u8]>)],
+        formats: &[i16],
+        types: &[i32],
+        described: &[(&str, i32, i32)],
+        fetch: i32,
+    ) -> Local {
+        let mut bind = BindParams::default();
+        for (format, value) in params {
+            bind.push(*format, value.map(<[u8]>::to_vec));
+        }
+        bind.set_result_formats(formats.to_vec());
+        let mut local = local(sql, MEMORY).bind(bind, fetch);
+        let said = [parameter_description(types), columns(described)];
+        reply(&mut local, said).unwrap();
+        local
+    }
+
+    /// The rows of the answer to a prepared statement, which come with no
+    /// description: each value as its bytes.
+    async fn values(local: &mut Local) -> Result<Vec<Vec<Option<Bytes>>>, String> {
+        let mut reply = BytesMut::new();
+        while let Some((rows, _)) = local.rows().await? {
+            reply.put(rows);
+        }
+        let rows = split_messages(&reply).unwrap().into_iter();
+        Ok(rows
+            .map(|row| DataRow::try_from(&row[..]).unwrap().values)
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn a_prepared_statement_runs_with_the_values_it_is_bound_with() {
+        let sql = "SELECT code, count(*) AS n FROM t WHERE id > $1 AND code <> $2 \
+            GROUP BY code ORDER BY code";
+        let five = 5i64.to_be_bytes();
+        let params: [(i16, Option<&[u8]>); 2] = [(1, Some(&five)), (0, Some(b"it's"))];
+        let described = [("code", TEXT_OID, -1), ("n", INT8_OID, -1)];
+        let mut local = bound(sql, &params, &[0, 1], &[INT8_OID, TEXT_OID], &described, 0);
+        assert!(local.bound());
+
+        local.ask().await;
+        reply(&mut local, [columns(&T)]).unwrap();
+        // The shards filter by the values, as text of their types.
+        let asked = local.ask().await;
+        let read =
+            "SELECT \"id\", \"code\" FROM \"t\" WHERE ((\"id\" > 5)) AND ((\"code\" <> 'it''s'))";
+        assert_eq!(asked.len(), 3);
+        assert!(asked.iter().all(|(_, sql)| sql == read));
+        reply(&mut local, [row("6|fr"), row("7|us")]).unwrap();
+        reply(&mut local, [row("8|fr")]).unwrap();
+        reply(&mut local, []).unwrap();
+        assert_eq!(local.ask().await, []);
+
+        // Its columns are in the formats it's bound with, of the types the
+        // shard said.
+        let count = |rows: i64| Some(Bytes::copy_from_slice(&rows.to_be_bytes()));
+        let rows = vec![
+            vec![Some(Bytes::from("fr")), count(2)],
+            vec![Some(Bytes::from("us")), count(1)],
+        ];
+        assert_eq!(values(&mut local).await, Ok(rows));
+    }
+
+    #[tokio::test]
+    async fn a_prepared_statement_is_read_and_written_as_a_shard_describes_it() {
+        let table = [
+            ("id", INT8_OID, -1),
+            ("day", DATE_OID, -1),
+            ("at", TIMESTAMPTZ_OID, -1),
+            ("price", NUMERIC_OID, numeric(10, 2)),
+        ];
+        let sql = "SELECT max(day) AS day, max(at) AS at, sum(price) AS total, avg(id) AS mean, \
+            count(*) AS rows FROM t WHERE at > $1 AND day > $2 AND price > $3 AND id <> $4";
+        // In binary, a time is its microseconds since 2000, and a date its
+        // days: here, noon on the second day of 2000, and its first day.
+        let (at, day) = (129_600_000_000i64.to_be_bytes(), 0i32.to_be_bytes());
+        let params: [(i16, Option<&[u8]>); 4] = [
+            (1, Some(&at)),
+            (1, Some(&day)),
+            (0, Some(b"1.5")),
+            (0, None),
+        ];
+        let types = [TIMESTAMPTZ_OID, DATE_OID, NUMERIC_OID, INT8_OID];
+        // Postgres says a sum and an average are numerics of any digits,
+        // and a count is a bigint: the client is told so, not as DataFusion
+        // has them.
+        let described = [
+            ("day", DATE_OID, -1),
+            ("at", TIMESTAMPTZ_OID, -1),
+            ("total", NUMERIC_OID, -1),
+            ("mean", NUMERIC_OID, -1),
+            ("rows", INT4_OID, -1),
+        ];
+        let mut local = bound(sql, &params, &[1], &types, &described, 0);
+        local.ask().await;
+        reply(&mut local, [columns(&table)]).unwrap();
+
+        // No id is other than NULL: no row passes, and no shard is asked.
+        let binary = |type_oid, text: &str| {
+            Some(Bytes::from(
+                convert(type_oid, text.as_bytes(), 0, 1).unwrap(),
+            ))
+        };
+        assert_eq!(local.ask().await, []);
+        let none = vec![vec![None, None, None, None, binary(INT4_OID, "0")]];
+        assert_eq!(values(&mut local).await, Ok(none));
+
+        // With an id, those do that are later, and cost more.
+        let seven = 7i64.to_be_bytes();
+        let mut params = params;
+        params[3] = (1, Some(&seven));
+        let mut local = bound(sql, &params, &[1], &types, &described, 0);
+        local.ask().await;
+        reply(&mut local, [columns(&table)]).unwrap();
+        let asked = local.ask().await;
+        assert_eq!(asked.len(), 3);
+        assert!(asked[0].1.contains("\"price\" > 1.5"), "{}", asked[0].1);
+        reply(
+            &mut local,
+            [row("1|2000-01-03|2000-01-03 00:00:00+00|2.25")],
+        )
+        .unwrap();
+        reply(
+            &mut local,
+            [row("4|2000-01-05|2000-01-02 12:00:00.000001+00|10.50")],
+        )
+        .unwrap();
+        reply(&mut local, []).unwrap();
+        local.ask().await;
+        let micros = 129_600_000_000i64 + 43_200_000_000;
+        let rows = vec![vec![
+            Some(Bytes::copy_from_slice(&4i32.to_be_bytes())),
+            Some(Bytes::copy_from_slice(&micros.to_be_bytes())),
+            binary(NUMERIC_OID, "12.75"),
+            binary(NUMERIC_OID, "2.5"),
+            binary(INT4_OID, "2"),
+        ]];
+        assert_eq!(values(&mut local).await, Ok(rows));
+    }
+
+    #[test]
+    fn a_numeric_has_the_digits_of_its_text() {
+        for (numeric, precision, scale) in [
+            ("12.50", 4, 2),
+            ("-12.50", 4, 2),
+            ("1250e-2", 4, 2),
+            ("1.5E+3", 4, 0),
+            ("1e3", 4, 0),
+            ("0.001", 4, 3),
+            ("1e-3", 4, 3),
+            ("7", 1, 0),
+        ] {
+            assert_eq!(digits(numeric), Some((precision, scale)), "{numeric}");
+        }
+        // More digits than DataFusion keeps, on either side of the point.
+        let long = format!("0.{}1", "0".repeat(254));
+        for numeric in [long.as_str(), "1e38", "1e-38", "1e99999999999999999999"] {
+            assert_eq!(digits(numeric), None, "{numeric}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_numeric_parameter_is_read_as_it_is_written() {
+        let table = [("id", INT8_OID, -1), ("price", NUMERIC_OID, numeric(10, 2))];
+        let sql = "SELECT id FROM t WHERE price < $1 ORDER BY id";
+        let described = [("id", INT8_OID, -1)];
+        let ids = |price: &'static str| async move {
+            let params: [(i16, Option<&[u8]>); 1] = [(0, Some(price.as_bytes()))];
+            let mut local = bound(sql, &params, &[], &[NUMERIC_OID], &described, 0);
+            local.ask().await;
+            reply(&mut local, [columns(&table)]).unwrap();
+            for shard in local.ask().await {
+                reply(&mut local, (shard.0 == 0).then(|| row("1|999.99"))).unwrap();
+            }
+            local.ask().await;
+            values(&mut local).await.map(|rows| rows.len())
+        };
+
+        for price in ["1000", "1e3", "1.0E+3", " 1000.000 ", "100000e-2"] {
+            assert_eq!(ids(price).await, Ok(1), "{price}");
+        }
+        for price in ["999.99", "9.9999e2", "-1e3", "0"] {
+            assert_eq!(ids(price).await, Ok(0), "{price}");
+        }
+        // One that DataFusion can't keep fails: it isn't rounded.
+        let small = format!("0.{}1", "0".repeat(254));
+        let small: &'static str = small.leak();
+        for price in [small, "NaN", "one"] {
+            assert!(ids(price).await.is_err(), "{price}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prepared_statement_fails_that_is_not_as_the_shard_describes_it() {
+        let unsupported = |why: String| why.starts_with(&with_sqlstate(UNSUPPORTED, ""));
+        let sql = "SELECT id, code FROM t WHERE code = $1 ORDER BY id";
+        let params: [(i16, Option<&[u8]>); 1] = [(0, Some(b"fr"))];
+        // The answer to a statement sent after the tables' columns, with a
+        // shard's row.
+        async fn answered(mut local: Local) -> Result<Vec<Vec<Option<Bytes>>>, String> {
+            local.ask().await;
+            reply(&mut local, [columns(&T)]).unwrap();
+            for shard in local.ask().await {
+                reply(&mut local, (shard.0 == 0).then(|| row("300000|fr"))).unwrap();
+            }
+            local.ask().await;
+            values(&mut local).await
+        }
+        let described = [("id", INT8_OID, -1), ("code", TEXT_OID, -1)];
+
+        // A parameter of a type that isn't read, or with a value that isn't
+        // of its type, or one too few.
+        for types in [vec![114], vec![INT8_OID], vec![TEXT_OID, TEXT_OID]] {
+            let local = bound(sql, &params, &[], &types, &described, 0);
+            assert!(unsupported(answered(local).await.unwrap_err()));
+        }
+        // A column of a type that isn't read, or that its values aren't of,
+        // or that isn't there.
+        for described in [
+            vec![("id", INT8_OID, -1), ("code", 114, -1)],
+            vec![("id", INT2_OID, -1), ("code", TEXT_OID, -1)],
+            vec![("id", INT8_OID, -1)],
+        ] {
+            let local = bound(sql, &params, &[], &[TEXT_OID], &described, 0);
+            assert!(unsupported(answered(local).await.unwrap_err()));
+        }
+
+        // As described, it has its answer: the first rows the client
+        // fetches of it.
+        // In a format that there isn't, it has none.
+        let local = bound(sql, &params, &[0, 2], &[TEXT_OID], &described, 0);
+        assert!(unsupported(answered(local).await.unwrap_err()));
+
+        let local = bound(sql, &params, &[], &[TEXT_OID], &described, 1);
+        let row = vec![Some(Bytes::from("300000")), Some(Bytes::from("fr"))];
+        assert_eq!(answered(local).await, Ok(vec![row]));
     }
 }

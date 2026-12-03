@@ -27,8 +27,10 @@ use crate::auth_passthrough::refetch_auth_hash;
 use crate::codec::{convert, TEXT_OID};
 use crate::config::{
     get_config, get_idle_client_in_transaction_timeout, get_node_id, Address, AuthType, PoolMode,
+    Role,
 };
 use crate::constants::*;
+use crate::distributed::{Control, Distributed};
 use crate::identity_label::{IdentityLapse, IdentityState};
 use crate::messages::*;
 use crate::mirrors;
@@ -166,6 +168,10 @@ pub struct Client<S, T> {
     /// How the buffered batch runs on every shard, if a Bind of it has to,
     /// or why it can't.
     scatter: Option<Result<Plan, &'static str>>,
+
+    /// The transaction pgcat keeps for the client, which began it where a
+    /// statement may be for any shard: `write` has its status.
+    distributed: Option<Distributed>,
 
     /// How many times in a row the pool had no server for the client.
     checkout_failures: u64,
@@ -334,14 +340,34 @@ impl FreshPortals {
 }
 
 /// Why a statement that runs on every shard is refused.
-const NEEDS_EVERY_ROW: &str = "the statement needs the rows of every shard together, which only a simple query gets, in the UTF8 client encoding, from a pgcat built with the `datafusion` feature";
-const NOT_ALONE: &str = "a statement for every shard has to be sent alone, outside a transaction and session mode, with no plugin hooks";
-const NOT_ONE_EXECUTE: &str = "a prepared statement for every shard has to be bound once and executed once, in a batch of its own that ends with that Execute and Sync, outside a transaction and session mode, with no plugin hooks";
+const NEEDS_EVERY_ROW: &str = "the statement needs the rows of every shard together, which a client gets in the UTF8 client encoding, from a pgcat built with the `datafusion` feature";
+const NOT_ALONE: &str = "a statement for every shard has to be sent alone, with no plugin hooks, outside session mode and outside a transaction that didn't begin with a BEGIN sent alone as a simple query";
+const NOT_ONE_EXECUTE: &str = "a prepared statement for every shard has to be bound once and executed once, in a batch of its own that ends with that Execute and Sync, with no plugin hooks, outside session mode and outside a transaction that didn't begin with a BEGIN sent alone as a simple query";
 const NOT_ROWS_WITH_KEYS: &str = "an INSERT for several shards has to be of rows (VALUES), each with its sharding key as a value or a parameter, in a column list";
+const NOT_WITH_LISTS: &str = "a prepared statement that pgcat merges the shards' rows for, or answers itself, can't have its IN lists sent as arrays (`normalize_in_lists`)";
 const NOT_COPY_ROWS: &str = "a COPY for several shards has to be of rows from the client (FROM STDIN) in the text or the CSV format and the UTF8 client encoding, in a simple query, with the sharding key in a column list, and no option but FORMAT, DELIMITER, QUOTE, ESCAPE and HEADER";
+const NOT_SIMPLE_COPY: &str =
+    "a COPY of the client's data for several shards has to be a simple query";
 const SHARD_FAILED: &str = "another shard failed";
 /// Some shards committed their rows and one didn't: internal_error.
 const PARTLY_COMMITTED: &str = "XX000";
+/// Why a statement in a transaction pgcat keeps is refused.
+const NOT_ON_EVERY_SHARD: &str = "in a transaction on several shards, BEGIN, COMMIT, ROLLBACK, savepoints and SET have to be sent alone as simple queries, and it can't be prepared or chained";
+const ABORTED: &str =
+    "current transaction is aborted, commands ignored until end of transaction block";
+const SHARD_LOST: &str =
+    "a shard's part of the transaction is lost: the transaction can only be rolled back";
+const COMMIT_LOST: &str =
+    "a shard lost its part of the transaction: it is rolled back on every shard";
+/// transaction_rollback
+const ROLLED_BACK: &str = "40000";
+const POOL_CHANGED: &str = "the pool changed in a reload during the transaction: connect again";
+/// in_failed_sql_transaction
+const IN_FAILED_TRANSACTION: &str = "25P02";
+/// invalid_savepoint_specification
+const NO_SAVEPOINT: &str = "3B001";
+/// idle_in_transaction_session_timeout
+const IDLE_IN_TRANSACTION: &str = "25P03";
 /// As much of a COPY's data as a shard is sent at once, or more.
 const COPY_DATA: usize = 8192;
 
@@ -350,20 +376,29 @@ const COPY_DATA: usize = 8192;
 struct Scatter {
     gather: Gather,
     parts: Vec<(usize, Part)>,
-    /// The rows the client sends next, if the statement is a COPY of them.
-    copy: Option<Rows>,
+    /// The data the client sends next, if the statement is a COPY of it.
+    copy: Option<Copied>,
 }
 
-/// What a shard is sent of a statement for several: all of a read or a
-/// COPY, or its rows of an INSERT.
+/// Where the data of a COPY goes.
+enum Copied {
+    /// Each row to the shard of its sharding key.
+    Rows(Rows),
+    /// All of it to every shard.
+    Whole,
+}
+
+/// What a shard is sent of a statement for several: the statement, or
+/// what the shard runs of it, as an INSERT's rows that are its own.
 enum Part {
     Query(BytesMut),
     Batch(VecDeque<ExtendedProtocolData>),
 }
 
-/// The `batch` of an INSERT as a shard runs its rows of it, `part`: parsed
+/// A `batch` as a shard runs `part` in place of its statement: parsed
 /// first, as the unnamed statement, and bound in place of the client's.
-/// The parameters of the other shards' rows keep their numbers, as NULLs.
+/// The parameters that `part` leaves out, as an INSERT's rows of other
+/// shards, keep their numbers, as NULLs.
 fn part_batch(
     batch: &VecDeque<ExtendedProtocolData>,
     part: &Statement,
@@ -1307,6 +1342,7 @@ where
             prepared_statements_enabled,
             extended_protocol_data_buffer: VecDeque::new(),
             scatter: None,
+            distributed: None,
             checkout_failures: 0,
             local_statements: HashMap::new(),
             local_portals: HashMap::new(),
@@ -1381,6 +1417,7 @@ where
             prepared_statements_enabled: false,
             extended_protocol_data_buffer: VecDeque::new(),
             scatter: None,
+            distributed: None,
             checkout_failures: 0,
             local_statements: HashMap::new(),
             local_portals: HashMap::new(),
@@ -1507,10 +1544,28 @@ where
                                     + tokio::time::Duration::from_millis(delay),
                             );
                         },
+                        // The shards' servers of a transaction pgcat keeps are
+                        // held no longer than the client may idle in it. The
+                        // client goes with it, as a Postgres session does: the
+                        // message it may be sending now can't be read.
+                        _ = tokio::time::sleep(idle_in_transaction()),
+                            if self.distributed.is_some() =>
+                        {
+                            fatal_response(
+                                &mut self.write,
+                                IDLE_IN_TRANSACTION,
+                                "idle transaction timeout"
+                            ).await?;
+
+                            self.stats.disconnect();
+                            return Ok(());
+                        },
                         // select! builds every branch's future, even a disabled one.
+                        // A transaction is left to end, as one on a server
+                        // the client holds is.
                         _ = tokio::time::sleep_until(
                             self.drain_at.unwrap_or_else(tokio::time::Instant::now)
-                        ), if self.drain_at.is_some() => {
+                        ), if self.drain_at.is_some() && self.distributed.is_none() => {
                             // No server connection is held here, but one let
                             // go mid-exchange may have run what the client sent
                             // since its last ReadyForQuery.
@@ -1576,6 +1631,7 @@ where
                     }
                 }
             }
+            self.same_pool(&pool).await?;
             // One observation decision per message: see `sql_observed`.
             self.sql_observed = false;
             self.refresh_observer(&query_router);
@@ -1634,6 +1690,19 @@ where
                         };
 
                         initial_message_processed = true;
+
+                        // What it says about a transaction pgcat keeps is
+                        // pgcat's to run, and all a failed one takes.
+                        let control = route.control.take();
+                        if let Some(control) = control.filter(|it| self.keeps(it, &query_router)) {
+                            self.control(control, &message, &pool).await?;
+                            continue;
+                        }
+                        if self.write.transaction == Some(b'E') {
+                            let aborted = with_sqlstate(IN_FAILED_TRANSACTION, ABORTED);
+                            self.refuse_query(&aborted, None).await?;
+                            continue;
+                        }
 
                         // Refuse what can't run before holding a server for it.
                         if let Some(error) = self.run_query_checkout_hook(&pool).await? {
@@ -1715,6 +1784,11 @@ where
                     if self.finish_batch_without_server(sync, None).await? {
                         continue;
                     }
+                    if self.write.transaction == Some(b'E') {
+                        let aborted = with_sqlstate(IN_FAILED_TRANSACTION, ABORTED);
+                        self.reject_batch(&aborted, sync, None).await?;
+                        continue;
+                    }
 
                     // Refuse what can't run before holding a server for it.
                     if let Some(error) = self.run_checkout_hooks(&pool).await? {
@@ -1742,6 +1816,7 @@ where
             self.pools_generation = pools_generation();
             pool_generation = self.pools_generation;
             pool = self.get_pool().await?;
+            self.same_pool(&pool).await?;
             let replanned = self.plan_with(&mut query_router, &pool.settings);
             // A reload since the pin may have moved the tenant's shard.
             query_router.pin(self.identity.as_ref().and_then(Identity::tenant));
@@ -1755,13 +1830,18 @@ where
                 continue;
             }
 
-            let shard = query_router.shard();
+            let batch = matches!(message[0], b'S' | b'H');
+            let cursor = if batch { self.portal_shard()? } else { None };
+            let shard = cursor.or(query_router.shard());
             let Some((mut reference, address)) = self
-                .check_out(&mut query_router, &pool, shard, message[0], replanned)
+                .take(&mut query_router, &pool, shard, message[0], replanned)
                 .await?
             else {
                 continue;
             };
+            if batch {
+                self.portals_bound(address.shard)?;
+            }
             let server = &mut *reference;
 
             // The message, if the new shards read it too.
@@ -1769,10 +1849,7 @@ where
             let mut initial_message = Some(message);
             let mut after_sync = false;
 
-            let idle_client_timeout_duration = match get_idle_client_in_transaction_timeout() {
-                0 => tokio::time::Duration::MAX,
-                timeout => tokio::time::Duration::from_millis(timeout),
-            };
+            let idle_client_timeout_duration = idle_in_transaction();
 
             // Transaction loop. Multiple queries can be issued by the client here.
             // The connection belongs to the client until the transaction is over,
@@ -1793,6 +1870,11 @@ where
                             && !server.in_copy_mode()
                         {
                             self.portal_plans.clear();
+                            break;
+                        }
+                        // The next message of a transaction pgcat keeps may
+                        // be another shard's: it's read as a first message.
+                        if self.distributed.is_some() && !server.in_copy_mode() {
                             break;
                         }
 
@@ -2468,18 +2550,288 @@ where
                 }
             }
 
-            self.check_in(server).await?;
+            self.give_back((reference, address)).await?;
         }
     }
 
-    /// Check a server of `shard` out of the pool for the client's message
-    /// with this `code`. `None` if there's none, or what was planned can't
-    /// run anymore: the client was told.
+    /// A transaction pgcat keeps is on the shards of the pool it began on,
+    /// and is routed as that pool routes: its session can't follow a reload
+    /// that changes the pool, and ends with it.
+    async fn same_pool(&mut self, pool: &ConnectionPool) -> Result<(), Error> {
+        match &self.distributed {
+            Some(transaction) if transaction.pool != pool.config_hash => {
+                self.end_session_refused(&with_sqlstate(UNSUPPORTED, POOL_CHANGED))
+                    .await?;
+                Err(Error::ClientError(POOL_CHANGED.into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether what the client says about its transaction is pgcat's to run:
+    /// in a transaction pgcat keeps, or to begin one, where a statement may
+    /// be for any shard. Not where plugins have hooks to run on a server.
+    fn keeps(&self, control: &Control, query_router: &QueryRouter) -> bool {
+        let begins = matches!(control, Control::Begin(_))
+            && self.transaction_mode
+            && query_router.scatters()
+            && !query_router.plugins_enabled();
+        self.distributed.is_some() || begins
+    }
+
+    /// Runs what the client's `message` says about the transaction pgcat
+    /// keeps for it, on every shard the transaction has reached, and answers
+    /// it.
+    async fn control(
+        &mut self,
+        control: Control,
+        message: &BytesMut,
+        pool: &ConnectionPool,
+    ) -> Result<(), Error> {
+        let sql = String::from_utf8_lossy(query_text(message)).into_owned();
+        // `keeps`: with none, this is its BEGIN.
+        let begin = || Distributed::new(&sql, pool.config_hash);
+        let transaction = self.distributed.get_or_insert_with(begin);
+        let failed = *self.write.transaction.get_or_insert(b'T') == b'E';
+
+        let no_savepoint = |name: &str| {
+            let error = format!("savepoint \"{name}\" does not exist");
+            Err(with_sqlstate(NO_SAVEPOINT, &error))
+        };
+        let done = match control {
+            Control::Commit => return self.end_transaction(!failed, pool).await,
+            Control::Rollback => return self.end_transaction(false, pool).await,
+            Control::RollbackTo(name) => match transaction.rollback_to(&name) {
+                true if transaction.lost() => Err(with_sqlstate(IN_FAILED_TRANSACTION, SHARD_LOST)),
+                // What failed is rolled back.
+                true => {
+                    self.write.transaction = Some(b'T');
+                    Ok("ROLLBACK")
+                }
+                false => no_savepoint(&name),
+            },
+            _ if failed => Err(with_sqlstate(IN_FAILED_TRANSACTION, ABORTED)),
+            // No shard has anything to run: of one already begun, Postgres
+            // only warns.
+            Control::Begin(tag) => return custom_protocol_response_ok(&mut self.write, tag).await,
+            Control::Savepoint(name) => {
+                transaction.log(Some(name), &sql);
+                Ok("SAVEPOINT")
+            }
+            Control::Release(name) => match transaction.release(&name) {
+                true => Ok("RELEASE"),
+                false => no_savepoint(&name),
+            },
+            Control::Set { tag, session } => {
+                transaction.log(None, &sql);
+                transaction.session |= session;
+                Ok(tag)
+            }
+            Control::Other => Err(with_sqlstate(UNSUPPORTED, NOT_ON_EVERY_SHARD)),
+        };
+        let tag = match done {
+            Ok(tag) => tag,
+            Err(error) => return self.refuse_query(&error, None).await,
+        };
+
+        for (server, _) in &mut transaction.held {
+            if let Some(mut error) = server.run_statement(&sql).await? {
+                if self.withhold_server_text {
+                    withhold_server_text(&mut error);
+                }
+                error.put(ready_for_query(true));
+                return write_all_flush(&mut self.write, &error).await;
+            }
+        }
+        custom_protocol_response_ok(&mut self.write, tag).await
+    }
+
+    /// Ends the transaction pgcat keeps for the client on every shard it has
+    /// reached, and tells the client how. It's committed, on all of them or
+    /// none with `two_phase_commit`. If a shard's part isn't there to
+    /// `commit`, all are rolled back, and the client is told so.
+    async fn end_transaction(&mut self, commit: bool, pool: &ConnectionPool) -> Result<(), Error> {
+        let Some(Distributed {
+            mut held, session, ..
+        }) = self.distributed.take()
+        else {
+            return Ok(());
+        };
+        self.write.transaction = None;
+        // `give_back` fails the transaction when a shard's part does, so
+        // this isn't expected: it keeps a COMMIT from committing a part.
+        let part_lost =
+            |(server, _): &(PooledConnection, Address)| server.transaction_status() != b'T';
+        let lost = commit && held.iter().any(part_lost);
+        let commit = commit && !lost;
+
+        let ended = async {
+            let mut prepared = None;
+            if commit && held.len() > 1 && pool.settings.two_phase_commit {
+                two_phase::decide(&mut held).await?;
+                prepared = two_phase::decided(&mut held).await?;
+            }
+            if let Some(name) = &prepared {
+                for shard in 0..held.len() {
+                    two_phase::prepare(&mut held, shard, name).await?;
+                }
+            }
+            self.end(&mut held, prepared.as_deref(), !commit).await
+        }
+        .await;
+        for (mut server, _) in held {
+            // A transaction left open would be the next client's.
+            if ended.is_err() {
+                server.mark_bad("a shard's transaction was not ended");
+            }
+            if session {
+                server.mark_session_set();
+            }
+            self.check_in(&mut server).await?;
+        }
+
+        self.stats.transaction();
+        let mut reply = match ended? {
+            Some(error) => error,
+            None if lost => error_message(&with_sqlstate(ROLLED_BACK, COMMIT_LOST)),
+            None => command_complete(if commit { "COMMIT" } else { "ROLLBACK" }),
+        };
+        reply.put(ready_for_query(false));
+        write_all_flush(&mut self.write, &reply).await
+    }
+
+    /// Ends the transactions of `writers`: commits them, or rolls them back
+    /// if a write `failed`. With the name they `prepared` theirs under, all
+    /// commit or none does. Returns the client's error, if a shard couldn't
+    /// commit.
+    async fn end(
+        &self,
+        writers: &mut [(PooledConnection, Address)],
+        prepared: Option<&str>,
+        failed: bool,
+    ) -> Result<Option<BytesMut>, Error> {
+        let mut error = None;
+        let mut committed = 0;
+        if let Some(name) = prepared {
+            error = two_phase::commit(writers, name, failed).await?;
+        }
+        for (server, _) in writers.iter_mut() {
+            // The two phases have ended every shard's. One that's closed
+            // rolls back with its connection.
+            let rolls_back = failed || error.is_some();
+            if !server.in_transaction() || (rolls_back && server.is_bad()) {
+                continue;
+            }
+            if rolls_back {
+                server.query("ROLLBACK").await?;
+            } else {
+                error = server.run_statement("COMMIT").await?;
+                committed += usize::from(error.is_none());
+            }
+        }
+        Ok(error.map(|mut error| match committed {
+            // Nothing is committed: the client gets the shard's error.
+            0 => {
+                if self.withhold_server_text {
+                    withhold_server_text(&mut error);
+                }
+                error
+            }
+            _ => {
+                let partly = format!(
+                    "{committed} shards committed their rows before another failed to: its rows and the rows of the shards after it are not there"
+                );
+                error_message(&with_sqlstate(PARTLY_COMMITTED, &partly))
+            }
+        }))
+    }
+
+    /// A server of `shard` for the client's message with this `code`: as
+    /// `check_out`, but in a transaction pgcat keeps, it's the one the
+    /// transaction has there. A shard that has none joins: its server
+    /// begins the transaction as the others did.
+    async fn take(
+        &mut self,
+        query_router: &mut QueryRouter,
+        pool: &ConnectionPool,
+        shard: Option<usize>,
+        code: u8,
+        replanned: bool,
+    ) -> Result<Option<(PooledConnection, Address)>, Error> {
+        let Some(transaction) = &mut self.distributed else {
+            let role = query_router.role();
+            return self
+                .check_out(query_router, pool, shard, role, code, replanned)
+                .await;
+        };
+        // A statement that names no shard runs on one that's in.
+        let of_shard = |(_, address): &(PooledConnection, Address)| {
+            shard.is_none_or(|shard| address.shard == shard)
+        };
+        if let Some(held) = transaction.held.iter().position(of_shard) {
+            let (mut server, address) = transaction.held.swap_remove(held);
+            self.attach(&mut server, &address);
+            // As at checkout: the fan-out sends its statements itself.
+            self.sync_tenant(&mut server, pool).await?;
+            return Ok(Some((server, address)));
+        }
+
+        let joining = transaction.joining();
+        // What it reads may be what it wrote.
+        let primary = Some(Role::Primary);
+        let Some((mut server, address)) = self
+            .check_out(query_router, pool, shard, primary, code, replanned)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(mut error) = server.run_statement(&joining).await? else {
+            return Ok(Some((server, address)));
+        };
+        // What the client set can't be set here, say.
+        self.check_in(&mut server).await?;
+        if self.withhold_server_text {
+            withhold_server_text(&mut error);
+        }
+        let error = PgErrorMsg::parse(&error[5..])?;
+        let error = with_sqlstate(&error.code, &error.message);
+        match code {
+            b'S' | b'H' => self.reject_batch(&error, code == b'S', None).await?,
+            _ => self.refuse_query(&error, None).await?,
+        }
+        Ok(None)
+    }
+
+    /// The client's message is done with a server. One of a transaction
+    /// pgcat keeps stays the transaction's, which has failed if the shard's
+    /// part of it has.
+    async fn give_back(
+        &mut self,
+        (mut server, address): (PooledConnection, Address),
+    ) -> Result<(), Error> {
+        let Some(transaction) = &mut self.distributed else {
+            return self.check_in(&mut server).await;
+        };
+        // The shard would read the next statement as the COPY's data.
+        if server.in_copy_mode() {
+            server.mark_bad("kept while still in copy mode");
+        }
+        if server.is_bad() || server.transaction_status() != b'T' {
+            self.write.transaction = Some(b'E');
+        }
+        transaction.held.push((server, address));
+        Ok(())
+    }
+
+    /// Check a server of `shard` with this `role` out of the pool for the
+    /// client's message with this `code`. `None` if there's none, or what
+    /// was planned can't run anymore: the client was told.
     async fn check_out(
         &mut self,
         query_router: &mut QueryRouter,
         pool: &ConnectionPool,
         shard: Option<usize>,
+        role: Option<Role>,
         code: u8,
         mut replanned: bool,
     ) -> Result<Option<(PooledConnection, Address)>, Error> {
@@ -2489,8 +2841,7 @@ where
         }
 
         // Grab a server from the pool.
-        let (mut reference, address) = match pool.get(shard, query_router.role(), &self.stats).await
-        {
+        let (mut reference, address) = match pool.get(shard, role, &self.stats).await {
             Ok(conn) => {
                 debug!("Got connection from pool");
                 conn
@@ -2555,11 +2906,7 @@ where
                         role: \"{:?}\", \
                         error: \"{:?}\" \
                     }}",
-                    self.pool_name,
-                    self.username,
-                    shard,
-                    query_router.role(),
-                    err
+                    self.pool_name, self.username, shard, role, err
                 );
                 self.checkout_failures += u64::from(!nowhere);
                 if let Some(limit) = pool.settings.checkout_failure_limit {
@@ -2601,16 +2948,7 @@ where
         }
 
         let server = &mut *reference;
-        // Server is assigned to the client in case the client wants to
-        // cancel a query later.
-        server.claim(self.process_id, self.secret_key);
-        self.connected_to_server = true;
-
-        // Update statistics
-        self.stats.active();
-
-        self.last_address_id = Some(address.id);
-        self.last_server_stats = Some(server.stats());
+        self.attach(server, &address);
 
         debug!(
             "Client {:?} talking to server {:?}",
@@ -2639,6 +2977,11 @@ where
         route: &Route,
         message: &BytesMut,
     ) -> Option<mirrors::Read> {
+        // What a transaction reads may be what it wrote, which the new
+        // shards don't have.
+        if self.distributed.is_some() {
+            return None;
+        }
         let shadow = pool.shadow.load_full()?;
         let tenant = self.identity.as_ref().and_then(Identity::tenant);
         let (key, prepared) = match message[0] {
@@ -2661,12 +3004,29 @@ where
         })
     }
 
+    /// The client's message runs on `server`, at `address`.
+    fn attach(&mut self, server: &mut Server, address: &Address) {
+        // Server is assigned to the client in case the client wants to
+        // cancel a query later.
+        server.claim(self.process_id, self.secret_key);
+        self.connected_to_server = true;
+
+        // Update statistics
+        self.stats.active();
+
+        self.last_address_id = Some(address.id);
+        self.last_server_stats = Some(server.stats());
+    }
+
     /// The client's server goes back to the pool.
     async fn check_in(&mut self, server: &mut Server) -> Result<(), Error> {
         // The server is no longer bound to us, we can't cancel it's queries anymore.
         debug!("Releasing server back into the pool");
 
-        server.checkin_cleanup().await?;
+        // A bad one is closed, which ends what it has open.
+        if !server.is_bad() {
+            server.checkin_cleanup().await?;
+        }
         self.detach_server();
 
         server.stats().idle();
@@ -2714,7 +3074,7 @@ where
                         Part::Batch(_) => b'S',
                     };
                     let Some(server) = self
-                        .check_out(query_router, pool, Some(shard), code, replanned)
+                        .take(query_router, pool, Some(shard), code, replanned)
                         .await?
                     else {
                         refused = true;
@@ -2727,8 +3087,8 @@ where
             // No shard is sent its part if one of them has no server.
             if refused {
                 gather.fail();
-                for (mut server, _) in servers {
-                    self.check_in(&mut server).await?;
+                for server in servers {
+                    self.give_back(server).await?;
                 }
                 break;
             }
@@ -2743,10 +3103,10 @@ where
                 }
             }
             prepared = replied?;
-            for (mut server, address) in servers {
+            for server in servers {
                 match gather.writes() {
-                    true => writers.push((server, address)),
-                    false => self.check_in(&mut server).await?,
+                    true => writers.push(server),
+                    false => self.give_back(server).await?,
                 }
             }
 
@@ -2758,54 +3118,57 @@ where
             }
         }
 
-        // Every shard waits for its rows of the COPY.
-        if let Some(rows) = copy {
-            let end = match gather.failed() {
-                true => copy_fail(SHARD_FAILED),
-                false => {
-                    self.copy_in(rows, query_router, &mut gather, &mut writers, pool)
-                        .await?
+        // What follows ends the transactions of the shards that write,
+        // unless they are the client's, which stay open. A shard's COMMIT
+        // can fail too, as a deferred constraint does: so the error, if one
+        // did.
+        let ended: Result<Option<BytesMut>, Error> = async {
+            // Every shard waits for its data of the COPY.
+            if let Some(copy) = copy {
+                let end = match gather.failed() {
+                    true => copy_fail(SHARD_FAILED),
+                    false => {
+                        self.copy_in(copy, query_router, &mut gather, &mut writers, pool)
+                            .await?
+                    }
+                };
+                // A shard that failed doesn't wait any more.
+                for (server, address) in &mut writers {
+                    if server.in_copy_mode() {
+                        self.send_server_message(server, &end, address, pool)
+                            .await?;
+                    }
                 }
-            };
-            // A shard that failed doesn't wait any more.
-            for (server, address) in &mut writers {
-                if server.in_copy_mode() {
-                    self.send_server_message(server, &end, address, pool)
-                        .await?;
+                if let Some(name) = &prepared {
+                    for writer in 0..writers.len() {
+                        two_phase::prepare(&mut writers, writer, name).await?;
+                    }
+                }
+                for (server, address) in &mut writers {
+                    if server.in_copy_mode() {
+                        self.gather_reply(&mut gather, server, address, pool)
+                            .await?;
+                    }
                 }
             }
-            if let Some(name) = &prepared {
-                for writer in 0..writers.len() {
-                    two_phase::prepare(&mut writers, writer, name).await?;
-                }
-            }
-            for (server, address) in &mut writers {
-                if server.in_copy_mode() {
-                    self.gather_reply(&mut gather, server, address, pool)
-                        .await?;
-                }
-            }
-        }
 
-        // A shard's COMMIT can fail too, as a deferred constraint does.
-        let mut error = None;
-        let mut committed = 0;
-        if let Some(name) = &prepared {
-            error = two_phase::commit(&mut writers, name, gather.failed()).await?;
-        }
-        for (mut writer, _) in writers {
-            let server = &mut *writer;
-            // The two phases have ended every shard's.
-            if server.in_transaction() {
-                if gather.failed() || error.is_some() {
-                    server.query("ROLLBACK").await?;
-                } else {
-                    error = server.run_statement("COMMIT").await?;
-                    committed += usize::from(error.is_none());
+            match self.distributed {
+                Some(_) => Ok(None),
+                None => {
+                    self.end(&mut writers, prepared.as_deref(), gather.failed())
+                        .await
                 }
             }
-            self.check_in(server).await?;
         }
+        .await;
+        for mut writer in writers {
+            // A transaction left open would be the next client's.
+            if ended.is_err() {
+                writer.0.mark_bad("a shard's transaction was not ended");
+            }
+            self.give_back(writer).await?;
+        }
+        let error = ended?;
         if refused {
             return Ok(());
         }
@@ -2819,23 +3182,10 @@ where
         }
 
         self.stats.query();
-        self.stats.transaction();
-        let mut end = match error {
-            // Nothing is committed: the client gets the shard's error.
-            Some(mut error) if committed == 0 => {
-                if self.withhold_server_text {
-                    withhold_server_text(&mut error);
-                }
-                error
-            }
-            Some(_) => {
-                let partly = format!(
-                    "{committed} shards committed their rows before another failed to: its rows and the rows of the shards after it are not there"
-                );
-                error_message(&with_sqlstate(PARTLY_COMMITTED, &partly))
-            }
-            None => gather.end(),
-        };
+        if self.distributed.is_none() {
+            self.stats.transaction();
+        }
+        let mut end = error.unwrap_or_else(|| gather.end());
         end.put(ready_for_query(false));
         write_all_flush(&mut self.write, &end).await
     }
@@ -2849,10 +3199,10 @@ where
     /// order of the shards: at once, two statements could each wait on one
     /// shard for a row the other wrote on another, and no shard would know.
     ///
-    /// A shard that writes begins a transaction first. With
-    /// `two_phase_commit`, all but the last prepare theirs under the name
-    /// returned: right after their parts, or for a `copy` when the caller
-    /// tells them to.
+    /// A shard that writes begins a transaction first, unless it's in the
+    /// client's. With `two_phase_commit`, all but the last prepare theirs
+    /// under the name returned: right after their parts, or for a `copy`
+    /// when the caller tells them to.
     async fn ask(
         &mut self,
         gather: &mut Gather,
@@ -2890,8 +3240,9 @@ where
             sends.push((server, message, ahead, mem::take(&mut self.held_replies)));
         }
 
-        let two_phase = gather.writes() && pool.settings.two_phase_commit && servers.len() > 1;
-        if gather.writes() {
+        let begins = gather.writes() && self.distributed.is_none();
+        let two_phase = begins && pool.settings.two_phase_commit && servers.len() > 1;
+        if begins {
             for (server, _) in servers.iter_mut() {
                 server.send(&simple_query("BEGIN")).await?;
             }
@@ -2914,7 +3265,7 @@ where
                     .await?;
             }
             // The replies to what came ahead of the first parts.
-            if turn == 0 && gather.writes() {
+            if turn == 0 && begins {
                 for (server, _) in servers.iter_mut() {
                     server.reply().await?;
                 }
@@ -2928,15 +3279,27 @@ where
                 }
             }
 
-            for (server, _, ahead, held) in parts {
+            // Replies that merge are read together: more of the one whose
+            // rows the client's next row waits for.
+            while let Some(part) = gather.waits(parts.len()) {
+                let (server, _, ahead, held) = &mut parts[part];
+                let (reference, address) = &mut servers[*server];
+                self.response_message_queue_buffer = mem::take(ahead);
+                mem::swap(&mut self.held_replies, held);
+                self.gather_chunk(gather, reference, address, pool).await?;
+                mem::swap(&mut self.held_replies, held);
+            }
+            for (part, (server, _, ahead, held)) in parts.iter_mut().enumerate() {
                 let (reference, address) = &mut servers[*server];
                 // Closed, with the rest of a read that failed.
                 if reference.is_bad() && gather.failed() && !gather.writes() {
                     continue;
                 }
-                self.response_message_queue_buffer = mem::take(ahead);
-                self.held_replies = mem::take(held);
-                self.gather_reply(gather, reference, address, pool).await?;
+                if !gather.ended(part) {
+                    self.response_message_queue_buffer = mem::take(ahead);
+                    self.held_replies = mem::take(held);
+                    self.gather_reply(gather, reference, address, pool).await?;
+                }
 
                 let application_name = self.server_parameters.get_application_name();
                 let elapsed = sent.elapsed().as_millis() as u64;
@@ -2956,48 +3319,60 @@ where
         address: &Address,
         pool: &ConnectionPool,
     ) -> Result<(), Error> {
+        while self.gather_chunk(gather, server, address, pool).await? {}
+        Ok(())
+    }
+
+    /// Reads as much of a shard's reply as it has sent, and sends the
+    /// client what it gets of it. Returns whether to read on: the reply
+    /// hasn't ended.
+    async fn gather_chunk(
+        &mut self,
+        gather: &mut Gather,
+        server: &mut Server,
+        address: &Address,
+        pool: &ConnectionPool,
+    ) -> Result<bool, Error> {
         // The replies pgcat gives itself come ahead of the shard's.
         let mut response = mem::take(&mut self.response_message_queue_buffer);
-        loop {
-            let chunk = self
-                .receive_server_message(server, address, pool, &self.stats.clone())
-                .await?;
-            response.put(self.splice_held_replies(chunk, server)?);
-            let reply = match gather.reply(&response) {
-                Ok(reply) => write_all_flush(&mut self.write, &reply).await,
-                Err(err) => Err(err),
-            };
-            // The rest of the shard's reply is still to come.
-            if let Err(err) = reply {
-                server.mark_bad(&err.to_string());
-                return Err(err);
-            }
-            if !server.is_data_available() {
-                return Ok(());
-            }
-            // The rest of a read that failed isn't read: closing the
-            // server stops the shard.
-            if gather.failed() && !gather.writes() {
-                server.mark_bad("a reply that failed was not read to its end");
-                return Ok(());
-            }
-            response.clear();
+        let chunk = self
+            .receive_server_message(server, address, pool, &self.stats.clone())
+            .await?;
+        response.put(self.splice_held_replies(chunk, server)?);
+        let reply = match gather.reply(&response) {
+            Ok(reply) => write_all_flush(&mut self.write, &reply).await,
+            Err(err) => Err(err),
+        };
+        // The rest of the shard's reply is still to come.
+        if let Err(err) = reply {
+            server.mark_bad(&err.to_string());
+            return Err(err);
         }
+        // The rest of a read that failed isn't read: closing the server
+        // stops the shard. Not one of the client's transaction, which
+        // may roll back to a savepoint and go on.
+        let closes = !gather.writes() && self.distributed.is_none();
+        let stopped = server.is_data_available() && gather.failed() && closes;
+        if stopped {
+            server.mark_bad("a reply that failed was not read to its end");
+        }
+        Ok(server.is_data_available() && !stopped)
     }
 
     /// Asks the client for the data of a COPY, and sends each shard, in the
-    /// order of `writers`, the rows of its sharding keys. Returns what ends
-    /// the data for every shard: the client's CopyDone or CopyFail, or a
-    /// CopyFail for data pgcat can't split, which the client is told.
+    /// order of `writers`, the rows of its sharding keys, or all of it.
+    /// Returns what ends the data for every shard: the client's CopyDone or
+    /// CopyFail, or a CopyFail for data pgcat can't split, which the client
+    /// is told.
     async fn copy_in(
         &mut self,
-        mut rows: Rows,
+        mut copy: Copied,
         query_router: &QueryRouter,
         gather: &mut Gather,
         writers: &mut [(PooledConnection, Address)],
         pool: &ConnectionPool,
     ) -> Result<BytesMut, Error> {
-        write_all_flush(&mut self.write, &copy_in_response(rows.columns)).await?;
+        write_all_flush(&mut self.write, &gather.copy_in()).await?;
 
         let shard_of = |key: &[u8]| query_router.shard_of_text(key);
         let mut shards = vec![BytesMut::new(); writers.len()];
@@ -3018,9 +3393,14 @@ where
             };
             // The client sends the rest of its data all the same.
             if failure.is_none() {
-                failure = match last {
-                    false => rows.read(&message[5..], shard_of, &mut shards).err(),
-                    true => rows.end(shard_of, &mut shards).err(),
+                let data = &message[5..];
+                failure = match &mut copy {
+                    Copied::Whole => {
+                        shards.iter_mut().for_each(|shard| shard.put(data));
+                        None
+                    }
+                    Copied::Rows(rows) if last => rows.end(shard_of, &mut shards).err(),
+                    Copied::Rows(rows) => rows.read(data, shard_of, &mut shards).err(),
                 };
                 for ((server, address), data) in writers.iter_mut().zip(&mut shards) {
                     if data.len() >= COPY_DATA || last && !data.is_empty() {
@@ -3684,15 +4064,21 @@ where
                     Plan::Copy(copy) => {
                         let rows = query_router.copy_rows(copy);
                         let rows = rows.filter(|_| utf8_client(&self.server_parameters));
-                        Some(rows.ok_or(NOT_COPY_ROWS)?)
+                        Some(Copied::Rows(rows.ok_or(NOT_COPY_ROWS)?))
                     }
+                    Plan::Replicate { copy: true } => Some(Copied::Whole),
                     _ => None,
                 };
                 let gather = match plan {
+                    // Their text is put in order as UTF-8, which only such
+                    // a client's is.
+                    Plan::DataFusion | Plan::Sorted(_) if !utf8_client(&self.server_parameters) => {
+                        None
+                    }
                     Plan::DataFusion => {
                         let sql = String::from_utf8_lossy(query_text(&message));
-                        let local = query_router.local(&sql).map(Gather::local);
-                        local.filter(|_| utf8_client(&self.server_parameters))
+                        let local = query_router.local(&sql);
+                        local.map(|local| Gather::local(local, true))
                     }
                     plan => Gather::new(plan, &[], true),
                 };
@@ -3841,6 +4227,13 @@ where
             return Ok(());
         }
         if let Some(route) = self.statements.route(&Bind::get_name(bind)?) {
+            // Every shard of a transaction pgcat keeps would have to run
+            // it, each bound and executed as the client's is.
+            if self.distributed.is_some() && route.control.is_some() {
+                let error = with_sqlstate(UNSUPPORTED, NOT_ON_EVERY_SHARD);
+                self.extended_protocol_error.get_or_insert(error);
+                return Ok(());
+            }
             let scatter = query_router.bind(route, bind, holds);
             self.scatter = self.scatter.take().or(scatter);
         }
@@ -3861,8 +4254,8 @@ where
         };
         let plan = plan?;
         // The client's data would come after the batch.
-        if matches!(plan, Plan::Copy(_)) {
-            return Err(NOT_COPY_ROWS);
+        if matches!(plan, Plan::Copy(_) | Plan::Replicate { copy: true }) {
+            return Err(NOT_SIMPLE_COPY);
         }
 
         let (mut binds, mut fetches, mut described) = (vec![], vec![], false);
@@ -3874,10 +4267,10 @@ where
                 ExtendedProtocolData::Parse { .. } | ExtendedProtocolData::Close { .. } => (),
                 ExtendedProtocolData::Bind {
                     data,
-                    metadata: Some((_, parse, _)),
+                    metadata: Some(statement),
                     plan: None,
                     lists,
-                } => binds.push((index, data, parse, lists.is_some())),
+                } => binds.push((index, data, statement, lists.is_some())),
                 // Of the portal.
                 ExtendedProtocolData::Describe {
                     data, plan: None, ..
@@ -3889,27 +4282,83 @@ where
                 _ => return Err(NOT_ONE_EXECUTE),
             }
         }
-        let (&[(index, bound, parse, listed)], &[fetch], true) =
+        let (&[(index, bound, statement, listed)], &[fetch], true) =
             (&binds[..], &fetches[..], alone && self.transaction_mode)
         else {
             return Err(NOT_ONE_EXECUTE);
         };
-        let (bind, parse) = (Bind::try_from(bound), parse.clone());
-        let bind = bind.map_err(|_| NOT_ONE_EXECUTE)?;
+        let (statement, parse) = (statement.clone(), statement.1.clone());
+        let mut bind = Bind::try_from(bound).map_err(|_| NOT_ONE_EXECUTE)?;
         let shards = query_router
             .parts(&plan, Some(bound))
             .ok_or(NOT_ROWS_WITH_KEYS)?;
 
-        let combines = matches!(plan, Plan::Combine(_));
-        let gather = Gather::new(plan, bind.params().result_formats(), described)
-            .ok_or(NEEDS_EVERY_ROW)?
-            .fetching(fetch);
+        let combines = matches!(plan, Plan::Combine(_) | Plan::Sorted(_));
+        let local = matches!(plan, Plan::DataFusion);
+        let sorted = match &plan {
+            // The client's SQL, which is sorted, or answered in pgcat,
+            // isn't the statement's.
+            Plan::Sorted(_) | Plan::DataFusion if listed => return Err(NOT_WITH_LISTS),
+            Plan::Sorted(sorted) => Some(sorted.clone()),
+            _ => None,
+        };
+        let gather = match plan {
+            // Their text is put in order as UTF-8, which only such a
+            // client's is.
+            Plan::DataFusion | Plan::Sorted(_) if !utf8_client(&self.server_parameters) => None,
+            Plan::DataFusion => {
+                let local = query_router.local(parse.query());
+                local.map(|local| Gather::local(local.bind(bind.params(), fetch), described))
+            }
+            plan => Gather::new(plan, bind.params().result_formats(), described),
+        };
+        let gather = gather.ok_or(NEEDS_EVERY_ROW)?.fetching(fetch);
         // The router has read the client's values.
         if let Some(why) = self.pack_in_lists().map_err(|_| NOT_ONE_EXECUTE)? {
             return Err(why);
         }
         let batch = &mut self.extended_protocol_data_buffer;
-        // Each shard says the types of the values to combine.
+        if let Some(sorted) = sorted {
+            // The shards' rows end with what they sort by. One format, or
+            // none, is every column's.
+            let mut params = bind.params();
+            let mut formats = params.result_formats().to_vec();
+            if formats.len() > 1 {
+                formats.resize(formats.len() + sorted.keys(), 0);
+                params.set_result_formats(formats);
+                bind = bind.with_params(params);
+            }
+            // The rows the client fetches may be any shard's.
+            for data in batch.iter_mut() {
+                if let ExtendedProtocolData::Execute { data } = data {
+                    if let Some(rows) = data.last_chunk_mut() {
+                        *rows = sorted.fetch(fetch).to_be_bytes();
+                    }
+                }
+            }
+        }
+        // No shard runs a statement that pgcat answers: one says the types
+        // of its parameters and of its columns instead.
+        if local {
+            let describe = Describe::empty_new().rename(&parse.name);
+            let describe = BytesMut::try_from(describe).map_err(|_| NOT_ONE_EXECUTE)?;
+            for data in batch.iter_mut() {
+                if let ExtendedProtocolData::Execute { data: execute } = data {
+                    // A shard would say that the portal isn't one.
+                    let portal = execute.get(5..execute.len().saturating_sub(5));
+                    if portal != Some(bind.portal().as_bytes()) {
+                        return Err(NOT_ONE_EXECUTE);
+                    }
+                    *data = ExtendedProtocolData::create_new_describe(
+                        describe.clone(),
+                        Some(statement.clone()),
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        // Each shard says the types of the values to combine, or to merge by.
         if combines && !described {
             let mut describe = Describe::empty_new().rename(bind.portal());
             describe.target = 'P';
@@ -4613,6 +5062,32 @@ where
                 .get(portal)
                 .is_some_and(|plan| plan.authorization != self.authorization)
         }))
+    }
+
+    /// The shard the batch executes a cursor on: where the first portal it
+    /// executes without binding it was bound, earlier in the transaction
+    /// pgcat keeps.
+    fn portal_shard(&self) -> Result<Option<usize>, Error> {
+        let Some(transaction) = &self.distributed else {
+            return Ok(None);
+        };
+        let carried = self.carried_executes()?;
+        let portal = carried.first().map(|(_, portal)| portal);
+        Ok(portal.and_then(|portal| transaction.portals.get(portal).copied()))
+    }
+
+    /// The portals the batch binds are on `shard`, for the batches of the
+    /// transaction pgcat keeps that execute them later.
+    fn portals_bound(&mut self, shard: usize) -> Result<(), Error> {
+        let Some(transaction) = &mut self.distributed else {
+            return Ok(());
+        };
+        for data in &self.extended_protocol_data_buffer {
+            if let ExtendedProtocolData::Bind { data, .. } = data {
+                transaction.portals.insert(Bind::get_portal(data)?, shard);
+            }
+        }
+        Ok(())
     }
 
     /// The batch's Executes of portals not bound earlier in it, where they are
@@ -6126,6 +6601,14 @@ fn held_settings(settings: &PoolSettings, withholds: bool) -> (Option<&str>, boo
         settings.tenant_guard.as_ref().map(TenantGuard::parameter),
         withholds,
     )
+}
+
+/// How long a client may idle in a transaction.
+fn idle_in_transaction() -> tokio::time::Duration {
+    match get_idle_client_in_transaction_timeout() {
+        0 => tokio::time::Duration::MAX,
+        timeout => tokio::time::Duration::from_millis(timeout),
+    }
 }
 
 /// BEGIN and START TRANSACTION.

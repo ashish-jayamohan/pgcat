@@ -19,6 +19,7 @@ pub mod codec;
 pub mod config;
 pub mod constants;
 pub mod control;
+pub mod distributed;
 pub mod dns_cache;
 pub mod errors;
 #[cfg(test)]

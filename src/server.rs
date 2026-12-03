@@ -1705,6 +1705,12 @@ impl Server {
         self.cleanup_state.set_true();
     }
 
+    /// The session was set up in a transaction, where a SET isn't seen:
+    /// it's reset at checkin.
+    pub fn mark_session_set(&mut self) {
+        self.cleanup_state.needs_cleanup_set = true;
+    }
+
     // This is so we can execute out of band queries to the server.
     // The connection will be opened, the query executed and closed.
     pub async fn exec_simple_query(

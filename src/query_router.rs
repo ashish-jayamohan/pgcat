@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use crate::config::{DefaultShard, Role};
+use crate::distributed::Control;
 use crate::errors::Error;
 use crate::identity::{Identity, IdentityToken, VerifiedIdentity};
 use crate::messages::BytesMutReader;
@@ -176,6 +177,8 @@ impl Default for Routes {
 /// Refuses identities on a pool where more than one plugin verifies them,
 /// which config validation doesn't allow.
 const MANY_VERIFIERS: &str = "more than one plugin verifies identities on the pool";
+/// Why a write to a table that every shard holds all of is refused.
+const NOT_IN_TWO_PHASES: &str = "a write to a table that every shard holds all of needs `two_phase_commit`: without it, one shard could commit the rows and another fail to";
 
 /// What the client gets instead of a configured verifier's refusal that
 /// might quote the token.
@@ -238,6 +241,8 @@ pub struct Route {
     pub keys: Vec<Key>,
     /// Whether it only reads.
     pub reads: bool,
+    /// What it says about the client's transaction, if anything.
+    pub control: Option<Control>,
 }
 
 /// How the client chose the shard it's on.
@@ -287,7 +292,7 @@ pub struct QueryRouter {
 }
 
 /// The node a tree's field holds, if it holds one.
-fn node(holder: &Option<Box<ast::Node>>) -> Option<&Statement> {
+pub(crate) fn node(holder: &Option<Box<ast::Node>>) -> Option<&Statement> {
     holder.as_ref()?.node.as_ref()
 }
 
@@ -1053,34 +1058,47 @@ impl QueryRouter {
         }
         let every_shard = self.pool_settings.default_shard == DefaultShard::All;
         let schema = self.pool_settings.schema.load();
+        let key = self.key_column().unwrap_or_default();
 
         for q in ast {
-            let (keys, placeholders) = self.keys_of(q).unwrap_or_default();
+            // A write to a table that every shard holds all of is for all
+            // of them, whatever key it has.
+            let (keys, placeholders) = match every_shard && scatter::replicates(q, &schema) {
+                true => Default::default(),
+                false => self.keys_of(q).unwrap_or_default(),
+            };
             let shard = self.one_shard(&keys);
             // The first statement that may have no one shard is the plan:
             // none is found for it, or a Bind's key may be on another.
             let unsure = shard.is_none() || !placeholders.is_empty();
             if unsure && every_shard && route.scatter.is_none() {
-                route.scatter = scatter::plan(q, &schema).transpose();
+                route.scatter = scatter::plan(q, &schema, &key).transpose();
             }
             route.placeholders.extend(placeholders);
             route.keys.extend(keys);
         }
         route.reads = !ast.is_empty() && ast.iter().all(reads);
+        route.control = Control::of(ast);
         route
     }
 
     /// How a statement runs on every shard, if it has to, or why it can't:
     /// one no shard is found for does, unless the client chose a shard.
     pub fn every_shard(&self, route: &Route) -> Option<Result<Plan, &'static str>> {
-        match self.scatters() {
-            true => route.scatter.clone(),
-            false => None,
-        }
+        let plan = route.scatter.clone().filter(|_| self.scatters())?;
+        let settings = &self.pool_settings;
+        Some(match plan {
+            // The copies of a table would differ for good if one shard
+            // committed its rows and another failed to.
+            Ok(Plan::Replicate { .. }) if settings.shards > 1 && !settings.two_phase_commit => {
+                Err(NOT_IN_TWO_PHASES)
+            }
+            plan => plan,
+        })
     }
 
     /// Whether a statement no one shard is found for runs on every shard.
-    fn scatters(&self) -> bool {
+    pub fn scatters(&self) -> bool {
         self.pool_settings.default_shard == DefaultShard::All
             && self.chose == Chose::Nothing
             && self.infers_shard()
@@ -1283,7 +1301,8 @@ impl QueryRouter {
     }
 
     /// The shards a `plan` runs on: each with its rows of an INSERT, or all
-    /// with the statement as it is. `None` if the INSERT doesn't `split`.
+    /// with the statement as it is, or as they sort it. `None` if the
+    /// INSERT doesn't `split`.
     pub fn parts(
         &self,
         plan: &Plan,
@@ -1294,8 +1313,20 @@ impl QueryRouter {
                 let parts = self.split(insert, bind)?.into_iter();
                 Some(parts.map(|(shard, rows)| (shard, Some(rows))).collect())
             }
-            // No shard runs it: what answers it asks them for its rows.
-            Plan::DataFusion => Some(vec![]),
+            Plan::Sorted(sorted) => {
+                let shards = 0..self.pool_settings.shards;
+                Some(
+                    shards
+                        .map(|shard| (shard, Some(sorted.statement.clone())))
+                        .collect(),
+                )
+            }
+            // No shard runs it: what answers it asks them for its rows,
+            // once a shard has said what a prepared statement of it is.
+            Plan::DataFusion => {
+                let any_shard = rand::random_range(0..self.pool_settings.shards);
+                Some(bind.map(|_| (any_shard, None)).into_iter().collect())
+            }
             _ => {
                 let shards = 0..self.pool_settings.shards;
                 Some(shards.map(|shard| (shard, None)).collect())
@@ -1311,12 +1342,17 @@ impl QueryRouter {
         Local::new(sql, schema, settings.shards, settings.scatter_memory_limit)
     }
 
+    /// The column of the pool's `automatic_sharding_key`, in lowercase.
+    fn key_column(&self) -> Option<String> {
+        let key = self.pool_settings.automatic_sharding_key.as_ref()?;
+        Some(key.split_once('.')?.1.to_lowercase())
+    }
+
     /// The rows of the data of a COPY for several shards. `None` if pgcat
     /// can't tell them and their sharding keys apart (`Rows::of`).
     pub fn copy_rows(&self, copy: &ast::CopyStmt) -> Option<Rows> {
-        let settings = &self.pool_settings;
-        let key = settings.automatic_sharding_key.as_ref()?.to_lowercase();
-        Rows::of(copy, key.split_once('.')?.1, settings.scatter_memory_limit)
+        let limit = self.pool_settings.scatter_memory_limit;
+        Rows::of(copy, &self.key_column()?, limit)
     }
 
     /// The shard of a sharding key written as text.
@@ -3737,10 +3773,12 @@ mod test {
     fn scattering() -> QueryRouter {
         let mut qr = sharded_by(KeyType::Int);
         qr.pool_settings.default_shard = DefaultShard::All;
+        qr.pool_settings.two_phase_commit = true;
         let tables = [("public.data", true), ("public.countries", false)];
         let sharded = tables.map(|(table, sharded)| (table.to_string(), sharded));
         let schema = crate::schema::Schema {
             sharded: sharded.into(),
+            ..Default::default()
         };
         qr.pool_settings.schema.store(Arc::new(schema));
         qr
@@ -3768,7 +3806,7 @@ mod test {
         for sql in [
             "SELECT * FROM data WHERE id = 5",
             "SELECT * FROM countries",
-            "INSERT INTO countries VALUES (1)",
+            "UPDATE data SET value = 1 WHERE id = 5",
             "SELECT 1",
             "BEGIN",
         ] {
@@ -3778,12 +3816,41 @@ mod test {
         assert_eq!(qr.shard(), shard_of(Key::Int(5)));
         assert_eq!(scatter_of(&mut qr, "SELECT * FROM data"), append);
 
-        // Only a read runs on every shard, or an INSERT on its rows' shards.
+        // Every shard writes its rows of a sharded table, and all the rows
+        // of a table that isn't sharded: whatever key the statement has.
+        for (sql, plan) in [
+            ("UPDATE data SET value = 1", Plan::Write("UPDATE")),
+            ("DELETE FROM data", Plan::Write("DELETE")),
+            (
+                "INSERT INTO countries VALUES (1)",
+                Plan::Replicate { copy: false },
+            ),
+            (
+                "DELETE FROM countries WHERE data.id = 5",
+                Plan::Replicate { copy: false },
+            ),
+            ("COPY countries FROM STDIN", Plan::Replicate { copy: true }),
+        ] {
+            assert_eq!(scatter_of(&mut qr, sql), Some(Ok(plan)), "{sql}");
+        }
+
+        // A shard that failed to commit would leave the others with rows
+        // it doesn't have: one shard has no others.
+        qr.pool_settings.two_phase_commit = false;
+        let insert = "INSERT INTO countries VALUES (1)";
+        assert_eq!(scatter_of(&mut qr, insert), Some(Err(NOT_IN_TWO_PHASES)));
+        let update = Some(Ok(Plan::Write("UPDATE")));
+        assert_eq!(scatter_of(&mut qr, "UPDATE data SET value = 1"), update);
+        qr.pool_settings.shards = 1;
+        let replicate = Some(Ok(Plan::Replicate { copy: false }));
+        assert_eq!(scatter_of(&mut qr, insert), replicate);
+        (qr.pool_settings.shards, qr.pool_settings.two_phase_commit) = (3, true);
+
         for sql in [
-            "UPDATE data SET value = 1",
-            "DELETE FROM data",
+            "UPDATE data SET id = 1",
             "ALTER TABLE data ADD COLUMN more int",
             "SELECT * FROM data FOR UPDATE",
+            "UPDATE countries SET name = (SELECT value FROM data WHERE id = 5)",
         ] {
             assert!(matches!(scatter_of(&mut qr, sql), Some(Err(_))), "{sql}");
         }
@@ -3796,7 +3863,7 @@ mod test {
         ] {
             assert_eq!(scatter_of(&mut qr, sql), append, "{sql}");
         }
-        let refused = scatter_of(&mut qr, "DELETE FROM data; SELECT * FROM data; SELECT 1");
+        let refused = scatter_of(&mut qr, "TRUNCATE data; SELECT * FROM data; SELECT 1");
         assert!(matches!(refused, Some(Err(_))));
     }
 
@@ -3859,7 +3926,14 @@ mod test {
         let keyless = route(&qr, "SELECT count(*) FROM data WHERE value = $1");
         assert_eq!(qr.bind(&keyless, &five, false), count);
         let write = route(&qr, "DELETE FROM data WHERE value = $1");
-        assert!(matches!(qr.bind(&write, &five, false), Some(Err(_))));
+        let delete = Some(Ok(Plan::Write("DELETE")));
+        assert_eq!(qr.bind(&write, &five, false), delete);
+        // A write to a table that isn't sharded has no key, whatever it says.
+        let all = route(&qr, "UPDATE countries SET name = 'x' WHERE data.id = $1");
+        let replicate = Some(Ok(Plan::Replicate { copy: false }));
+        assert_eq!(qr.bind(&all, &five, false), replicate);
+        let refused = route(&qr, "DELETE FROM data WHERE id IN (SELECT $1 FROM data)");
+        assert!(matches!(qr.bind(&refused, &five, false), Some(Err(_))));
         assert_eq!(qr.bind(&route(&qr, "SELECT $1"), &five, false), None);
 
         // The key written in the statement does, whatever ran since.
