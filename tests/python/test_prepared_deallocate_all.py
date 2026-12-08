@@ -5,7 +5,6 @@ reports either command, so subsequent prepared executions on the same server
 connection re-prepare instead of failing with `prepared statement "PGCAT_N"
 does not exist`."""
 
-import os
 import struct
 
 import psycopg
@@ -14,8 +13,8 @@ import pytest
 import utils
 from utils import frontend
 
-PORT = 6472
-PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
+PORT = utils.free_port()
+PG_PORT = utils.PG_PORT
 DB = "deallocate_all_db"
 EVICT_DB = "deallocate_all_evict_db"
 

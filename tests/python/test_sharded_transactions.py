@@ -11,6 +11,7 @@ the protocol of the test says.
 """
 
 import itertools
+import os
 import time
 from collections import Counter
 
@@ -843,6 +844,10 @@ def test_session_mode_refuses_every_shard_statements(protocol):
         cluster.stop()
 
 
+@pytest.mark.skipif(
+    os.environ.get("PGCAT_TEST_PLUGINS") != "1",
+    reason="needs pgcat built with --features test-plugins and PGCAT_TEST_PLUGINS=1",
+)
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 def test_a_pool_with_plugins_refuses_every_shard_statements(protocol):
     plugin = "\n[pools.txn_plugin.plugins.testing]\nenabled = true\n"

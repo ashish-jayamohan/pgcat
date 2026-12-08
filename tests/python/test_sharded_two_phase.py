@@ -21,7 +21,7 @@ from sharded import (
     rows,
     running,
 )
-from utils import admin_reload
+from utils import admin_reload, free_port
 
 NAME = "twophase"
 
@@ -599,8 +599,7 @@ def test_the_schema_is_read_without_the_client_encoding_of_the_last_client(clust
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
 
 
-PORT_UNRESOLVED = 6698
-PROMETHEUS_UNRESOLVED = 9938
+PROMETHEUS_UNRESOLVED = free_port(max_port=32767)
 
 
 def test_a_transaction_recovery_cannot_end_is_warned_about_once_and_counted(cluster):
@@ -618,7 +617,7 @@ def test_a_transaction_recovery_cannot_end_is_warned_about_once_and_counted(clus
 
     try:
         cluster.stop()
-        one = Sharded(NAME, port=PORT_UNRESOLVED)
+        one = Sharded(NAME)
         one.pgcat.write_config(
             one.config.replace(
                 'admin_password = "admin_pass"',
