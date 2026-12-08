@@ -351,7 +351,8 @@ pub struct General {
 
     /// Most statements that pgcat's query engine (the `datafusion` feature)
     /// runs at once in the whole process. Each may take its pool's
-    /// `scatter_memory_limit` and `scatter_disk_limit`. Read at start.
+    /// `scatter_memory_limit` and `scatter_disk_limit`. A reload counts for
+    /// the statements that start after it.
     #[serde(default = "General::default_scatter_query_concurrency")]
     pub scatter_query_concurrency: usize,
 
@@ -2067,6 +2068,11 @@ impl Config {
             return Err(Error::BadConfig);
         }
 
+        if self.general.scatter_query_concurrency == 0 {
+            error!("general.scatter_query_concurrency must be greater than 0");
+            return Err(Error::BadConfig);
+        }
+
         crate::trace_context::validate(&self.general)?;
 
         // Whoever can reach the control plane can replace this file.
@@ -2201,6 +2207,10 @@ pub fn get_config() -> Config {
 
 pub fn get_idle_client_in_transaction_timeout() -> u64 {
     CONFIG.load().general.idle_client_in_transaction_timeout
+}
+
+pub fn get_scatter_query_concurrency() -> usize {
+    CONFIG.load().general.scatter_query_concurrency
 }
 
 pub fn get_node_id() -> u64 {
@@ -3166,6 +3176,16 @@ servers = [["127.0.0.1", 5432, "primary"]]
         assert!(disabled_config
             .validate_with_plugins_and_test_env(&registry, None)
             .is_ok());
+    }
+
+    #[test]
+    fn test_config_rejects_no_scatter_query_concurrency() {
+        let mut config = Config::default();
+        config.general.scatter_query_concurrency = 1;
+        assert!(config.validate().is_ok());
+
+        config.general.scatter_query_concurrency = 0;
+        assert!(config.validate().is_err());
     }
 
     #[test]

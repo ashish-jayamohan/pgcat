@@ -1475,7 +1475,9 @@ once, in the whole process and across all pools. Each may use its pool's `scatte
 memory and `scatter_disk_limit` of disk, so these limits times this number bound what they take in
 all: 1 GiB of memory and 16 GiB of disk with the defaults. A statement that finds this many already
 running fails at once with error `53000`, before any shard is asked for its rows; the client may retry
-it. Read when pgcat starts.
+it. A statement holds its slot until it ends, so a client that reads a result slowly holds it for as
+long as it reads. Must be greater than 0. A reload counts for the statements that start after it;
+lowering it doesn't stop those already running.
 
 ### sharding_function
 ```

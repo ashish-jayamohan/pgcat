@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::mem;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -59,7 +59,7 @@ use datafusion::sql::unparser::Unparser;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::avg::{read_as_numbers, Avg, Round};
@@ -148,8 +148,8 @@ pub struct Local {
     columns: Vec<FieldDescription>,
     /// The slots of the statements running at once, and the one it holds
     /// from the first time it asks the shards until it's dropped.
-    slots: Arc<Semaphore>,
-    slot: Option<OwnedSemaphorePermit>,
+    slots: Arc<Slots>,
+    slot: Option<Slot>,
 }
 
 /// A prepared statement as a client binds it, and as a shard describes it.
@@ -333,9 +333,9 @@ impl Local {
         // for its rows, rather than wait for one with the client's
         // connection to the shards held.
         if self.slot.is_none() && self.failure.is_none() {
-            match self.slots.clone().try_acquire_owned() {
-                Ok(slot) => self.slot = Some(slot),
-                Err(_) => {
+            match self.slots.take() {
+                Some(slot) => self.slot = Some(slot),
+                None => {
                     self.failure = Some(with_sqlstate(
                         ENGINE_BUSY,
                         "too many statements are running in pgcat at once \
@@ -818,19 +818,59 @@ fn engine() -> &'static Runtime {
     })
 }
 
-/// The statements the engine runs at once in the whole process, as
-/// `general.scatter_query_concurrency` says when it's first asked. With each
+/// The statements the engine runs at once in the whole process, as many as
+/// `general.scatter_query_concurrency` says at the time one starts. With each
 /// one's `scatter_memory_limit` and `scatter_disk_limit`, they bound the
 /// memory and disk the engine takes in all.
-fn engine_slots() -> Arc<Semaphore> {
-    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    let slots = SLOTS.get_or_init(|| {
-        let slots = crate::config::get_config()
-            .general
-            .scatter_query_concurrency;
-        Arc::new(Semaphore::new(slots.clamp(1, Semaphore::MAX_PERMITS)))
-    });
-    slots.clone()
+fn engine_slots() -> Arc<Slots> {
+    // Tests run many statements at once in one process, and a bound shared
+    // by all of them would fail some at random: each statement of a test
+    // has slots of its own, and the test of the bound makes its own.
+    if cfg!(test) {
+        return Arc::new(Slots::new(|| usize::MAX));
+    }
+    static SLOTS: OnceLock<Arc<Slots>> = OnceLock::new();
+    SLOTS
+        .get_or_init(|| Arc::new(Slots::new(crate::config::get_scatter_query_concurrency)))
+        .clone()
+}
+
+/// How many statements are running, and how many may.
+struct Slots {
+    running: AtomicUsize,
+    /// Read each time a statement starts, so that a reload of the config
+    /// counts for the statements that start after it. One that lowers it
+    /// doesn't stop the statements already running.
+    limit: Box<dyn Fn() -> usize + Send + Sync>,
+}
+
+impl Slots {
+    fn new(limit: impl Fn() -> usize + Send + Sync + 'static) -> Slots {
+        Slots {
+            running: AtomicUsize::new(0),
+            limit: Box::new(limit),
+        }
+    }
+
+    /// A slot, if fewer than the limit are running.
+    fn take(self: &Arc<Self>) -> Option<Slot> {
+        let limit = (self.limit)();
+        self.running
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+                (running < limit).then_some(running + 1)
+            })
+            .ok()?;
+        Some(Slot(self.clone()))
+    }
+}
+
+/// A running statement's place among `Slots`, given back when it's dropped.
+struct Slot(Arc<Slots>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Too many statements were running in the engine for one more to start.
@@ -3449,8 +3489,12 @@ mod tests {
     #[tokio::test]
     async fn no_more_statements_run_at_once_than_there_are_slots() {
         let sql = "SELECT id FROM t ORDER BY id";
-        let slots = Arc::new(Semaphore::new(1));
-        let with_slots = |slots: &Arc<Semaphore>| {
+        let limit = Arc::new(AtomicUsize::new(1));
+        let slots = Arc::new(Slots::new({
+            let limit = limit.clone();
+            move || limit.load(Ordering::Relaxed)
+        }));
+        let with_slots = |slots: &Arc<Slots>| {
             let mut local = described(local(sql, MEMORY), &[("id", INT8_OID, -1)]);
             local.slots = slots.clone();
             local
@@ -3469,6 +3513,37 @@ mod tests {
         drop(first);
         let mut third = with_slots(&slots);
         assert_eq!(third.ask().await.len(), 1);
+
+        // A reload that raises the limit counts for the next statement.
+        limit.store(2, Ordering::Relaxed);
+        let mut fourth = with_slots(&slots);
+        assert_eq!(fourth.ask().await.len(), 1);
+
+        // One that lowers it lets those running end, and no other start
+        // until fewer than it are running.
+        limit.store(1, Ordering::Relaxed);
+        let mut fifth = with_slots(&slots);
+        assert_eq!(fifth.ask().await, []);
+        drop(third);
+        let mut sixth = with_slots(&slots);
+        assert_eq!(sixth.ask().await, []);
+        drop(fourth);
+        let mut seventh = with_slots(&slots);
+        assert_eq!(seventh.ask().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_statements_of_tests_have_slots_of_their_own() {
+        // More than the default limit run at once, as in tests run in
+        // parallel, and none is refused.
+        let sql = "SELECT id FROM t ORDER BY id";
+        let limit = crate::config::General::default_scatter_query_concurrency();
+        let mut running = vec![];
+        for _ in 0..=limit {
+            let mut local = described(local(sql, MEMORY), &[("id", INT8_OID, -1)]);
+            assert_eq!(local.ask().await.len(), 1);
+            running.push(local);
+        }
     }
 
     #[tokio::test]
