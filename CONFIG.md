@@ -39,7 +39,7 @@ path: general.connect_timeout
 default: 1000 # milliseconds
 ```
 
-How long the client waits to obtain a server connection before aborting (ms).
+How long the client waits to obtain a server connection before aborting (ms). Must be greater than 0.
 This is similar to PgBouncer's `query_wait_timeout`.
 The client then gets an ERROR `could not get connection from the pool` with SQLSTATE `53300` (too_many_connections), and its connection stays usable.
 An extended-protocol batch waiting at a Sync or Flush is dropped, and never runs.
@@ -51,7 +51,7 @@ path: general.idle_timeout
 default: 30000 # milliseconds
 ```
 
-How long an idle connection with a server is left open (ms).
+How long an idle connection with a server is left open (ms). Must be greater than 0.
 
 ### server_lifetime
 ```
@@ -59,7 +59,7 @@ path: general.server_lifetime
 default: 86400000 # 24 hours
 ```
 
-Max connection lifetime before it's closed, even if actively used.
+Max connection lifetime before it's closed, even if actively used. Must be greater than 0.
 
 ### server_round_robin
 ```
@@ -107,7 +107,7 @@ path: general.healthcheck_timeout
 default: 1000 # milliseconds
 ```
 
-How much time to give the health check query to return with a result (ms).
+How much time to give the health check query to return with a result (ms). Must be greater than 0.
 
 ### healthcheck_delay
 ```
@@ -165,7 +165,7 @@ path: general.autoreload
 default: 15000 # milliseconds
 ```
 
-When set, PgCat automatically reloads its configurations at the specified interval (in milliseconds) if it detects changes in the configuration file. The default interval is 15000 milliseconds or 15 seconds.
+When set, PgCat automatically reloads its configurations at the specified interval (in milliseconds) if it detects changes in the configuration file. The default interval is 15000 milliseconds or 15 seconds. Must be greater than 0.
 
 ### worker_threads
 ```
@@ -173,7 +173,7 @@ path: general.worker_threads
 default: 5
 ```
 
-Number of worker threads the Runtime will use (4 by default).
+Number of worker threads the Runtime will use (4 by default). Must be greater than 0.
 
 ### node_id
 ```
@@ -481,7 +481,7 @@ old ip connections are closed (gracefully) and new connections will start using 
 path: general.dns_max_ttl
 default: 30
 ```
-Specifies how often (in seconds) cached ip addresses for servers are rechecked (see `dns_cache_enabled`).
+Specifies how often (in seconds) cached ip addresses for servers are rechecked (see `dns_cache_enabled`). Must be greater than 0.
 
 ## `pools.<pool_name>` Section
 
@@ -826,7 +826,7 @@ default: 5000 # milliseconds
 ```
 
 Longest a plugin may take on one statement, waiting for a free hook slot (see
-`plugin_hook_concurrency`) included. A plugin that takes longer fails the statement with `PH001`
+`plugin_hook_concurrency`) included. Must be greater than 0. A plugin that takes longer fails the statement with `PH001`
 (`PH002` if it never got a slot), instead of holding the client's connection. The same bound
 applies to a configured plugin verifying a `SET PGCAT_IDENTITY` token: the `SET` fails with
 `PH001` or `PH002`, and the previous identity is cleared.
@@ -1675,7 +1675,7 @@ path: pools.<pool_name>.users.<user_index>.connect_timeout
 default: <UNSET> # milliseconds
 ```
 
-How long the client waits to obtain a server connection before aborting (ms).
+How long the client waits to obtain a server connection before aborting (ms). Must be greater than 0.
 This is similar to PgBouncer's `query_wait_timeout`.
 If unset, uses the `connect_timeout` defined globally.
 

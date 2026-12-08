@@ -256,6 +256,17 @@ impl User {
             }
         };
 
+        for (value, name) in [
+            (self.connect_timeout, "connect_timeout"),
+            (self.idle_timeout, "idle_timeout"),
+            (self.server_lifetime, "server_lifetime"),
+        ] {
+            if value == Some(0) {
+                error!("user '{}' {} must be greater than 0", self.username, name);
+                return Err(Error::BadConfig);
+            }
+        }
+
         Ok(())
     }
 }
@@ -918,6 +929,34 @@ impl Pool {
 
         if self.reshard.is_some() && self.automatic_sharding_key.is_none() {
             error!("reshard needs automatic_sharding_key: it says which shard a row moves to");
+            return Err(Error::BadConfig);
+        }
+
+        if self.shards.is_empty() {
+            error!("Pool has no shards configured");
+            return Err(Error::BadConfig);
+        }
+
+        if let Some(ref reshard) = self.reshard {
+            if reshard.shards.is_empty() {
+                error!("Reshard has no shards configured");
+                return Err(Error::BadConfig);
+            }
+        }
+
+        for (value, name) in [
+            (self.connect_timeout, "connect_timeout"),
+            (self.idle_timeout, "idle_timeout"),
+            (self.server_lifetime, "server_lifetime"),
+        ] {
+            if value == Some(0) {
+                error!("{} must be greater than 0", name);
+                return Err(Error::BadConfig);
+            }
+        }
+
+        if self.plugin_hook_timeout == 0 {
+            error!("plugin_hook_timeout must be greater than 0");
             return Err(Error::BadConfig);
         }
 
@@ -1960,6 +1999,29 @@ impl Config {
             return Err(Error::BadConfig);
         }
 
+        for (value, name) in [
+            (self.general.connect_timeout, "connect_timeout"),
+            (self.general.idle_timeout, "idle_timeout"),
+            (self.general.server_lifetime, "server_lifetime"),
+            (self.general.healthcheck_timeout, "healthcheck_timeout"),
+            (self.general.dns_max_ttl, "dns_max_ttl"),
+        ] {
+            if value == 0 {
+                error!("general.{} must be greater than 0", name);
+                return Err(Error::BadConfig);
+            }
+        }
+
+        if self.general.worker_threads == 0 {
+            error!("general.worker_threads must be greater than 0");
+            return Err(Error::BadConfig);
+        }
+
+        if self.general.autoreload == Some(0) {
+            error!("general.autoreload must be greater than 0");
+            return Err(Error::BadConfig);
+        }
+
         crate::trace_context::validate(&self.general)?;
 
         // Whoever can reach the control plane can replace this file.
@@ -2851,6 +2913,98 @@ mod test {
 
         config.general.shutdown_drain_spread = 10000;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_config_rejects_zero_general_timeouts_and_intervals() {
+        type Case = (&'static str, fn(&mut General));
+        let cases: &[Case] = &[
+            ("connect_timeout", |g| g.connect_timeout = 0),
+            ("idle_timeout", |g| g.idle_timeout = 0),
+            ("server_lifetime", |g| g.server_lifetime = 0),
+            ("healthcheck_timeout", |g| g.healthcheck_timeout = 0),
+            ("dns_max_ttl", |g| g.dns_max_ttl = 0),
+            ("worker_threads", |g| g.worker_threads = 0),
+            ("autoreload", |g| g.autoreload = Some(0)),
+        ];
+
+        for (name, mutate) in cases {
+            let mut config = Config::default();
+            mutate(&mut config.general);
+            assert!(
+                config.validate().is_err(),
+                "expected general.{name} = 0 to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pool_and_user_reject_zero_timeouts() {
+        type PoolCase = (&'static str, fn(&mut Pool));
+        let pool_cases: &[PoolCase] = &[
+            ("connect_timeout", |p| p.connect_timeout = Some(0)),
+            ("idle_timeout", |p| p.idle_timeout = Some(0)),
+            ("server_lifetime", |p| p.server_lifetime = Some(0)),
+            ("plugin_hook_timeout", |p| p.plugin_hook_timeout = 0),
+        ];
+
+        for (name, mutate) in pool_cases {
+            let mut pool = Pool::default();
+            mutate(&mut pool);
+            assert!(
+                pool.validate(None).is_err(),
+                "expected pool.{name} = 0 to be rejected"
+            );
+        }
+
+        type UserCase = (&'static str, fn(&mut User));
+        let user_cases: &[UserCase] = &[
+            ("connect_timeout", |u| u.connect_timeout = Some(0)),
+            ("idle_timeout", |u| u.idle_timeout = Some(0)),
+            ("server_lifetime", |u| u.server_lifetime = Some(0)),
+        ];
+
+        for (name, mutate) in user_cases {
+            let mut user = User::default();
+            mutate(&mut user);
+            assert!(
+                user.validate().is_err(),
+                "expected user.{name} = 0 to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pool_rejects_zero_shards() {
+        for default_shard in [
+            DefaultShard::Shard(0),
+            DefaultShard::Random,
+            DefaultShard::RandomHealthy,
+        ] {
+            let mut pool = Pool {
+                default_shard,
+                shards: BTreeMap::new(),
+                ..Pool::default()
+            };
+            assert!(
+                pool.validate(None).is_err(),
+                "expected empty shards with default_shard={default_shard:?} to be rejected"
+            );
+        }
+
+        let mut pool = Pool {
+            automatic_sharding_key: Some("t.id".to_string()),
+            reshard: Some(Reshard {
+                max_wal_bytes: Reshard::default_max_wal_bytes(),
+                shadow_reads: 0,
+                shards: BTreeMap::new(),
+            }),
+            ..Pool::default()
+        };
+        assert!(
+            pool.validate(None).is_err(),
+            "expected empty reshard.shards to be rejected"
+        );
     }
 
     #[test]

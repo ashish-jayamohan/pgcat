@@ -289,6 +289,9 @@ async fn maintain(pool: Weak<Shared>, low: Arc<Notify>) {
     let Some(rate) = pool.upgrade().map(|pool| pool.options.reaper_rate) else {
         return;
     };
+    // Tokio panics on a zero interval period, which would silently stop reaping
+    // and min_idle filling if a caller passed Duration::ZERO directly.
+    let rate = rate.max(Duration::from_millis(1));
     let mut ticks = interval_at(Instant::now() + rate, rate);
     loop {
         tokio::select! {
@@ -631,5 +634,16 @@ pub(crate) mod tests {
         let filled = timeout(Duration::from_secs(5), pool.fill()).await;
         assert!(filled.expect("gives up at the connect_timeout").is_err());
         assert_eq!(connections(&pool), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn zero_reaper_rate_does_not_stop_maintenance() {
+        let options = Options {
+            min_idle: 1,
+            reaper_rate: Duration::ZERO,
+            ..options()
+        };
+        let pool = pool(postgres(), options);
+        eventually(|| connections(&pool) == (1, 1)).await;
     }
 }
