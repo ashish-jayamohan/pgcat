@@ -2435,6 +2435,7 @@ where
                                     .await?;
                                 let response =
                                     self.rewrite_response(response, server, &pool).await?;
+                                // Must follow rewrite_response, which strips HiddenDescribe replies.
                                 self.observe_deallocate_in_reply(
                                     &response,
                                     server.last_reply_deallocated_all(),
@@ -2702,6 +2703,7 @@ where
                                 )
                                 .await?;
                             failed |= server.last_reply().0;
+                            // Must follow rewrite_response, which strips HiddenDescribe replies.
                             self.observe_deallocate_in_reply(
                                 &response,
                                 server.last_reply_deallocated_all(),
@@ -6853,6 +6855,7 @@ where
                 read.replied(&response, server.last_reply().0, query_start.elapsed());
             }
             let response = self.rewrite_response(response, server, pool).await?;
+            // Must follow rewrite_response, which strips HiddenDescribe replies.
             self.observe_deallocate_in_reply(
                 &response,
                 server.last_reply_deallocated_all(),

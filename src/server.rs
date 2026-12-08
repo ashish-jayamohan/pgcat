@@ -1453,13 +1453,6 @@ impl Server {
         has_it
     }
 
-    /// The server has the prepared statement, as far as pgcat knows. Not a
-    /// cache hit or miss.
-    pub fn has_statement(&self, name: &str) -> bool {
-        let cache = self.prepared_statement_cache.as_ref();
-        cache.is_some_and(|cache| cache.contains(name))
-    }
-
     /// A Parse pgcat doesn't keep track of goes to the server: its
     /// ParseComplete isn't one of a statement being registered.
     pub fn parse_untracked(&mut self) {
