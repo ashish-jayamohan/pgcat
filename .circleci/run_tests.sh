@@ -104,13 +104,19 @@ cd ../..
 
 #
 # Python tests
-# These tests will start and stop the pgcat server so it will need to be restarted after the tests
+# These tests start and stop their own pgcat (test_asyncpg.py on 6432), so
+# stop the one above and restart it after the tests.
+# The same build and command as .github/workflows/tests.yml: the plugin hook
+# tests need the test-only plugins, and the sharded tests need datafusion.
+# Not run here since CircleCI stopped running this repository: the services in
+# config.yml lack the workflow's max_prepared_transactions (two-phase tests),
+# and the image's PG_BIN (crash recovery and resharding tests) is unchecked.
 #
+kill -s SIGINT $(pgrep pgcat) || true
+sleep 1
 pip3 install -r tests/python/requirements.txt
-# The plugin hook tests need the test-only plugin compiled in.
-cargo build --features test-plugins
-cargo build --features test-plugins --example registered_plugin
-PGCAT_TEST_PLUGINS=1 pytest || exit 1
+cargo build --features test-plugins,datafusion --bins --examples
+PGCAT_TEST_PLUGINS=1 PG_BIN=${PG_BIN:-/usr/lib/postgresql/14/bin} pytest -q tests/python || exit 1
 
 
 #

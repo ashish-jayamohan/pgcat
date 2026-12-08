@@ -5,19 +5,33 @@ asyncpg uses the PostgreSQL extended query protocol differently from psycopg2:
 it sends Parse → Describe → Flush (not Sync) during prepared statement
 initialization. This exercises pgcat's Flush ('H') message handler.
 
-Expects pgcat to already be running on port 6432 with the .circleci/pgcat.toml config.
+Starts pgcat on port 6432 with the .circleci/pgcat.toml config.
 """
 
 import asyncio
+import socket
 
 import asyncpg
 import pytest
+
+import utils
 
 PGCAT_HOST = "127.0.0.1"
 PGCAT_PORT = 6432
 DATABASE = "sharded_db"
 USER = "sharding_user"
 PASSWORD = "sharding_user"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def pgcat():
+    # A pgcat left on the port would answer in this one's place.
+    with socket.socket() as sock:
+        assert sock.connect_ex((PGCAT_HOST, PGCAT_PORT)) != 0, f"port {PGCAT_PORT} is already in use"
+    with open(".circleci/pgcat.toml") as f:
+        process = utils.PgcatProcess(f.read(), PGCAT_PORT).start()
+    yield process
+    process.stop()
 
 
 async def connect():

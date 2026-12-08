@@ -1,5 +1,5 @@
 # Runs on every pull request and on main and ghostpepper: formatting, the build,
-# Rust unit tests, the Python tests that start their own pgcat, the Go
+# Rust unit tests, the Python tests (each starts its own pgcat), the Go
 # cancellation tests, and the release images. The inherited CircleCI
 # client/failover matrix (.circleci/) isn't run here.
 name: tests
@@ -121,10 +121,7 @@ jobs:
         run: |
           pip install -r tests/python/requirements.txt
           python3 proof/jepsen/test_check.py
-          pytest -q tests/python \
-            --ignore=tests/python/test_auth.py \
-            --ignore=tests/python/test_pgcat.py \
-            --ignore=tests/python/test_asyncpg.py
+          pytest -q tests/python
 
       - name: Disk usage
         if: always()

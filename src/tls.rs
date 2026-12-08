@@ -1,5 +1,6 @@
 // Stream wrapper.
 
+use log::error;
 use rustls_pemfile::{certs, read_one, Item};
 use std::iter;
 use std::path::Path;
@@ -50,32 +51,47 @@ pub struct Tls {
     pub acceptor: TlsAcceptor,
 }
 
+/// The server config for the certificate and private key at these paths.
+/// Config validation builds it too, so a key rustls can't use stops pgcat at
+/// startup or reload instead of failing every TLS handshake.
+pub fn server_config(
+    certificate: &Path,
+    private_key: &Path,
+) -> Result<rustls::ServerConfig, String> {
+    let certs =
+        load_certs(certificate).map_err(|err| format!("{}: {}", certificate.display(), err))?;
+    if certs.is_empty() {
+        return Err(format!("{}: no certificate found", certificate.display()));
+    }
+
+    let key = load_keys(private_key)
+        .map_err(|err| format!("{}: {}", private_key.display(), err))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("{}: no private key found", private_key.display()))?;
+
+    rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|err| err.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|err| format!("{}: {}", private_key.display(), err))
+}
+
 impl Tls {
     pub fn new() -> Result<Self, Error> {
         let config = get_config();
 
-        let certs = match load_certs(Path::new(&config.general.tls_certificate.unwrap())) {
-            Ok(certs) => certs,
-            Err(_) => return Err(Error::TlsError),
-        };
-
-        let mut keys = match load_keys(Path::new(&config.general.tls_private_key.unwrap())) {
-            Ok(keys) => keys,
-            Err(_) => return Err(Error::TlsError),
-        };
-
-        let config = match rustls::ServerConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
-            .and_then(|builder| {
-                builder
-                    .with_no_client_auth()
-                    .with_single_cert(certs, keys.remove(0))
-                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
-            }) {
-            Ok(c) => c,
-            Err(_) => return Err(Error::TlsError),
-        };
+        let config = server_config(
+            Path::new(&config.general.tls_certificate.unwrap()),
+            Path::new(&config.general.tls_private_key.unwrap()),
+        )
+        .map_err(|err| {
+            // The files are read for each connection: they can have changed
+            // since the config was checked.
+            error!("TLS is incorrectly configured: {}", err);
+            Error::TlsError
+        })?;
 
         Ok(Tls {
             acceptor: TlsAcceptor::from(Arc::new(config)),
@@ -321,6 +337,57 @@ mod tests {
             assert!(!certs.is_empty(), "Should have loaded certificates");
             assert!(!keys.is_empty(), "Should have loaded keys");
         }
+    }
+
+    /// `contents` in a file of its own under the temp directory.
+    fn temp_file(name: &str, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("pgcat-tls-{}-{}", std::process::id(), name));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_test_certificate_and_key_make_a_server_config() {
+        let config = server_config(
+            Path::new(".circleci/server.cert"),
+            Path::new(".circleci/server.key"),
+        );
+        assert!(config.is_ok(), "{:?}", config.err());
+    }
+
+    #[test]
+    fn a_pkcs8_key_labelled_as_pkcs1_makes_no_server_config() {
+        // It parses as a PEM section, but rustls can't read it as the key
+        // type its label names.
+        let key = std::fs::read_to_string(".circleci/server.key")
+            .unwrap()
+            .replace("PRIVATE KEY", "RSA PRIVATE KEY");
+        let key_path = temp_file("mislabelled.key", &key);
+        assert_eq!(load_keys(&key_path).unwrap().len(), 1);
+
+        let config = server_config(Path::new(".circleci/server.cert"), &key_path);
+        std::fs::remove_file(&key_path).unwrap();
+        assert!(config.is_err());
+    }
+
+    #[test]
+    fn a_key_file_without_a_key_makes_no_server_config() {
+        let err = server_config(
+            Path::new(".circleci/server.cert"),
+            Path::new(".circleci/server.cert"),
+        )
+        .unwrap_err();
+        assert!(err.contains("no private key found"), "{}", err);
+    }
+
+    #[test]
+    fn a_certificate_file_without_a_certificate_makes_no_server_config() {
+        let err = server_config(
+            Path::new(".circleci/server.key"),
+            Path::new(".circleci/server.key"),
+        )
+        .unwrap_err();
+        assert!(err.contains("no certificate found"), "{}", err);
     }
 
     #[test]

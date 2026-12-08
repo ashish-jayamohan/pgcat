@@ -1,6 +1,24 @@
 # frozen_string_literal: true
 require_relative 'spec_helper'
 
+# Seconds left on an ss keepalive timer: "1min59sec", "4sec", "123ms", "" (none
+# left), and "4.123ms" (older iproute2) or "4.123sec" (6.x) for 4.123 seconds.
+def keepalive_timer_seconds(timer)
+  minutes = timer[/(\d+)min/, 1].to_i
+  rest = timer.sub(/\d+min/, "")
+  seconds =
+    if rest.empty?
+      0
+    elsif rest.include?(".")
+      rest.to_f
+    elsif rest.end_with?("ms")
+      rest.to_f / 1000
+    else
+      rest.to_f
+    end
+  minutes * 60 + seconds
+end
+
 describe "Miscellaneous" do
   let(:processes) { Helpers::Pgcat.single_shard_setup("sharded_db", 5) }
   after do
@@ -73,11 +91,18 @@ describe "Miscellaneous" do
         #Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
         #0      0          127.0.0.1:60526    127.0.0.1:18432 timer:(keepalive,1min59sec,0)
         #0      0          127.0.0.1:60664    127.0.0.1:19432 timer:(keepalive,4.123ms,0)
+        # iproute2 6.x prints that last timer as 4.123sec.
 
         port_search_criteria = processes.all_databases.map { |d| "dport = :#{d.port}"}.join(" or ")
         results = `ss -t4 state established -o -at '( #{port_search_criteria}  )'`.lines
         results.shift
-        results.each { |line| expect(line).to match(/timer:\(keepalive,.*ms,0\)/) }
+        expect(results).not_to be_empty
+        results.each do |line|
+          timer = line[/timer:\(keepalive,([^,]*),0\)/, 1]
+          expect(timer).not_to be_nil, line
+          # The default tcp_keepalives_idle is 5 seconds.
+          expect(keepalive_timer_seconds(timer)).to be <= 5, line
+        end
       end
     end
 

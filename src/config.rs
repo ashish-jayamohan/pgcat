@@ -22,7 +22,7 @@ use crate::pool::{ClientServerMap, ConnectionPool};
 use crate::sharding::{KeyType, ShardingFunction};
 use crate::sql;
 use crate::stats::AddressStats;
-use crate::tls::{load_certs, load_keys};
+use crate::tls::server_config;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -2015,29 +2015,18 @@ impl Config {
 
         // Validate TLS!
         if let Some(tls_certificate) = self.general.tls_certificate.clone() {
-            match load_certs(Path::new(&tls_certificate)) {
-                Ok(_) => {
-                    // Cert is okay, but what about the private key?
-                    match self.general.tls_private_key.clone() {
-                        Some(tls_private_key) => match load_keys(Path::new(&tls_private_key)) {
-                            Ok(_) => (),
-                            Err(err) => {
-                                error!("tls_private_key is incorrectly configured: {:?}", err);
-                                return Err(Error::BadConfig);
-                            }
-                        },
+            let Some(tls_private_key) = self.general.tls_private_key.clone() else {
+                error!("tls_certificate is set, but the tls_private_key is not");
+                return Err(Error::BadConfig);
+            };
 
-                        None => {
-                            error!("tls_certificate is set, but the tls_private_key is not");
-                            return Err(Error::BadConfig);
-                        }
-                    };
-                }
-
-                Err(err) => {
-                    error!("tls_certificate is incorrectly configured: {:?}", err);
-                    return Err(Error::BadConfig);
-                }
+            // The whole server config, not just the PEM sections: rustls can
+            // still reject a key or certificate that parses.
+            if let Err(err) =
+                server_config(Path::new(&tls_certificate), Path::new(&tls_private_key))
+            {
+                error!("TLS is incorrectly configured: {}", err);
+                return Err(Error::BadConfig);
             }
         };
 

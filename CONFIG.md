@@ -381,7 +381,11 @@ default: <UNSET>
 example: "server.key"
 ```
 
-Path to TLS private key file to use for TLS connections
+Path to TLS private key file to use for TLS connections: a PEM `PRIVATE KEY` (PKCS#8),
+`RSA PRIVATE KEY` (PKCS#1) or `EC PRIVATE KEY` (SEC1), whose label matches its contents. pgcat
+won't start, or reload, with a certificate and key it can't use. Both files are read again for each
+TLS connection: replace them atomically (write a new file, then rename it over the old one), then
+`RELOAD` to have them checked.
 
 ### control_port
 ```
