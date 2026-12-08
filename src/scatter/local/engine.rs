@@ -1,3 +1,8 @@
+//! The runtime that DataFusion plans and runs statements on, separate from
+//! the runtime that serves pgcat's sockets; helpers that run work there or
+//! on blocking threads; and the process-wide limit on how many statements
+//! run at once (`general.scatter_query_concurrency`).
+
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -13,15 +18,16 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// The runtime that plans and runs the statements DataFusion answers. It is
-/// apart from the runtime that serves every client's and server's socket, so
-/// that a statement that takes long to plan, sort or join doesn't keep that
-/// runtime's threads from other clients.
+/// separate from the runtime that serves every client and server socket, so
+/// that a statement that takes long to plan, sort or join doesn't take that
+/// runtime's threads away from other clients.
 fn engine() -> &'static Runtime {
     static ENGINE: OnceLock<Runtime> = OnceLock::new();
     ENGINE.get_or_init(|| {
         // Each statement runs as one partition, so it keeps one thread busy
-        // at a time: more threads than statements may run would be idle.
-        // A reload of `scatter_query_concurrency` doesn't change them.
+        // at a time: more threads than statements allowed to run at once
+        // would be idle. The thread count is fixed when the runtime starts;
+        // a later reload of `scatter_query_concurrency` doesn't change it.
         let cores = std::thread::available_parallelism().map_or(2, |threads| threads.get());
         let threads = cores
             .min(crate::config::get_scatter_query_concurrency())
@@ -29,8 +35,8 @@ fn engine() -> &'static Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
             .thread_name(ENGINE_THREAD)
-            // As much stack as the threads of pgcat's own runtime have: a
-            // statement that nests its subqueries takes much of it.
+            // The same stack size as the threads of pgcat's main runtime: a
+            // statement with deeply nested subqueries needs a lot of stack.
             .thread_stack_size(crate::upstream_main::THREAD_STACK)
             .enable_all()
             .build()
@@ -38,14 +44,16 @@ fn engine() -> &'static Runtime {
     })
 }
 
-/// The statements the engine runs at once in the whole process, as many as
-/// `general.scatter_query_concurrency` says at the time one starts. With each
-/// one's `scatter_memory_limit` and `scatter_disk_limit`, they bound the
-/// memory and disk the engine takes in all.
+/// The slots shared by every statement the engine runs in the process; a
+/// statement can start while fewer than `general.scatter_query_concurrency`
+/// (read when it starts) are running. Together with each statement's
+/// `scatter_memory_limit` and `scatter_disk_limit`, this bounds the total
+/// memory and disk the engine uses.
 pub(super) fn engine_slots() -> Arc<Slots> {
-    // Tests run many statements at once in one process, and a bound shared
-    // by all of them would fail some at random: each statement of a test
-    // has slots of its own, and the test of the bound makes its own.
+    // Tests run many statements at once in one process, and a limit shared
+    // by all of them would fail some at random. In a test build, each
+    // statement gets slots of its own; a test of the limit creates and
+    // shares its own `Slots`.
     if cfg!(test) {
         return Arc::default();
     }
@@ -53,16 +61,16 @@ pub(super) fn engine_slots() -> Arc<Slots> {
     SLOTS.get_or_init(Arc::default).clone()
 }
 
-/// How many statements are running.
+/// Counts the statements that are running.
 #[derive(Default)]
 pub(super) struct Slots {
     running: AtomicUsize,
 }
 
 impl Slots {
-    /// A slot, if fewer than `limit` are running. The limit is the config's
-    /// at the time a statement starts, so that a reload counts for the
-    /// statements that start after it; one that lowers it doesn't stop the
+    /// Takes a slot if fewer than `limit` statements are running. The limit
+    /// is read from the config when a statement starts, so a reload applies
+    /// to statements that start after it; lowering it doesn't stop
     /// statements already running.
     pub(super) fn take(self: &Arc<Self>, limit: usize) -> Option<Slot> {
         self.running
@@ -74,7 +82,7 @@ impl Slots {
     }
 }
 
-/// A running statement's place among `Slots`, given back when it's dropped.
+/// A running statement's slot, given back when it is dropped.
 pub(super) struct Slot(Arc<Slots>);
 
 impl Drop for Slot {
@@ -83,14 +91,15 @@ impl Drop for Slot {
     }
 }
 
-/// Too many statements were running in the engine for one more to start.
+/// SQLSTATE for a statement refused because too many statements were
+/// running in the engine.
 pub(super) const ENGINE_BUSY: &str = "53000";
 
 /// The name of the engine runtime's threads.
 pub(super) const ENGINE_THREAD: &str = "pgcat-engine";
 
-/// A task on another runtime, which ends if what waits for it is dropped,
-/// as when the client goes away.
+/// A task on the engine's runtime that is aborted when this handle is
+/// dropped, for example when the client goes away.
 struct Task<T>(JoinHandle<T>);
 
 impl<T> Drop for Task<T> {
@@ -99,13 +108,14 @@ impl<T> Drop for Task<T> {
     }
 }
 
-/// What a task's end was, as an error if it panicked.
+/// The result of a finished task, with a panic or cancellation turned into
+/// an error.
 fn ended<T>(result: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
     result.map_err(|error| DataFusionError::External(Box::new(error)))?
 }
 
 /// Runs `work` on the engine's runtime, and waits for it without blocking
-/// the caller's.
+/// the caller's runtime.
 pub(super) async fn on_engine<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
@@ -113,8 +123,8 @@ pub(super) async fn on_engine<T: Send + 'static>(
     ended((&mut task.0).await)
 }
 
-/// Runs `work`, which blocks, on the engine's threads for blocking work, and
-/// waits for it without blocking the caller's runtime.
+/// Runs blocking `work` on the engine's blocking-thread pool, and waits for
+/// it without blocking the caller's runtime.
 pub(super) async fn on_engine_blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -122,10 +132,11 @@ pub(super) async fn on_engine_blocking<T: Send + 'static>(
     ended((&mut task.0).await)
 }
 
-/// Runs `work`, which blocks, from synchronous code on the caller's runtime.
-/// On a runtime of several threads, the thread hands its other tasks to
-/// another one first, so they don't wait. A runtime of one thread (as in a
-/// test) can't, and just runs it.
+/// Runs blocking `work` from synchronous code on the caller's runtime. On a
+/// multi-threaded runtime, the thread first hands its other tasks to
+/// another thread (`block_in_place`), so they don't wait. On a
+/// current-thread runtime (as in a test), or outside a runtime, it just runs
+/// `work`.
 pub(super) fn blocking<T>(work: impl FnOnce() -> T) -> T {
     match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
@@ -133,7 +144,7 @@ pub(super) fn blocking<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
-/// How `plan` runs, planned on the engine's runtime.
+/// The physical plan for `plan`, made on the engine's runtime.
 pub(super) async fn physical_plan(
     plan: LogicalPlan,
     state: datafusion::execution::SessionState,
@@ -145,9 +156,10 @@ pub(super) async fn physical_plan(
     .await
 }
 
-/// The batches of an answer, as a task on the engine's runtime computes
-/// them. The task computes one batch ahead of what the client was sent, and
-/// ends when the answer is dropped.
+/// The batches of an answer, computed by a task on the engine's runtime.
+/// The channel between them holds one batch, so the task runs only a little
+/// ahead of what the client has taken. The task is aborted when the answer
+/// is dropped.
 pub(super) struct Answer {
     batches: mpsc::Receiver<Result<RecordBatch>>,
     task: Option<Task<()>>,
@@ -165,7 +177,7 @@ impl Answer {
                 }
             };
             // After an error there is no next batch: the stream is dropped
-            // at once, and gives back its memory.
+            // at once, which gives back its memory.
             while let Some(batch) = stream.next().await {
                 let failed = batch.is_err();
                 if sender.send(batch).await.is_err() || failed {
@@ -179,13 +191,14 @@ impl Answer {
         }
     }
 
-    /// The next batch. `None` after the last.
+    /// The next batch, or `None` after the last.
     pub(super) async fn next(&mut self) -> Option<Result<RecordBatch>> {
         if let Some(batch) = self.batches.recv().await {
             return Some(batch);
         }
-        // The task ended without another batch: it had sent the last, or
-        // it panicked, which isn't the end of the rows.
+        // The channel closed: either the task sent the last batch, or it
+        // panicked, which is reported as an error rather than the end of
+        // the rows.
         let mut task = self.task.take()?;
         match (&mut task.0).await {
             Err(error) if error.is_panic() => Some(Err(DataFusionError::External(Box::new(error)))),
@@ -193,7 +206,7 @@ impl Answer {
         }
     }
 
-    /// Ends the task, and waits until it has dropped what it held.
+    /// Aborts the task, and waits until it has dropped what it held.
     pub(super) async fn stop(mut self) {
         if let Some(mut task) = self.task.take() {
             task.0.abort();

@@ -1,3 +1,71 @@
+//! Changes made to a statement, before and after DataFusion plans it, so
+//! that DataFusion answers as Postgres would, and refusals (error `0A000`
+//! unless said otherwise) of the forms it would answer differently.
+//!
+//! These forms are rewritten:
+//!
+//! - A `RIGHT` or `FULL JOIN ... USING (c)` becomes a join `ON l.c = r.c`,
+//!   and each unqualified `c` outside subqueries in the select list,
+//!   `WHERE`, `GROUP BY`, `HAVING` and `ORDER BY` becomes `r.c` for a
+//!   `RIGHT JOIN` or `COALESCE(l.c, r.c)` for a `FULL JOIN`. DataFusion
+//!   would otherwise give the left side's column, which is NULL where only
+//!   the right side has the row. This is done in the top-level query, its
+//!   CTEs, the subqueries in its `FROM`, and the two sides of a set
+//!   operation, when the first table of the `FROM` item and the joined one
+//!   are each a table or an aliased subquery, and every `USING` name is a
+//!   plain identifier.
+//! - An explicit `COLLATE "C"` or `COLLATE "POSIX"` (also with
+//!   `pg_catalog.`) is removed, since DataFusion already compares text byte
+//!   by byte but can't plan a `COLLATE`. Any other collation is left in,
+//!   and DataFusion refuses it.
+//! - A text literal compared (`=`, `<>`, `<`, `<=`, `>`, `>=`,
+//!   `IS [NOT] DISTINCT FROM`, `IN`, `BETWEEN`) with a uuid column is
+//!   rewritten in the lower case, hyphenated spelling the shards write, as
+//!   Postgres reads it as a uuid in any spelling.
+//! - A cast of a decimal with a positive scale to `smallint`, `integer` or
+//!   `bigint` rounds half away from zero (`pg_round_decimal`), and one of
+//!   a float rounds half to even (`pg_rint`), as Postgres does, instead of
+//!   truncating.
+//! - `count(DISTINCT x)` of an unconstrained `numeric` column counts the
+//!   canonical text of each value (`pg_numeric_key`), so that equal
+//!   numbers written differently count once.
+//!
+//! These forms are refused:
+//!
+//! - An unconstrained `numeric` cast (`x::numeric`), which DataFusion
+//!   gives a fixed scale of 10 rather than the scale of its input.
+//! - A `NATURAL RIGHT JOIN` or `NATURAL FULL JOIN`, a `SELECT *` over a
+//!   `RIGHT` or `FULL JOIN ... USING`, and a `RIGHT` or `FULL JOIN` with
+//!   `USING` or `NATURAL` that isn't rewritten (in parentheses, in a set
+//!   operation inside another, in a subquery of an expression, or with a
+//!   side or `USING` name the rewrite doesn't take): DataFusion would give
+//!   the left side's columns.
+//! - After a rewritten outer join, an inner or `LEFT JOIN` with `NATURAL`,
+//!   or with `USING` on a column that the outer join merged: DataFusion
+//!   can't tell that Postgres means the merged column.
+//! - A text literal compared with a uuid column that isn't a valid uuid
+//!   (error `22P02`, as in Postgres), and a uuid in another spelling than
+//!   the shards' compared with an expression of a uuid column other than
+//!   the column itself or the column cast to text, such as `COALESCE(u, v)`.
+//! - An unconstrained `numeric` column used anywhere but as it is in the
+//!   select list, in `IS [NOT] NULL` (in the select list, `WHERE`, or an
+//!   aggregate's `FILTER`), and in `count(x)` or `count(DISTINCT x)`: it is
+//!   carried as text, which doesn't compare, sort or compute as a number.
+//! - Division with a `numeric` operand, and `+`, `-`, `*`, `/` or `%` with
+//!   one float and one `numeric` operand, where DataFusion's result scale or
+//!   type differs from Postgres's.
+//! - `round` or `trunc` of a `numeric` with a scale that isn't a constant;
+//!   `power`, `pow`, `sqrt`, `exp`, `ln`, `log`, `log10` or `log2` with a
+//!   `numeric` argument; `COALESCE`, `CASE`, `least` or `greatest` whose
+//!   `numeric` values have different scales, or mix a `numeric` with
+//!   another type; `trunc`, `round`, `ceil`, `ceiling` or `floor` of a
+//!   `numeric` with a positive scale; and `stddev` or `variance` (in any of
+//!   their forms, also as window functions) of an integer or a `numeric`.
+//! - An interval in the answer's columns, or compared, ordered by, grouped
+//!   by, made distinct, joined on, used in a window's `PARTITION BY` or
+//!   `ORDER BY`, passed to `min` or `max`, or cast to text: Arrow compares
+//!   intervals field by field and writes them differently from Postgres.
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem;
@@ -11,9 +79,10 @@ use datafusion::logical_expr::{expr, Expr, ExprSchemable, LogicalPlan, Operator,
 
 use super::functions::{is_unconstrained_numeric, PgNumericKey, PgRint, PgRoundDecimal};
 
-/// Refuses unconstrained `::numeric` / `CAST(x AS NUMERIC)` casts, which
-/// DataFusion maps to `Decimal128(38, 10)` (fixed scale 10) instead of
-/// preserving PostgreSQL's input scale.
+/// Refuses an unconstrained `::numeric` or `CAST(x AS NUMERIC)` (or
+/// `DECIMAL`) cast, and a typed literal of that type, which DataFusion makes
+/// a `Decimal128(38, 10)`, with a fixed scale of 10, where Postgres keeps
+/// the scale of the input.
 pub(super) fn refuse_unconstrained_numeric_casts(
     statement: &datafusion::sql::parser::Statement,
 ) -> Result<()> {
@@ -45,10 +114,10 @@ pub(super) fn refuse_unconstrained_numeric_casts(
     Ok(())
 }
 
-/// DataFusion compares text byte-by-byte (UTF-8 / `"C"` order) already, but its
-/// planner rejects `COLLATE` nodes. Strip explicit `"C"` / `"POSIX"` collations
-/// so statements that fall back to DataFusion (e.g. parameterized LIMIT/OFFSET)
-/// still succeed, while leaving other collations to fail with 0A000.
+/// Removes an explicit `COLLATE "C"` or `COLLATE "POSIX"` (also qualified
+/// with `pg_catalog`). DataFusion already compares text byte by byte, as
+/// those collations do, but its planner refuses `COLLATE`. Any other
+/// collation is left in, and the statement fails with `0A000`.
 pub(super) fn strip_c_collation(statement: &mut datafusion::sql::parser::Statement) {
     use datafusion::sql::sqlparser::ast::{visit_expressions_mut, Expr, Value};
     use std::ops::ControlFlow;
@@ -80,11 +149,11 @@ pub(super) fn strip_c_collation(statement: &mut datafusion::sql::parser::Stateme
 }
 
 /// Refuses a RIGHT or FULL join with USING or NATURAL that is still one
-/// after `rewrite_outer_using`, as in parentheses, in a set operation inside
-/// another, in a subquery of an expression, or one whose sides or USING
-/// names the rewrite doesn't take. DataFusion's answer would
-/// have the left side's columns, which are NULL where only the right side
-/// has the row.
+/// after `rewrite_outer_using`: one in parentheses, in a set operation
+/// inside another, or in a subquery of an expression, or one whose sides
+/// or USING names the rewrite doesn't take. DataFusion's answer would have
+/// the left side's columns, which are NULL where only the right side has
+/// the row.
 pub(super) fn refuse_outer_using(statement: &datafusion::sql::parser::Statement) -> Result<()> {
     use datafusion::sql::sqlparser::ast::{self as sqla, Visit, Visitor};
     use std::ops::ControlFlow;
@@ -100,8 +169,8 @@ pub(super) fn refuse_outer_using(statement: &datafusion::sql::parser::Statement)
             _ => false,
         })
     }
-    // A set operation's sides aren't queries of their own, which the
-    // visitor would see: they're looked into here.
+    // The sides of a set operation aren't `Query` nodes, so the visitor's
+    // `pre_visit_query` doesn't see them: they are looked into here.
     fn in_body(body: &sqla::SetExpr) -> bool {
         match body {
             sqla::SetExpr::Select(select) => select.from.iter().any(|from| outer(&from.joins)),
@@ -143,12 +212,14 @@ pub(super) fn refuse_outer_using(statement: &datafusion::sql::parser::Statement)
 }
 
 /// Rewrites `RIGHT JOIN ... USING (c)` and `FULL JOIN ... USING (c)` into
-/// explicit `ON l.c = r.c` joins and replaces unqualified references to `c` with
-/// `r.c` (RIGHT) or `COALESCE(l.c, r.c)` (FULL). DataFusion's planner otherwise
-/// projects only the left side's column for outer `USING` joins.
+/// joins `ON l.c = r.c`, and replaces unqualified references to `c` with
+/// `r.c` (RIGHT) or `COALESCE(l.c, r.c)` (FULL). DataFusion's planner
+/// otherwise gives only the left side's column for an outer `USING` join.
 ///
-/// `SELECT *` over such a join is refused: its columns would have to be
-/// listed to merge them, and DataFusion's would be wrong.
+/// `SELECT *` over such a join is refused: to merge the columns they would
+/// have to be listed, and DataFusion's own columns would be wrong. So is a
+/// `NATURAL RIGHT` or `FULL JOIN`, and, after a rewritten join, an inner or
+/// LEFT join with NATURAL or with USING on a merged column.
 pub(super) fn rewrite_outer_using(
     statement: &mut datafusion::sql::parser::Statement,
 ) -> Result<()> {
@@ -222,8 +293,8 @@ fn rewrite_select_outer_using(
         }
     }
 
-    // DataFusion's NATURAL join has the left side's columns, which a RIGHT
-    // or FULL one has as NULL where only the right side has the row.
+    // DataFusion's NATURAL join gives the left side's columns, which a
+    // RIGHT or FULL one has as NULL where only the right side has the row.
     let natural_outer = select.from.iter().flat_map(|twj| &twj.joins).any(|join| {
         matches!(
             &join.join_operator,
@@ -270,10 +341,12 @@ fn rewrite_select_outer_using(
                 sqla::JoinOperator::RightOuter(c) | sqla::JoinOperator::Right(c) => (false, c),
                 sqla::JoinOperator::FullOuter(c) => (true, c),
                 // After a rewritten join, the left side has the column of
-                // both its sides, and DataFusion can't tell which one a
-                // USING or NATURAL join means: Postgres means the merged
-                // one, which only an outer join rewritten here has. A
-                // USING join on other columns only is planned as it is.
+                // both of its sides, and DataFusion can't tell which one a
+                // later USING or NATURAL join means. Postgres means the
+                // merged one, which the rewritten join, now joined ON,
+                // doesn't have. So a NATURAL join, or a USING join on a
+                // merged column, is refused; a USING join on other columns
+                // only is planned as it is.
                 sqla::JoinOperator::Join(c)
                 | sqla::JoinOperator::Inner(c)
                 | sqla::JoinOperator::Left(c)
@@ -373,8 +446,9 @@ fn rewrite_select_outer_using(
         return Ok(());
     }
 
-    // A name in a subquery may be of the subquery's own tables, as Postgres
-    // reads it: only the names outside any subquery are replaced.
+    // Inside a subquery, an unqualified name may be a column of the
+    // subquery's own tables, as Postgres reads it, so only the names
+    // outside any subquery are replaced.
     struct Merged<'a> {
         replaced: &'a BTreeMap<String, sqla::Expr>,
         subqueries: usize,
@@ -457,13 +531,14 @@ fn rewrite_select_outer_using(
 pub(super) const UUID: &str = "pgcat.uuid";
 
 /// A shard writes a uuid in lower case with hyphens, and DataFusion compares
-/// a uuid column's text as text. A text literal (or parameter) compared with
-/// a uuid column is written the same way first, as Postgres reads it as a
-/// uuid in any of its spellings. One compared with the column cast to text
-/// is compared as text, as Postgres does. One compared with another
+/// a uuid column's text as text. A text literal (or a parameter, which is
+/// one by now) compared with a uuid column is rewritten in that spelling
+/// first, as Postgres reads it as a uuid in any of its spellings; one that
+/// isn't a uuid fails with `22P02`. One compared with the column cast to
+/// text is compared as text, as Postgres does. One compared with another
 /// expression of the column, such as COALESCE, NULLIF or CASE, which keep
-/// the uuid type in Postgres, is refused unless it's written as a shard
-/// writes it already.
+/// the uuid type in Postgres, is refused if it is a uuid in another
+/// spelling, and left as it is otherwise.
 pub(super) fn uuid_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|plan| {
         let inputs: Vec<_> = plan
@@ -481,7 +556,7 @@ pub(super) fn uuid_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
         };
         let has_uuid = |expr: &Expr| expr.exists(|expr| Ok(is_uuid(expr))).unwrap_or(false);
         let as_text = |expr: &Expr| only_as_text(expr, &is_uuid);
-        // `value` as it's compared with `other`.
+        // `value` as it is to be compared with `other`.
         let compared = |other: &Expr, value: Expr| -> Result<Expr> {
             let Expr::Literal(ScalarValue::Utf8(Some(text)), metadata) = &value else {
                 return Ok(value);
@@ -546,7 +621,7 @@ pub(super) fn uuid_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
 }
 
 /// Whether every uuid column in `expr` is under a cast to text, so that
-/// Postgres compares what it's in as text.
+/// Postgres compares the expression as text.
 fn only_as_text(expr: &Expr, is_uuid: &dyn Fn(&Expr) -> bool) -> bool {
     match expr {
         Expr::Cast(expr::Cast { field, .. }) | Expr::TryCast(expr::TryCast { field, .. })
@@ -572,9 +647,10 @@ fn only_as_text(expr: &Expr, is_uuid: &dyn Fn(&Expr) -> bool) -> bool {
     }
 }
 
-/// `text` as Postgres reads a uuid, written as it writes one: lower case,
-/// with hyphens. Postgres takes 32 hex digits, with a hyphen after any group
-/// of four but the last, in braces or not, and nothing else.
+/// `text` read as Postgres reads a uuid, written as Postgres writes one: in
+/// lower case, with hyphens. `None` if it isn't a uuid. Postgres takes 32
+/// hex digits, optionally with a hyphen after any group of four but the
+/// last, optionally in braces, and nothing else.
 pub(super) fn pg_uuid(text: &str) -> Option<String> {
     let text = text.as_bytes();
     let text = match text {
@@ -612,10 +688,11 @@ pub(super) fn pg_uuid(text: &str) -> Option<String> {
     ))
 }
 
-/// The SQLSTATE of text that isn't a value of its type.
+/// The SQLSTATE for text that isn't a valid value of its type.
 pub(super) const INVALID_TEXT: &str = "22P02";
 
-/// A statement the engine refuses, with the SQLSTATE Postgres gives.
+/// A statement the engine refuses: the SQLSTATE Postgres would give, and
+/// the message.
 #[derive(Debug)]
 pub(super) struct Refusal(pub(super) &'static str, pub(super) String);
 
@@ -627,9 +704,10 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// Rewrites `CAST(x AS int2|int4|int8)` so decimals round half-away-from-zero
-/// and floats round half-to-even (`rint`), matching PostgreSQL instead of
-/// Arrow's default truncation toward zero.
+/// Rewrites `CAST(x AS int2|int4|int8)` (and `TRY_CAST`) so that a decimal
+/// with a positive scale rounds half away from zero and a float rounds half
+/// to even (`rint`), as Postgres does, instead of Arrow's truncation toward
+/// zero. A rewritten expression in a projection keeps its original name.
 pub(super) fn round_int_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
     let round_dec = Arc::new(ScalarUDF::from(PgRoundDecimal::new()));
     let rint = Arc::new(ScalarUDF::from(PgRint::new()));
@@ -708,11 +786,13 @@ pub(super) fn round_int_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
     .data()
 }
 
-/// Ensures unconstrained `numeric` columns (stored as exact `Utf8` text) are
-/// only used where text semantics match Postgres exactly: pass-through
-/// projection, `IS [NOT] NULL`, `count(col)`, and `count(DISTINCT col)` (via
-/// `pg_numeric_key`). Any comparison, sort, group, join key, distinct, union,
-/// or arithmetic on them is refused.
+/// Allows an unconstrained `numeric` column (carried as its exact `Utf8`
+/// text) only where text gives the same answer as Postgres: as it is in a
+/// projection, in `IS [NOT] NULL` (in a projection, a filter, or an
+/// aggregate's FILTER), in `count(col)`, and in `count(DISTINCT col)`, which
+/// is rewritten to count `pg_numeric_key(col)`. Any other use, such as a
+/// comparison, sort, group, join key, DISTINCT, UNION, arithmetic, or
+/// another aggregate, is refused.
 pub(super) fn guard_unconstrained_numeric(plan: LogicalPlan) -> Result<LogicalPlan> {
     let key_udf = Arc::new(ScalarUDF::from(PgNumericKey::new()));
     plan.transform_up_with_subqueries(|plan| {
@@ -798,10 +878,16 @@ pub(super) fn guard_unconstrained_numeric(plan: LogicalPlan) -> Result<LogicalPl
     .data()
 }
 
+/// The refusal of an unconstrained `numeric` column in an expression.
 fn refuse_unconstrained_numeric<T>() -> Result<T> {
     plan_err!("unconstrained numeric column can't be used in this expression")
 }
 
+/// For an aggregate that uses an unconstrained `numeric` column: refuses it
+/// unless it is `count(col)` with no ORDER BY and a FILTER that uses the
+/// column only in `IS [NOT] NULL`; returns `count(DISTINCT
+/// pg_numeric_key(col))`, under the original name, for `count(DISTINCT
+/// col)`; and `None` (keep it) for `count(col)`.
 fn rewrite_numeric_count(
     expr: &Expr,
     is_num: &impl Fn(&Expr) -> bool,
@@ -845,6 +931,8 @@ fn rewrite_numeric_count(
     Ok(Some(out))
 }
 
+/// Whether `expr` uses unconstrained `numeric` columns only in
+/// `IS [NOT] NULL` of the column itself, combined with NOT, AND and OR.
 fn is_numeric_null_pred(
     expr: &Expr,
     is_num: &impl Fn(&Expr) -> bool,
@@ -864,9 +952,14 @@ fn is_numeric_null_pred(
     }
 }
 
-/// Refuses numeric division (DataFusion truncates scale instead of following
-/// Postgres's division scale rules) and arithmetic mixing floating-point with
-/// decimal/numeric operands (where DataFusion's coercion differs from Postgres).
+/// Refuses expressions whose `numeric` result DataFusion computes
+/// differently from Postgres: division with a `numeric` operand (DataFusion
+/// doesn't follow Postgres's rules for the scale of a quotient); `+`, `-`,
+/// `*`, `/` or `%` with one float and one `numeric` operand (DataFusion
+/// coerces them differently); `round` or `trunc` of a `numeric` with a
+/// scale that isn't a constant; `power`, `pow`, `sqrt`, `exp`, `ln`, `log`,
+/// `log10` or `log2` with a `numeric` argument; and `COALESCE` or `CASE`
+/// whose results mix `numeric` scales (`has_mixed_decimal_scales`).
 pub(super) fn guard_numeric_arithmetic(plan: LogicalPlan) -> Result<LogicalPlan> {
     let is_dec = |t: &DataType| matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..));
     let is_flt = |t: &DataType| matches!(t, DataType::Float32 | DataType::Float64);
@@ -950,6 +1043,8 @@ pub(super) fn guard_numeric_arithmetic(plan: LogicalPlan) -> Result<LogicalPlan>
     .data()
 }
 
+/// Whether the decimals among `exprs` have different scales, or a decimal
+/// is mixed with a value of another type (NULL and untyped values aside).
 fn has_mixed_decimal_scales(exprs: &[Expr], schema: &DFSchema) -> bool {
     let mut seen_dec_scale: Option<i8> = None;
     let mut has_non_dec = false;
@@ -971,6 +1066,7 @@ fn has_mixed_decimal_scales(exprs: &[Expr], schema: &DFSchema) -> bool {
     seen_dec_scale.is_some() && has_non_dec
 }
 
+/// Whether `expr` is a literal, possibly negated, aliased or cast.
 fn is_const_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(..) => true,
@@ -981,10 +1077,15 @@ fn is_const_expr(expr: &Expr) -> bool {
     }
 }
 
-/// Refuses interval comparisons/ordering/text-casts/outputs (Arrow compares
-/// intervals field-by-field and formats them differently from Postgres) and
-/// numeric scale mismatches (`trunc`/`round`/`ceil`/`floor` on scaled numeric,
-/// `least`/`greatest` mixing scales, and `stddev`/`variance` on int or numeric).
+/// Refuses intervals where Arrow's answer differs from Postgres's (Arrow
+/// compares intervals field by field and writes them differently): an
+/// interval column in the answer, and an interval compared, sorted, made
+/// DISTINCT, grouped, joined on, cast to text, passed to `min` or `max`, or
+/// in a window's PARTITION BY or ORDER BY. Also refuses `numeric` results
+/// of another scale than Postgres's: `trunc`, `round`, `ceil`, `ceiling` or
+/// `floor` of a `numeric` with a positive scale, `least` or `greatest`
+/// mixing `numeric` scales, and `stddev` or `variance` (in any form, also
+/// as a window function) of an integer or a `numeric`.
 pub(super) fn guard_intervals_and_numeric_scale(plan: LogicalPlan) -> Result<LogicalPlan> {
     use datafusion::logical_expr::WindowFunctionDefinition;
 

@@ -1,3 +1,8 @@
+//! Scalar functions that the plan rewrites in `rewrite` call so that
+//! DataFusion computes as Postgres does: rounding when a decimal or float
+//! is cast to an integer, and a canonical form of unconstrained `numeric`
+//! text for `count(DISTINCT ...)`.
+
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -11,7 +16,9 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 
-/// Rounds `Decimal128`/`Decimal256` half-away-from-zero to scale 0.
+/// `pg_round_decimal`: rounds a `Decimal128` or `Decimal256` with a
+/// positive scale to scale 0, half away from zero, as Postgres rounds a
+/// numeric cast to an integer. Any other argument is returned unchanged.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct PgRoundDecimal {
     signature: Signature,
@@ -98,8 +105,8 @@ impl ScalarUDFImpl for PgRoundDecimal {
     }
 }
 
-/// Rounds `Float32`/`Float64` half-to-even (`rint`), matching PostgreSQL's
-/// float-to-integer cast semantics.
+/// `pg_rint`: rounds a `Float32` or `Float64` half to even (`rint`), as
+/// Postgres rounds a float cast to an integer.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(in crate::scatter) struct PgRint {
     signature: Signature,
@@ -144,16 +151,18 @@ impl ScalarUDFImpl for PgRint {
     }
 }
 
-/// Metadata key marking an unconstrained Postgres `numeric` column carried as
-/// exact text (`Utf8`).
+/// Metadata key marking an unconstrained Postgres `numeric` column, which
+/// is carried as its exact text (`Utf8`).
 pub(super) const UNCONSTRAINED_NUMERIC: &str = "pgcat.numeric";
 
 pub(super) fn is_unconstrained_numeric(field: &Field) -> bool {
     field.metadata().contains_key(UNCONSTRAINED_NUMERIC)
 }
 
-/// Canonical decimal string for Postgres `numeric` text equality: strips
-/// leading/trailing zeros and normalizes `-0` to `0`, preserving specials.
+/// The canonical text of a `numeric`, so that values Postgres finds equal
+/// have equal text: drops a leading `+`, the leading zeros of the integer
+/// part and the trailing zeros of the fraction, and writes any zero as `0`.
+/// `NaN`, `Infinity` and `-Infinity` are kept as they are.
 pub(super) fn canonical_numeric(text: &str) -> String {
     let text = text.trim();
     if matches!(text, "NaN" | "Infinity" | "-Infinity") {
@@ -178,7 +187,9 @@ pub(super) fn canonical_numeric(text: &str) -> String {
     }
 }
 
-/// Canonicalizes unconstrained `numeric` text for exact `count(DISTINCT ...)`.
+/// `pg_numeric_key`: the canonical text (`canonical_numeric`) of
+/// unconstrained `numeric` text, so that `count(DISTINCT ...)` counts
+/// values that Postgres finds equal once.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct PgNumericKey {
     signature: Signature,

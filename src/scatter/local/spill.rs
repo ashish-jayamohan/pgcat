@@ -1,3 +1,8 @@
+//! Spilling shard rows to disk when a statement's memory limit is reached:
+//! writing a read's buffered batches to temporary files, scanning them back,
+//! and the physical optimizer rule that makes equijoins sort-merge joins,
+//! which can spill, once spilling has started.
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem;
@@ -24,7 +29,8 @@ use futures::StreamExt;
 
 use super::Read;
 
-/// Writes every buffered batch of `reads` into temporary spill files.
+/// Writes the batches that each of `reads` holds in memory to a temporary
+/// file of that read, and empties its in-memory batches.
 pub(super) fn spill_buffered(
     env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     reads: &mut BTreeMap<String, Read>,
@@ -46,8 +52,10 @@ pub(super) fn spill_buffered(
     Ok(())
 }
 
-/// Rewrites equijoins from `HashJoinExec` to `SortMergeJoinExec` when enabled
-/// so they can spill to disk under single-partition execution.
+/// When its flag is set, replaces each `HashJoinExec` with a
+/// `SortMergeJoinExec`, which can spill to disk with a single partition. A
+/// hash join that is null-aware or has a projection, or that a sort-merge
+/// join can't express, is kept.
 #[derive(Debug)]
 pub(super) struct SpillableJoin(pub(super) Arc<AtomicBool>);
 

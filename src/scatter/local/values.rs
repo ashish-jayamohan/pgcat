@@ -1,3 +1,7 @@
+//! Conversions between Postgres and Arrow values: the Arrow type a column
+//! of a Postgres type is read as, the digits of a `numeric`'s text, and the
+//! answer's values written as Postgres writes them, in text or binary.
+
 use bytes::Bytes;
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
@@ -16,9 +20,9 @@ use crate::codec::{
 };
 use crate::scatter::zone::zoned_text;
 
-/// How many digits a numeric in text has, and how many of them follow its
-/// point: 4 and 2 for `12.50`, as for `1250e-2`. `None` if they are more
-/// than DataFusion keeps.
+/// The precision and scale of a numeric written as text: (4, 2) for
+/// `12.50`, and also for `1250e-2`. `None` if the precision is over 38, the
+/// most a `Decimal128` holds.
 pub(super) fn digits(numeric: &str) -> Option<(u8, i8)> {
     let (digits, exponent) = match numeric.split_once(['e', 'E']) {
         Some((digits, exponent)) => (digits, exponent.parse::<i64>().ok()?),
@@ -32,8 +36,9 @@ pub(super) fn digits(numeric: &str) -> Option<(u8, i8)> {
     Some((precision as u8, scale as i8))
 }
 
-/// The type DataFusion reads a column of a Postgres type as, from its
-/// values in text. `Null` for a type it doesn't read.
+/// The Arrow type that text values of a column of Postgres type `type_oid`
+/// (with `modifier`) are cast to. `Null` for a type that isn't supported,
+/// and for an unconstrained `numeric`.
 pub(super) fn column_type(type_oid: i32, modifier: i32, zone: &str) -> DataType {
     match type_oid {
         BOOL_OID => DataType::Boolean,
@@ -47,12 +52,15 @@ pub(super) fn column_type(type_oid: i32, modifier: i32, zone: &str) -> DataType 
         TIMESTAMP_OID => DataType::Timestamp(TimeUnit::Microsecond, None),
         TIMESTAMPTZ_OID => DataType::Timestamp(TimeUnit::Microsecond, Some(zone.into())),
         TIME_OID => DataType::Time64(TimeUnit::Microsecond),
-        // The modifier of numeric(precision, scale) is both, and 4.
+        // The type modifier of numeric(precision, scale) is
+        // `(precision << 16 | scale) + 4`.
         NUMERIC_OID => {
             let (precision, scale) = ((modifier - 4) >> 16, (modifier - 4) & 0xffff);
             match modifier >= 4 && precision <= 38 && scale <= precision {
                 true => DataType::Decimal128(precision as u8, scale as i8),
-                // A numeric without them has any number of digits.
+                // A numeric without precision and scale has any number of
+                // digits; so is one with a precision over 38 or a scale over
+                // its precision, which a Decimal128 can't hold.
                 false => DataType::Null,
             }
         }
@@ -60,7 +68,7 @@ pub(super) fn column_type(type_oid: i32, modifier: i32, zone: &str) -> DataType 
     }
 }
 
-/// A column of the answer, as Postgres writes its values.
+/// A column of the answer as text, written as Postgres writes it.
 fn text(column: &ArrayRef) -> Result<StringArray> {
     Ok(match column.data_type() {
         DataType::Boolean => {
@@ -77,7 +85,8 @@ fn text(column: &ArrayRef) -> Result<StringArray> {
             let values = column.as_primitive::<Float64Type>().iter();
             values.map(|value| value.map(float_text)).collect()
         }
-        // An instant is written as its time in its zone, and that zone's offset.
+        // A timestamptz is written as its local time in the column's zone,
+        // followed by that zone's offset.
         DataType::Timestamp(_, zone) => {
             let micros = DataType::Timestamp(TimeUnit::Microsecond, zone.clone());
             let micros = cast(column, &micros)?;
@@ -100,8 +109,8 @@ fn text(column: &ArrayRef) -> Result<StringArray> {
     })
 }
 
-/// The values of a column of the answer, of a Postgres type, in a format:
-/// 0 text, 1 binary.
+/// The values of a column of the answer of Postgres type `type_oid`, in
+/// `format`: 0 for text, 1 for binary.
 pub(super) fn written(column: &ArrayRef, type_oid: i32, format: i16) -> Result<Vec<Option<Bytes>>> {
     let bytes = |value: &[u8]| Bytes::copy_from_slice(value);
     Ok(match (format, column.data_type()) {
@@ -135,8 +144,9 @@ pub(super) fn written(column: &ArrayRef, type_oid: i32, format: i16) -> Result<V
     })
 }
 
-/// The time that is so many microseconds after 1970: its fraction of a
-/// second ends at its last digit that isn't zero.
+/// The date and time `micros` microseconds after 1970-01-01, with the
+/// fraction of a second cut after its last nonzero digit (and left out if
+/// it is zero).
 fn timestamp_text(micros: i64) -> Option<String> {
     let time = chrono::DateTime::from_timestamp_micros(micros)?;
     let text = time.format("%Y-%m-%d %H:%M:%S%.6f").to_string();

@@ -1,7 +1,22 @@
-//! The answer to a statement that takes the rows of every shard together: a
-//! join, a GROUP BY, an ORDER BY, a window. DataFusion plans it, the shards
-//! are asked for the rows of their tables that the plan reads, and
-//! DataFusion runs the plan on them, in pgcat.
+//! Runs a statement that needs the rows of every shard at once (a join, a
+//! GROUP BY, an ORDER BY, a window function) inside pgcat with DataFusion.
+//!
+//! DataFusion plans the statement, each shard is asked for the rows of its
+//! tables that the plan reads, and DataFusion then runs the plan on those
+//! rows. `Local` drives this exchange with the shards; the submodules hold
+//! the parts it uses:
+//!
+//! - `engine`: the runtime and threads DataFusion plans and runs on, and the
+//!   limit on how many statements run at once.
+//! - `remote`: the table provider that turns a scan of a shard table into a
+//!   query the shards are asked.
+//! - `spill`: writing buffered shard rows to temporary files and the
+//!   optimizer rule that switches joins to ones that can spill.
+//! - `rewrite`: changes made to a statement or plan so that DataFusion
+//!   answers as Postgres would, and the refusals of what it can't.
+//! - `functions`: the scalar functions those rewrites call.
+//! - `values`: converting between Postgres types and Arrow types and
+//!   writing answer values in the client's format.
 
 mod engine;
 mod functions;
@@ -72,100 +87,113 @@ const TIMESTAMP_OID: i32 = 1114;
 const TIMESTAMPTZ_OID: i32 = 1184;
 const TIME_OID: i32 = 1083;
 
-/// What Postgres counts from 2000 in binary, and DataFusion from 1970: the
-/// days of a date, and the microseconds of a time.
+/// The offset between the Postgres epoch (2000-01-01), which binary dates
+/// and timestamps count from, and the Unix epoch (1970-01-01), which
+/// DataFusion counts from: in days for a date, in microseconds for a
+/// timestamp.
 const DAYS_TO_2000: i32 = 10_957;
 const MICROS_TO_2000: i64 = DAYS_TO_2000 as i64 * 86_400_000_000;
 
-/// The catalog of DataFusion that the shards' tables are in.
+/// The DataFusion catalog that the shards' tables are registered in.
 const CATALOG: &str = "pgcat";
-/// Its schema for the tables a statement names without one. No schema of
-/// Postgres has this name, so no table named with its schema is in it.
+/// The schema in `CATALOG` for tables that a statement names without a
+/// schema. No Postgres schema has the empty name, so a table named with a
+/// schema is never registered here.
 const NO_SCHEMA: &str = "";
-/// How many rows of a shard's reply are a batch of DataFusion's at most.
+/// The most rows of a shard's reply that go into one Arrow batch.
 const BATCH: usize = 8192;
-/// How much stack DataFusion's expression planner, optimizer and SQL parser
-/// keep in a debug build before they go on on a new one, and how large the
-/// new one is. The 128 KiB they keep by default are too little there: what
-/// they call between two checks takes more in a debug build, and a nested
-/// query ran off the end of a client's stack.
+/// In a debug build, how much stack DataFusion's SQL parser, planner and
+/// optimizer must have left before they continue on a newly allocated stack
+/// (`DEBUG_STACK_KEPT`), and how large that new stack is (`DEBUG_STACK_NEW`).
+/// The default minimum of 128 KiB is too small in a debug build, where each
+/// recursion step between two checks uses more stack, and a deeply nested
+/// query can overflow the stack.
 const DEBUG_STACK_KEPT: usize = 1 << 20;
 const DEBUG_STACK_NEW: usize = 4 << 20;
 
 /// A statement that DataFusion answers in pgcat.
 pub struct Local {
     sql: String,
-    /// Says which of its tables are sharded.
+    /// Says which tables are sharded.
     schema: Arc<Schema>,
     shards: usize,
     context: SessionContext,
-    /// The session's TimeZone, as Arrow reads it. `None` if it can't.
+    /// The session's TimeZone in the form Arrow accepts, or `None` if Arrow
+    /// can't read it.
     zone: Option<String>,
-    /// Its tables whose columns a shard is still to say. `None` until one
-    /// is asked.
+    /// The statement's tables whose columns a shard has not described yet.
+    /// `None` until a shard has been asked for them.
     tables: Option<VecDeque<TableReference>>,
-    /// What DataFusion makes of it, once it knows the tables' columns.
+    /// The optimized logical plan, made once the columns of every table are
+    /// known.
     plan: Option<LogicalPlan>,
     reads: Reads,
-    /// The reads the shards were asked for and didn't reply to yet, in the
-    /// order they reply.
+    /// The queries of the reads that the shards were sent and haven't
+    /// finished replying to, in the order the replies arrive.
     asked: VecDeque<String>,
-    /// The rows of the reply being read, since the last batch: how many,
-    /// how many bytes of text they took, and their values column by column.
+    /// The rows of the current reply since the last batch was made: their
+    /// count, the bytes of their messages, and their text values column by
+    /// column.
     rows: usize,
     buffered: usize,
     values: Vec<StringBuilder>,
-    /// The memory the shards' rows take, out of what DataFusion may use,
-    /// and how much of it the rows in batches do.
+    /// The reservation for the memory that shard rows take, out of the pool
+    /// DataFusion uses; the memory and disk limits; and `kept`, the bytes of
+    /// batches currently held in memory rather than spilled.
     memory: MemoryReservation,
     memory_limit: usize,
     disk_limit: u64,
     kept: usize,
-    /// When set, `SpillableJoin` rewrites equijoins from `HashJoinExec` to
-    /// `SortMergeJoinExec`. Left off while inputs fit in memory so fast
-    /// in-memory hash joins pay no sort overhead.
+    /// When set, `SpillableJoin` replaces each `HashJoinExec` equijoin with
+    /// a `SortMergeJoinExec`, which can spill. It stays unset while the
+    /// inputs fit in memory, so that hash joins don't pay for sorting.
     spill_joins: Arc<AtomicBool>,
-    /// Whether any result batch has already been returned to the client.
+    /// Whether any rows of the answer have been returned to the client.
     sent_rows: bool,
-    /// Its answer, once every read has its rows.
+    /// The running answer, started once every read has its rows.
     answer: Option<Answer>,
-    /// What the client gets ahead of the answer's next rows.
+    /// Messages to send to the client ahead of the next rows of the answer
+    /// (the RowDescription).
     description: BytesMut,
-    /// Why it has no answer, until the client is told.
+    /// Why the statement failed, kept until the client is told.
     failure: Option<String>,
-    /// How a client binds it, if it's a prepared statement.
+    /// The client's Bind, if it is a prepared statement.
     bound: Option<Bound>,
-    /// The columns of its answer, as a shard describes the statement:
-    /// Postgres says what DataFusion's answer has to be read as.
+    /// The columns of the answer as a shard describes the statement. The
+    /// types Postgres gives here are the ones DataFusion's answer is
+    /// converted to.
     columns: Vec<FieldDescription>,
-    /// The slots of the statements running at once, and the one it holds
-    /// from the first time it asks the shards until it's dropped.
+    /// The shared slots that limit how many statements run at once, and the
+    /// slot this statement holds from its first query to the shards until it
+    /// is dropped.
     slots: Arc<Slots>,
     slot: Option<Slot>,
 }
 
-/// A prepared statement as a client binds it, and as a shard describes it.
+/// A prepared statement: the client's Bind and the shard's description.
 struct Bound {
-    /// The values of its parameters, and the formats of its answer's.
+    /// The parameter values, and the formats the result columns are wanted
+    /// in.
     params: BindParams,
-    /// The types of its parameters.
+    /// The parameter type OIDs, from the shard's ParameterDescription.
     types: Vec<i32>,
-    /// The most rows of its answer that the client fetches, if not all.
+    /// The most rows the client's Execute fetches, or `None` for all.
     fetch: Option<usize>,
 }
 
-/// The reads of the shards' tables that a plan makes, each by the query a
-/// shard is asked for its rows with.
+/// The reads of shard tables that a plan makes, keyed by the query each
+/// shard is sent for its rows.
 type Reads = Arc<Mutex<BTreeMap<String, Read>>>;
 
-/// Some rows of some columns of a table.
+/// One read: the rows of some columns of a table, as one query asks for
+/// them.
 struct Read {
-    /// Whether each shard has rows of its own for it.
+    /// Whether the table is sharded, so each shard has rows of its own.
     sharded: bool,
     columns: SchemaRef,
-    /// Whether the shards were asked for it.
+    /// Whether the shards have been sent its query.
     asked: bool,
-    /// The rows they replied with so far, while kept in memory.
+    /// The rows replied so far that are held in memory.
     rows: Vec<RecordBatch>,
     /// Temporary files written once the buffered rows outgrow memory.
     spilled: Vec<Arc<dyn SpillFile>>,
@@ -184,9 +212,10 @@ impl fmt::Debug for Read {
 }
 
 impl Local {
-    /// A `sql` statement for the tables of `schema` on this many `shards`.
-    /// It keeps at most `memory` bytes in RAM, spilling to up to `disk` bytes
-    /// of temporary files when `disk > 0`, and fails if it needs more.
+    /// Prepares `sql` for the tables of `schema` on `shards` shards. It uses
+    /// at most `memory` bytes of memory; when `disk > 0` it spills to at most
+    /// `disk` bytes of temporary files; it fails if it needs more. `None` if
+    /// the DataFusion runtime can't be built.
     pub fn new(
         sql: &str,
         schema: Arc<Schema>,
@@ -201,9 +230,10 @@ impl Local {
         let spilling = disk > 0;
         let mut config = SessionConfig::new()
             .with_default_catalog_and_schema(CATALOG, NO_SCHEMA)
-            // One partition at a time: avoids inter-partition memory races when spilling.
+            // One partition, so that partitions don't compete for memory while
+            // spilling.
             .with_target_partitions(1)
-            // As in Postgres, 1.5 is a numeric.
+            // As in Postgres, a literal such as 1.5 is a numeric, not a float.
             .set_bool("datafusion.sql_parser.parse_float_as_decimal", true);
         config = if spilling {
             let merge_reserve = if memory >= 131_072 {
@@ -236,9 +266,10 @@ impl Local {
             .ok()?;
         let spill_joins = Arc::new(AtomicBool::new(false));
         let context = if spilling {
-            // Rewrite equijoins to SortMergeJoin before EnforceSorting when
-            // `spill_joins` is set, so joins spill under target_partitions = 1
-            // while in-memory joins keep HashJoinExec.
+            // `SpillableJoin` runs before the default rules (and so before
+            // EnforceSorting). Once `spill_joins` is set it makes equijoins
+            // SortMergeJoins, which can spill with a single partition; until
+            // then joins stay HashJoins.
             let mut rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> =
                 vec![Arc::new(SpillableJoin(Arc::clone(&spill_joins)))];
             rules.extend(PhysicalOptimizer::new().rules);
@@ -284,7 +315,7 @@ impl Local {
         })
     }
 
-    /// The statement in a session of this TimeZone: UTC if none is said.
+    /// Sets the session's TimeZone, or UTC if `time_zone` is `None`.
     pub fn in_zone(mut self, time_zone: Option<&str>) -> Local {
         self.zone = time_zone.map_or(Some("UTC".into()), arrow_zone);
         let zone = self.zone.as_ref().and_then(|zone| zone.parse().ok());
@@ -293,10 +324,10 @@ impl Local {
         self
     }
 
-    /// The statement as a prepared one, bound with `params`, of whose
-    /// answer the client's Execute fetches `rows` at most: all, if none. A
-    /// client has the description of its rows from the shard that
-    /// describes it, not from this.
+    /// Makes it a prepared statement bound with `params`, whose Execute
+    /// fetches at most `rows` rows (all of them if `rows` isn't positive).
+    /// The client gets the RowDescription from the shard that describes the
+    /// statement, so none is sent from here.
     pub fn bind(mut self, params: BindParams, rows: i32) -> Local {
         self.bound = Some(Bound {
             params,
@@ -306,24 +337,25 @@ impl Local {
         self
     }
 
-    /// The session's zone, as Arrow reads it. A statement fails before any
-    /// is read in a zone it can't.
+    /// The session's TimeZone in the form Arrow accepts. If Arrow can't read
+    /// it, the statement fails when it is planned, before any rows are read.
     fn zone(&self) -> &str {
         self.zone.as_deref().unwrap_or("UTC")
     }
 
-    /// Whether it's a prepared statement that a client bound.
+    /// Whether it is a prepared statement that a client bound.
     pub fn bound(&self) -> bool {
         self.bound.is_some()
     }
 
-    /// The queries to send next, each to its shard, having read the replies
-    /// to those before. None once it has its answer, or can't have one:
-    /// `rows` returns either.
+    /// The queries to send next, each with the shard to send it to, once
+    /// the replies to the previous ones have been read. Empty when the
+    /// answer is ready or the statement has failed; `rows` then returns the
+    /// answer or the failure.
     pub async fn ask(&mut self) -> Vec<(usize, String)> {
-        // A statement that can't have a slot fails before any shard is asked
-        // for its rows, rather than wait for one with the client's
-        // connection to the shards held.
+        // A statement that can't get a slot fails before any shard is asked
+        // for rows, rather than wait for a slot while holding the client's
+        // connections to the shards.
         if self.slot.is_none() && self.failure.is_none() {
             match self
                 .slots
@@ -350,7 +382,7 @@ impl Local {
         let state = self.context.state();
         let any_shard = rand::random_range(0..self.shards);
 
-        // First, a shard says the columns of the statement's tables.
+        // First, one shard is asked for the columns of the statement's tables.
         if self.tables.is_none() {
             let statement = state.sql_to_statement(&self.sql, &Dialect::PostgreSQL)?;
             let tables = state.resolve_table_references(&statement)?;
@@ -362,17 +394,18 @@ impl Local {
             return Ok(vec![(any_shard, columns)]);
         }
 
-        // Then it's planned, once. Planned again, it could read other rows,
-        // as `now()` is a later time, and the shards be asked without end.
+        // Then the statement is planned, once. Planning it again could
+        // produce different reads (for example `now()` would be a later
+        // time), and the shards would be asked again without end.
         let plan = match &self.plan {
             Some(plan) => plan,
             None => {
                 if self.zone.is_none() {
                     return plan_err!("pgcat doesn't read the session's TimeZone");
                 }
-                // Planning takes time and CPU for a large statement, so it
-                // runs on the engine's runtime and not on the one that serves
-                // every client's socket.
+                // Planning a large statement takes time and CPU, so it runs
+                // on the engine's runtime, not on the one that serves every
+                // client's socket.
                 let (sql, state) = (self.sql.clone(), state.clone());
                 let params = self.params()?;
                 let fetch = self.bound.as_ref().and_then(|bound| bound.fetch);
@@ -385,7 +418,8 @@ impl Local {
                     rewrite_outer_using(&mut statement)?;
                     refuse_outer_using(&statement)?;
                     let plan = match state.statement_to_plan(statement.clone()).await {
-                        // Two columns of one name, which only DataFusion minds.
+                        // DataFusion refuses two expressions with the same name,
+                        // which Postgres allows: plan again with them named apart.
                         Err(error) if error.to_string().contains("unique expression names") => {
                             state
                                 .statement_to_plan(checked::named_apart(statement))
@@ -419,12 +453,12 @@ impl Local {
                 self.plan.insert(planned)
             }
         };
-        // Before DataFusion runs, spill any leftover in-memory batches once
-        // spilling has started so operators get the full memory budget, and
-        // switch equijoins to SortMergeJoin so they can spill too.
-        // Spilling writes files, so it runs on a thread that may block.
-        // The check is quick, and only writing the files needs a thread
-        // that may block: nothing spills while this statement plans.
+        // When no reply is outstanding, spilling is enabled, and some read
+        // has already spilled, the batches still in memory are spilled too,
+        // so that DataFusion's operators get the whole memory budget, and
+        // equijoins are switched to SortMergeJoin so they can spill as well.
+        // Checking is quick and done here; only writing the files runs on a
+        // thread that may block.
         let spilling = || {
             self.reads
                 .lock()
@@ -438,13 +472,15 @@ impl Local {
             self.memory.try_resize(0)?;
             self.spill_joins.store(true, Ordering::Relaxed);
         }
-        // Planning how it runs finds the reads it makes (`Remote::scan`).
+        // Making the physical plan calls `Remote::scan`, which records the
+        // reads the plan makes.
         let plan = physical_plan(plan.clone(), state).await?;
 
         let mut asked = vec![];
         for (sql, read) in self.reads.lock().iter_mut() {
             if !mem::replace(&mut read.asked, true) {
-                // A table that isn't sharded is the same on any shard.
+                // A table that isn't sharded is the same on every shard, so
+                // only one shard is asked.
                 let shards = match read.sharded {
                     true => 0..self.shards,
                     false => any_shard..any_shard + 1,
@@ -453,9 +489,11 @@ impl Local {
             }
         }
         self.asked.extend(asked.iter().map(|(_, sql)| sql.clone()));
-        // With the rows of every read, the plan is the answer's.
+        // When there is nothing left to ask, every read has its rows and the
+        // answer starts running.
         if asked.is_empty() {
-            // A client that bound it has its description from the shard.
+            // A client that bound the statement has its RowDescription from
+            // the shard.
             if self.bound.is_none() {
                 let fields = self.columns.clone();
                 self.description = BytesMut::from(&RowDescription { fields });
@@ -466,15 +504,15 @@ impl Local {
         Ok(asked)
     }
 
-    /// Reads a message of a shard's reply to the query it was sent. `Err`
-    /// is why the statement fails.
+    /// Reads one message of a shard's reply. `Err` is the reason the
+    /// statement fails, as the client is told.
     pub fn read(&mut self, message: &[u8]) -> std::result::Result<(), String> {
         self.take(message).map_err(failure)
     }
 
     fn take(&mut self, message: &[u8]) -> Result<()> {
         match *message.first().ok_or_else(|| unreadable(()))? {
-            // A shard describes the prepared statement.
+            // ParameterDescription of the prepared statement.
             b't' => {
                 if let Some(bound) = &mut self.bound {
                     let types = message.get(7..).unwrap_or_default().chunks_exact(4);
@@ -485,12 +523,14 @@ impl Local {
             }
             b'T' => {
                 let columns = RowDescription::try_from(message).map_err(unreadable)?;
-                // Before its tables are asked for, the columns are its own.
+                // A RowDescription that comes before the tables are asked for
+                // describes the statement's own answer.
                 let Some(tables) = &mut self.tables else {
                     self.columns = columns.fields;
                     return Ok(());
                 };
-                // The rows of a read have the columns that were asked for.
+                // Otherwise it describes the next table whose columns were
+                // asked for.
                 let Some(table) = tables.pop_front() else {
                     return Ok(());
                 };
@@ -510,8 +550,8 @@ impl Local {
                 let columns: Vec<_> = columns.fields.iter().map(column).collect();
                 let schema = table.schema().unwrap_or_default();
                 // A table named without its schema may be sharded in one
-                // schema and not in another: pgcat can't tell which shards
-                // to read it on.
+                // schema and not in another; pgcat can't then tell which
+                // shards to read it on.
                 let Some(sharded) = self.schema.is_sharded(schema, table.table()) else {
                     return plan_err!(
                         "table {} is sharded in one schema and not in another: name its schema",
@@ -562,8 +602,8 @@ impl Local {
         Ok(())
     }
 
-    /// The rows read since the last batch become one, of the read the
-    /// shard replies to.
+    /// Turns the rows read since the last batch into one batch of the read
+    /// that the current reply is for.
     fn batch(&mut self) -> Result<()> {
         let rows = mem::take(&mut self.rows);
         let values = mem::take(&mut self.values);
@@ -576,8 +616,9 @@ impl Local {
             return Ok(());
         };
 
-        // The arrays the text becomes take memory before the text's is given
-        // back: as much as the text, or a fixed width a row.
+        // The arrays made from the text take memory before the text's memory
+        // is given back: the column type's fixed width per row, or, for a
+        // type without one, as much as the text.
         let converted =
             values
                 .iter()
@@ -590,7 +631,8 @@ impl Local {
                 );
         self.memory.try_grow(converted.sum())?;
 
-        // A value that isn't of its column's type fails the statement.
+        // A value that can't be cast to its column's type fails the
+        // statement.
         let strict = CastOptions {
             safe: false,
             ..Default::default()
@@ -606,23 +648,25 @@ impl Local {
                 cast_with_options(&text, column.data_type(), &strict)
             });
         let columns = columns.collect::<Result<Vec<_>, _>>()?;
-        // Rows with no columns are still as many rows.
+        // The row count is set explicitly, so rows with no columns still
+        // count.
         let rows = RecordBatchOptions::new().with_row_count(Some(rows));
         let batch = RecordBatch::try_new_with_options(columns_schema, columns, &rows)?;
         let size = batch.get_array_memory_size();
 
-        // Keep at most a quarter of the memory budget in buffered shard rows
-        // when spilling is enabled, leaving the rest for DataFusion operators.
+        // When spilling is enabled, at most a quarter of the memory limit is
+        // kept in buffered shard rows, leaving the rest to DataFusion's
+        // operators.
         if self.disk_limit > 0 && self.kept + size > self.memory_limit / 4 {
             reads.get_mut(sql).unwrap().rows.push(batch);
-            // A shard's reply is read synchronously, so the files are
-            // written here, but not on a thread that other clients wait for.
+            // A shard's reply is read synchronously, so the files are written
+            // here, through `blocking` so other clients' tasks aren't held up.
             let env = self.context.runtime_env();
             blocking(|| spill_buffered(env, &mut reads))?;
             self.kept = 0;
             self.memory.try_resize(0)?;
         } else {
-            // They take the memory of their batch now, not of a shard's reply.
+            // The reservation now counts the batches, not the reply messages.
             self.kept += size;
             self.memory.try_resize(self.kept)?;
             reads.get_mut(sql).unwrap().rows.push(batch);
@@ -630,8 +674,9 @@ impl Local {
         Ok(())
     }
 
-    /// The next rows of the answer, after their description, and how many
-    /// they are. `None` after the last. `Err` is why there are no more.
+    /// The next rows of the answer as DataRow messages, preceded by any
+    /// pending description, and how many rows they are. `None` after the
+    /// last. `Err` is the reason the statement fails, as the client is told.
     pub async fn rows(&mut self) -> std::result::Result<Option<(BytesMut, u64)>, String> {
         if let Some(failure) = self.failure.take() {
             return Err(failure);
@@ -656,9 +701,11 @@ impl Local {
                     && matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
                     && !self.spill_joins.swap(true, Ordering::Relaxed) =>
             {
-                // The first batch failed with OOM before any row went to the
-                // client: drop the hash-join plan, spill buffered shard rows,
-                // and retry once with SortMergeJoin enabled.
+                // The answer ran out of memory (not disk) before any row
+                // went to the client, spilling is enabled, and joins weren't
+                // switched to SortMergeJoin yet: drop the running plan, spill
+                // the buffered shard rows, and run it again once with
+                // SortMergeJoin.
                 let Some(batch) = self.retry_spilling().await.map_err(failure)? else {
                     self.answer = None;
                     return Ok(Some((reply, 0)));
@@ -680,7 +727,8 @@ impl Local {
     }
 
     async fn retry_spilling(&mut self) -> Result<Option<RecordBatch>> {
-        // The failed answer gives back its memory once its task has ended.
+        // The failed answer's memory is given back once its task has ended,
+        // so it is waited for.
         if let Some(answer) = self.answer.take() {
             answer.stop().await;
         }
@@ -698,8 +746,9 @@ impl Local {
         Ok(batch)
     }
 
-    /// The values of a prepared statement's parameters, each of the type a
-    /// shard says it's of. None for a statement that isn't one.
+    /// The values of a prepared statement's parameters, each of the type
+    /// the shard's ParameterDescription gives. Empty for a statement that
+    /// isn't prepared.
     fn params(&self) -> Result<Vec<ScalarValue>> {
         let Some(bound) = &self.bound else {
             return Ok(vec![]);
@@ -718,7 +767,8 @@ impl Local {
             };
             let format = bound.params.format(index);
             let value = match (type_oid, format) {
-                // In binary, a date is its days, and a time its microseconds.
+                // In binary, a date is days and a timestamp microseconds since
+                // 2000-01-01.
                 (DATE_OID, 1) => {
                     let days = value.try_into().ok().map(i32::from_be_bytes);
                     let days = days.and_then(|days| days.checked_add(DAYS_TO_2000));
@@ -735,7 +785,8 @@ impl Local {
                 }
             };
             match (&value, of) {
-                // A numeric with any number of digits has those of its text.
+                // An unconstrained numeric takes the precision and scale of
+                // its text.
                 (ScalarValue::Utf8(Some(text)), DataType::Null) => {
                     let (precision, scale) = digits(text.trim()).ok_or_else(unread)?;
                     let text = ScalarValue::Utf8(Some(text.trim().into()));
@@ -747,9 +798,9 @@ impl Local {
         bound.types.iter().enumerate().map(value).collect()
     }
 
-    /// The columns of some rows of the answer, each value as the client
-    /// reads it: of the type a shard says the column is of, in the format
-    /// a prepared statement's Bind asks for, or in text.
+    /// The values of a batch of the answer, column by column, as the client
+    /// reads them: cast to the type the shard gives for the column, and
+    /// written in the format the Bind asks for, or in text if there is none.
     fn columns(&self, batch: &RecordBatch) -> Result<Vec<Vec<Option<Bytes>>>> {
         if self.columns.len() != batch.num_columns() {
             return plan_err!("the statement has {} columns", self.columns.len());
@@ -769,7 +820,8 @@ impl Local {
         let columns = batch.columns().iter().zip(&self.columns).zip(formats);
         let columns = columns.map(|((column, said), format)| {
             let column = match column_type(said.type_oid, said.type_modifier, self.zone()) {
-                // Any number, or an avg's text, is a numeric.
+                // For an unconstrained numeric column, any numeric array, or
+                // the text an `avg` produces, is written as it is.
                 DataType::Null
                     if said.type_oid == NUMERIC_OID
                         && (column.data_type().is_numeric()
@@ -798,7 +850,7 @@ fn is_disk_limit(error: &DataFusionError) -> bool {
     )
 }
 
-/// Why the statement fails, as the client is told.
+/// The error message the client is told, with its SQLSTATE.
 fn failure(error: DataFusionError) -> String {
     tracing::debug!("datafusion failure: {error}");
     if is_disk_limit(&error) {

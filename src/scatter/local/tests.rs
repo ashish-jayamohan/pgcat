@@ -1,3 +1,5 @@
+//! Unit tests of `Local`, with shard replies written by hand.
+
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -735,9 +737,9 @@ async fn a_natural_right_or_full_join_is_refused() {
 
 #[tokio::test]
 async fn an_outer_join_using_that_isnt_rewritten_is_refused() {
-    // Each of these had the left side's NULL where only the right side
-    // has the row: DataFusion answered [both, NULL] for the first, where
-    // Postgres answers [both, right_only].
+    // DataFusion would answer each of these with the left side's NULL
+    // where only the right side has the row: [both, NULL] for the first,
+    // where Postgres answers [both, right_only].
     let cols = [("tag", TEXT_OID, -1)];
     for sql in [
         "SELECT tag FROM (a RIGHT JOIN b USING (tag)) ORDER BY 1",
@@ -780,8 +782,8 @@ async fn a_join_using_after_an_outer_join_using_is_refused() {
         local.ask().await;
         answer(&mut local).await.map(|(_, rows)| rows)
     }
-    // These failed with DataFusion's "Ambiguous reference to unqualified
-    // field x", where Postgres joins c on the merged x.
+    // Postgres joins c on the merged x; DataFusion would fail with
+    // "Ambiguous reference to unqualified field x", so these are refused.
     for sql in [
         "SELECT x FROM a RIGHT JOIN b USING (x) JOIN c USING (x) ORDER BY 1",
         "SELECT x FROM a RIGHT JOIN b USING (x) LEFT JOIN c USING (x) ORDER BY 1",
@@ -851,8 +853,8 @@ async fn a_name_in_a_subquery_is_not_the_merged_column() {
         answer(&mut local).await.map(|(_, rows)| rows)
     }
     let both = ["both".to_string(), "right_only".to_string()];
-    // Postgres reads x in the subquery as c's: every row passes. It was
-    // b.x, which no row of b has as 'c_only', and so no row passed.
+    // Postgres reads x in the subquery as c's, so every row passes. Read
+    // as b.x, no row would pass, as no row of b has 'c_only'.
     let sql = "SELECT x FROM a RIGHT JOIN b USING (x) \
                WHERE EXISTS (SELECT 1 FROM c WHERE x = 'c_only') ORDER BY 1";
     assert_eq!(xs(sql).await.as_deref(), Ok(&both[..]));
@@ -864,7 +866,7 @@ async fn a_name_in_a_subquery_is_not_the_merged_column() {
     let why = xs(sql).await.unwrap_err();
     assert!(why.starts_with(&with_sqlstate(UNSUPPORTED, "")), "{why}");
 
-    // A subquery without the name runs as before.
+    // A subquery that doesn't use the name is answered.
     let sql = "SELECT x FROM a RIGHT JOIN b USING (x) WHERE x IN (SELECT y FROM d ) ORDER BY 1";
     assert_eq!(xs(sql).await, Ok(vec!["right_only".into()]));
     let sql = "SELECT x FROM a RIGHT JOIN b USING (x) \
