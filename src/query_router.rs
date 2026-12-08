@@ -12,7 +12,7 @@ use crate::config::{DefaultShard, Role};
 use crate::distributed::Control;
 use crate::errors::Error;
 use crate::identity::{Identity, IdentityToken, VerifiedIdentity};
-use crate::messages::BytesMutReader;
+use crate::messages::{BytesMutReader, CheckedReader};
 use crate::plugins::hook_errors::{self, Hook, NO_PLUGIN};
 use crate::plugins::registry::{self, PluginRegistry, Section};
 use crate::plugins::{
@@ -650,8 +650,9 @@ impl QueryRouter {
     pub fn try_execute_command(&mut self, message_buffer: &BytesMut) -> Option<(Command, String)> {
         let mut message_cursor = Cursor::new(message_buffer);
 
-        let code = message_cursor.get_u8() as char;
-        let len = message_cursor.get_i32() as usize;
+        // A message too short to have a header is not a command.
+        let code = message_cursor.take_u8().ok()? as char;
+        let len = message_cursor.take_i32().ok()? as usize;
 
         let comment_shard_routing_enabled = self.pool_settings.shard_id_regex.is_some()
             || self.pool_settings.sharding_key_regex.is_some();
@@ -662,13 +663,15 @@ impl QueryRouter {
                 // For Parse and Query messages peek to see if they specify a shard_id as a comment early in the statement
                 'P' | 'Q' => {
                     // Check only the first block of bytes configured by the pool settings
-                    let seg = cmp::min(len - 5, self.pool_settings.regex_search_limit);
-
                     let query_start_index = mem::size_of::<u8>() + mem::size_of::<i32>();
 
-                    let initial_segment = String::from_utf8_lossy(
-                        &message_buffer[query_start_index..query_start_index + seg],
-                    );
+                    // The length the client gives may not match the bytes it
+                    // sent, so the segment never goes past either of them.
+                    let body = &message_buffer[query_start_index..];
+                    let seg = cmp::min(len.saturating_sub(5), body.len());
+                    let seg = cmp::min(seg, self.pool_settings.regex_search_limit);
+
+                    let initial_segment = String::from_utf8_lossy(&body[..seg]);
 
                     // Check for a shard_id included in the query
                     if let Some(shard_id_regex) = &self.pool_settings.shard_id_regex {
@@ -705,7 +708,8 @@ impl QueryRouter {
             return None;
         }
 
-        let query = message_cursor.read_string().unwrap();
+        // A query that isn't a string is left to the server, which refuses it.
+        let query = message_cursor.read_string().ok()?;
 
         let regex_set = CUSTOM_SQL_REGEX_SET.get()?;
 
@@ -779,7 +783,9 @@ impl QueryRouter {
             Command::SetShard => {
                 let shard = match value.to_ascii_uppercase().as_ref() {
                     "ANY" => rand::random_range(0..self.pool_settings.shards),
-                    _ => value.parse::<usize>().unwrap(),
+                    // A number too large to be a shard is left to the server,
+                    // which refuses the query.
+                    _ => value.parse::<usize>().ok()?,
                 };
                 self.set_shard(Some(shard), Chose::Shard);
             }
@@ -901,8 +907,8 @@ impl QueryRouter {
     fn sql(&self, message: &BytesMut) -> Result<String, Error> {
         let mut message_cursor = Cursor::new(message);
 
-        let code = message_cursor.get_u8() as char;
-        let len = message_cursor.get_i32() as usize;
+        let code = message_cursor.take_u8()? as char;
+        let len = message_cursor.take_i32()? as usize;
 
         if let Some(max_length) = self.pool_settings.query_parser_max_length {
             if len > max_length {
@@ -1546,8 +1552,9 @@ impl QueryRouter {
 
         let mut message_cursor = Cursor::new(message);
 
-        let code = message_cursor.get_u8() as char;
-        let len = message_cursor.get_i32();
+        // A message that can't be read could hold a key of any shard.
+        let code = message_cursor.take_u8().ok()? as char;
+        let len = message_cursor.take_i32().ok()?;
 
         if code != 'B' {
             debug!("Not a bind packet");
@@ -1555,7 +1562,7 @@ impl QueryRouter {
         }
 
         // Check message length
-        if message.len() != len as usize + 1 {
+        if usize::try_from(len).map_or(true, |len| message.len() != len + 1) {
             debug!(
                 "Message has wrong length, expected {}, but have {}",
                 len,
@@ -1578,17 +1585,20 @@ impl QueryRouter {
 
         // The parameters' formats, 1 for binary: none if all are text, one
         // if all are the same, or one for each.
-        let formats: Vec<i16> = (0..message_cursor.get_i16())
-            .map(|_| message_cursor.get_i16())
-            .collect();
+        // A Bind whose counts don't match its bytes could hold a key of
+        // any shard.
+        let formats: Vec<i16> = (0..message_cursor.take_i16().ok()?)
+            .map(|_| message_cursor.take_i16())
+            .collect::<Result<_, _>>()
+            .ok()?;
 
-        let num_parameters = message_cursor.get_i16();
+        let num_parameters = message_cursor.take_i16().ok()?;
 
         for i in 0..num_parameters {
             // Postgres counts placeholders starting at 1
             let is_key = placeholders.contains(&(i + 1));
             // -1 for NULL, which has no value.
-            let Ok(len) = usize::try_from(message_cursor.get_i32()) else {
+            let Ok(len) = usize::try_from(message_cursor.take_i32().ok()?) else {
                 if is_key {
                     debug!("Bind value of parameter {} is NULL", i + 1);
                     return None;
@@ -2261,8 +2271,11 @@ impl QueryRouter {
         }
 
         let mut cursor = Cursor::new(message);
-        let code = cursor.get_u8() as char;
-        let _len = cursor.get_i32();
+        // A message too short to have a header can't be parsed.
+        let (Ok(code), Ok(_len)) = (cursor.take_u8(), cursor.take_i32()) else {
+            return true;
+        };
+        let code = code as char;
 
         if code == 'P' && cursor.read_string().is_err() {
             return true;
@@ -5650,5 +5663,96 @@ mod test {
         assert!(qr.infer(&ast).is_ok());
         // Should route to replica because mutation cache has expired
         assert_eq!(qr.role(), None);
+    }
+
+    /// A message with this code and these bytes after its length, whose
+    /// length says it has `extra` more bytes than it does.
+    fn message_with(code: u8, body: &[u8], extra: i32) -> BytesMut {
+        let mut message = BytesMut::from(&[code][..]);
+        message.put_i32(body.len() as i32 + 4 + extra);
+        message.put(body);
+        message
+    }
+
+    #[test]
+    fn test_a_bind_shorter_than_its_counts_is_for_every_shard() {
+        let mut qr = scattering();
+        let sql = "SELECT count(*) FROM data WHERE id = $1";
+        let route = qr.route_of(&qr.parse(&simple_query(sql)).unwrap());
+        let count = Some(Ok(Plan::Combine(vec![scatter::Aggregate::Count])));
+
+        let mut bodies: Vec<Vec<u8>> = vec![
+            // No count of formats.
+            b"\0\0".to_vec(),
+            // A format that isn't there.
+            b"\0\0\0\x01".to_vec(),
+            // No count of parameters.
+            b"\0\0\0\0".to_vec(),
+            // A parameter that isn't there.
+            b"\0\0\0\0\0\x01".to_vec(),
+            // A parameter's length cut short.
+            b"\0\0\0\0\0\x01\0\0".to_vec(),
+        ];
+        // A parameter longer than the message.
+        let mut long = b"\0\0\0\0\0\x01".to_vec();
+        long.extend(100i32.to_be_bytes());
+        long.extend(b"5");
+        bodies.push(long);
+
+        for body in bodies {
+            let bind = message_with(b'B', &body, 0);
+            assert_eq!(qr.shard_of_bound(&route, &bind), None, "{body:?}");
+            assert_eq!(qr.bind(&route, &bind, false), count, "{body:?}");
+        }
+
+        // A negative length, or none at all, is not a Bind that is read.
+        for bind in [
+            message_with(b'B', b"\0\0\0\0\0\0\0\0", -100),
+            BytesMut::from(&b"B\0\0"[..]),
+        ] {
+            assert_eq!(qr.shard_of_bound(&route, &bind), None, "{bind:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_malformed_query_is_not_a_command() {
+        QueryRouter::setup();
+        let mut qr = QueryRouter::new();
+        qr.pool_settings.shard_id_regex = Some(Regex::new(r"/\* shard_id: (\d+) \*/").unwrap());
+
+        for message in [
+            // Too short for a header.
+            BytesMut::from(&b"Q\0\0"[..]),
+            // A length too short for a query.
+            message_with(b'Q', b"", -4),
+            message_with(b'Q', b"", 0),
+            // No terminator.
+            message_with(b'Q', b"SHOW SHARD", 0),
+            message_with(b'P', b"", -4),
+        ] {
+            assert_eq!(qr.try_execute_command(&message), None, "{message:?}");
+            assert_eq!(qr.shard(), None, "{message:?}");
+        }
+
+        // The comment is still read from a message that claims more bytes
+        // than it has.
+        let comment = message_with(b'Q', b"/* shard_id: 1 */ SELECT 1\0", 1000);
+        assert_eq!(qr.try_execute_command(&comment), None);
+        assert_eq!(qr.shard(), Some(1));
+
+        // A shard number too large to be one is left to the server.
+        qr.pool_settings.shard_id_regex = None;
+        let huge = simple_query("SET SHARD TO 99999999999999999999999999");
+        assert_eq!(qr.try_execute_command(&huge), None);
+        assert_eq!(qr.shard(), Some(1));
+    }
+
+    #[test]
+    fn test_a_message_too_short_for_a_header_is_not_parsed() {
+        let qr = scattering();
+        for message in [BytesMut::new(), BytesMut::from(&b"Q\0\0"[..])] {
+            assert!(qr.parse(&message).is_err(), "{message:?}");
+            assert!(qr.rejects_unparsed(&message), "{message:?}");
+        }
     }
 }

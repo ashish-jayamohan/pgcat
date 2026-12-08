@@ -1189,7 +1189,7 @@ impl BytesMutReader for Cursor<&BytesMut> {
 
 /// Reads from a client's message that fail, instead of panicking, when the
 /// message is shorter than it says.
-trait CheckedReader {
+pub trait CheckedReader {
     fn take_u8(&mut self) -> Result<u8, Error>;
     fn take_i16(&mut self) -> Result<i16, Error>;
     /// A count: Postgres reads them as unsigned 16-bit integers.
