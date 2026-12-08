@@ -755,7 +755,7 @@ fn is_key_of(
 
 /// Every table name (or alias) in `from`, if `from` contains only plain tables
 /// and unaliased non-NATURAL joins of plain tables; `None` otherwise.
-fn plain_from_names<'a>(from: &'a [ast::Node]) -> Option<Vec<&'a str>> {
+fn plain_from_names(from: &[ast::Node]) -> Option<Vec<&str>> {
     let mut names = vec![];
     for item in from {
         match item.node.as_ref()? {

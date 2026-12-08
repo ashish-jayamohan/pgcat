@@ -187,7 +187,7 @@ impl ResponseRewriter {
         let hooked = self
             .pending
             .iter()
-            .any(|pending| pending.plan().map_or(false, |plan| plan.wants_response));
+            .any(|pending| pending.plan().is_some_and(|plan| plan.wants_response));
         if !self.active || !hooked {
             return false;
         }
@@ -198,9 +198,7 @@ impl ResponseRewriter {
             match pending {
                 Pending::Execute(portal) => {
                     statements += 1;
-                    read_only &= portal
-                        .as_ref()
-                        .map_or(false, |portal| portal.plan.read_only);
+                    read_only &= portal.as_ref().is_some_and(|portal| portal.plan.read_only);
                 }
                 Pending::Query(plan) => {
                     statements += 1;

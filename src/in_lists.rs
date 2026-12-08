@@ -4,8 +4,6 @@
 //! values of its Binds are packed into the array, and a Describe is answered
 //! with one type for each of them.
 
-use std::iter::repeat;
-
 use parking_lot::Mutex;
 
 use crate::messages::BindParams;
@@ -344,7 +342,7 @@ impl InLists {
                 1 => described,
                 _ => element_of(described),
             };
-            repeat(each).take(len)
+            std::iter::repeat_n(each, len)
         });
         expanded.collect()
     }

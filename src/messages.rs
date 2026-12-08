@@ -2580,7 +2580,7 @@ mod tests {
         only_mandatory_msg.extend(field('D', detail_msg));
 
         let err_fields = PgErrorMsg::parse(&only_mandatory_msg).unwrap();
-        info!("only mandatory fields: {}", &err_fields);
+        info!("only mandatory fields: {}", err_fields);
         error!(
             "server error: {}: {}",
             err_fields.severity, err_fields.message

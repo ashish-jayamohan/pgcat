@@ -64,7 +64,7 @@ impl<'a> Plugin for Intercept<'a> {
             };
             let q = q.to_ascii_lowercase();
 
-            for (_, target) in config.queries.iter() {
+            for target in config.queries.values() {
                 if target.query.as_str() == q {
                     debug!("Intercepting query: {}", q);
 

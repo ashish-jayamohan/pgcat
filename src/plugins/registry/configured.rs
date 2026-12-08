@@ -285,7 +285,7 @@ impl<P: ConfiguredPlugin> DynConfigured for Typed<P> {
         // A config of another type is never treated as off.
         config
             .downcast_ref::<P::Config>()
-            .map_or(true, |config| self.0.enabled(config))
+            .is_none_or(|config| self.0.enabled(config))
     }
 
     fn validate(&self, config: &AnyConfig, pool: &Pool) -> Result<(), String> {
@@ -314,20 +314,20 @@ impl<P: ConfiguredPlugin> DynConfigured for Typed<P> {
     fn sensitive_queries(&self, config: &AnyConfig) -> bool {
         config
             .downcast_ref::<P::Config>()
-            .map_or(true, |config| self.0.sensitive_queries(config))
+            .is_none_or(|config| self.0.sensitive_queries(config))
     }
 
     fn withholds_server_text(&self, config: &AnyConfig) -> bool {
         config
             .downcast_ref::<P::Config>()
-            .map_or(true, |config| self.0.withholds_server_text(config))
+            .is_none_or(|config| self.0.withholds_server_text(config))
     }
 
     fn allows_unparsed_outside_gated_tables(&self, config: &AnyConfig) -> bool {
         // A config of another type has every unparsed query refused.
-        config.downcast_ref::<P::Config>().map_or(false, |config| {
-            self.0.allows_unparsed_outside_gated_tables(config)
-        })
+        config
+            .downcast_ref::<P::Config>()
+            .is_some_and(|config| self.0.allows_unparsed_outside_gated_tables(config))
     }
 
     fn gated_tables<'c>(&self, config: &'c AnyConfig) -> Vec<&'c str> {
@@ -340,7 +340,7 @@ impl<P: ConfiguredPlugin> DynConfigured for Typed<P> {
         // Fail closed: a config of another type checks, and refuses.
         config
             .downcast_ref::<P::Config>()
-            .map_or(true, |config| self.0.checks_rewrites(config))
+            .is_none_or(|config| self.0.checks_rewrites(config))
     }
 
     fn check_rewrite(&self, config: &AnyConfig, sent: &[Statement]) -> Result<(), String> {
@@ -352,7 +352,7 @@ impl<P: ConfiguredPlugin> DynConfigured for Typed<P> {
         // Fail closed: a config of another type has its rewrite parsed again.
         config
             .downcast_ref::<P::Config>()
-            .map_or(false, |config| self.0.rewrite_checked_as_built(config))
+            .is_some_and(|config| self.0.rewrite_checked_as_built(config))
     }
 
     fn verifies_identity(&self, config: &AnyConfig) -> bool {
@@ -360,7 +360,7 @@ impl<P: ConfiguredPlugin> DynConfigured for Typed<P> {
         // a verifier, so the pool fails validation or the token is refused.
         config
             .downcast_ref::<P::Config>()
-            .map_or(true, |config| self.0.verifies_identity(config))
+            .is_none_or(|config| self.0.verifies_identity(config))
     }
 
     async fn verify_identity(

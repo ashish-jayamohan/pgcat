@@ -239,7 +239,7 @@ impl ConfiguredPlugin for Synthetic {
             .task
             .lock()
             .as_ref()
-            .map_or(false, |task| !task.handle.is_finished());
+            .is_some_and(|task| !task.handle.is_finished());
         lines.push(
             "# HELP pgcat_synthetic_task_running Whether the synthetic plugin's task runs".into(),
         );

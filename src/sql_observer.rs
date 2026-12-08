@@ -2183,7 +2183,7 @@ mod tests {
         let second = relation_snap(&pool, &sql(&b));
         assert_eq!((first.slots(), second.slots()), (&[0u16][..], &[0u16][..]));
         let label = "\"".repeat(64);
-        assert_eq!(pool.hub().current().2, [label.clone()]);
+        assert_eq!(pool.hub().current().2, std::slice::from_ref(&label));
         pool.relation_attempt(first, absent());
         pool.relation_attempt(second, absent());
         let id = PoolIdentifier::new("db", "u");

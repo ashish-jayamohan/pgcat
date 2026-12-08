@@ -1364,7 +1364,7 @@ fn column<'a>(
         return None;
     }
     Some(Column {
-        table: called(*table),
+        table: called(table),
         name,
         type_oid,
         cast: cast_sql,

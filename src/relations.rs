@@ -414,7 +414,7 @@ struct UnidentifiedLog {
 impl UnidentifiedLog {
     /// Whether a line is due, with the statements unlogged before it.
     fn take(&mut self, now: Instant) -> Option<u64> {
-        let due = self.window.map_or(true, |window| {
+        let due = self.window.is_none_or(|window| {
             now.saturating_duration_since(window) >= UNIDENTIFIED_LOG_INTERVAL
         });
         if due {
@@ -618,9 +618,9 @@ impl RelationHub {
                 log.more += 1;
             }
         }
-        let due = log.last.map_or(true, |last| {
-            now.saturating_duration_since(last) >= OVERFLOW_LOG_INTERVAL
-        });
+        let due = log
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= OVERFLOW_LOG_INTERVAL);
         if !due || log.len == 0 {
             return None;
         }
@@ -1528,9 +1528,9 @@ mod tests {
             for &second in &ALPHABET {
                 for len in [31, 32, 62, 63, 64, 65, 70, 130] {
                     for split in [0, 1, len / 2, len - 1, len] {
-                        let run = std::iter::repeat(first).take(split);
+                        let run = std::iter::repeat_n(first, split);
                         inputs.push(
-                            run.chain(std::iter::repeat(second).take(len - split))
+                            run.chain(std::iter::repeat_n(second, len - split))
                                 .collect(),
                         );
                     }

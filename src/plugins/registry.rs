@@ -64,7 +64,7 @@ const CORE_METRICS: &[&str] = &["databases", "servers", "stats", "pools", "sql",
 fn metrics_overlap(a: &str, b: &str) -> bool {
     let within = |a: &str, b: &str| {
         a.strip_prefix(b)
-            .map_or(false, |rest| rest.is_empty() || rest.starts_with('_'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
     };
     within(a, b) || within(b, a)
 }

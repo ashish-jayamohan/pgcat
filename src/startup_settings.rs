@@ -165,6 +165,7 @@ const SWITCHES: &str = "bEeFijlnOPsT";
 /// name=value`, `-cname=value` and `--name=value` are settings, with dashes
 /// in the name read as underscores. Postgres's other switches (`-e`, `-B 64`,
 /// ...) are ignored: they're mostly for the server as a whole.
+#[allow(clippy::type_complexity)] // Settings and ignored switches, or the bad argument.
 pub fn parse_options(
     options: &str,
 ) -> Result<(Vec<(String, String)>, Vec<String>), (&'static str, String)> {

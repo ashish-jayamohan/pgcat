@@ -140,7 +140,7 @@ impl<'a> ExecuteContext<'a> {
     pub fn in_transaction(&self) -> bool {
         self.server
             .as_deref()
-            .map_or(false, |server| server.in_transaction())
+            .is_some_and(|server| server.in_transaction())
     }
 
     /// Run the statement in a transaction of pgcat's own if the client isn't in

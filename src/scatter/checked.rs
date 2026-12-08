@@ -161,6 +161,8 @@ fn binary(BinaryExpr { left, op, right }: BinaryExpr, schema: &DFSchema) -> Tran
         )));
     };
     let mut changed = true;
+    // A float on either side casts both the same way: one case for each side.
+    #[allow(clippy::if_same_then_else)]
     if op == Operator::StringConcat && is_float(&left_of) {
         (left, left_of) = (written(left), DataType::Utf8);
     } else if op == Operator::StringConcat && is_float(&right_of) {

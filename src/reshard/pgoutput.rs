@@ -337,7 +337,7 @@ mod tests {
     }
 
     fn frame(message: &str) -> Vec<u8> {
-        [&[b'w'][..], &[0; 24], &bytes(message)].concat()
+        [&b"w"[..], &[0; 24], &bytes(message)].concat()
     }
 
     fn change(message: &str) -> Message {

@@ -707,15 +707,9 @@ impl QueryRouter {
 
         let query = message_cursor.read_string().unwrap();
 
-        let regex_set = match CUSTOM_SQL_REGEX_SET.get() {
-            Some(regex_set) => regex_set,
-            None => return None,
-        };
+        let regex_set = CUSTOM_SQL_REGEX_SET.get()?;
 
-        let regex_list = match CUSTOM_SQL_REGEX_LIST.get() {
-            Some(regex_list) => regex_list,
-            None => return None,
-        };
+        let regex_list = CUSTOM_SQL_REGEX_LIST.get()?;
 
         let matches: Vec<_> = regex_set.matches(&query).into_iter().collect();
 
@@ -747,13 +741,11 @@ impl QueryRouter {
                 // that matches all 5 custom SQL patterns, but maybe that's not very legible?
                 //
                 // I think this is faster than running the Regex engine 5 times.
-                match regex_list[matches[0]].captures(&query) {
-                    Some(captures) => match captures.get(1) {
-                        Some(value) => value.as_str().to_string(),
-                        None => return None,
-                    },
-                    None => return None,
-                }
+                regex_list[matches[0]]
+                    .captures(&query)?
+                    .get(1)?
+                    .as_str()
+                    .to_string()
             }
 
             Command::ShowShard => self
@@ -1759,7 +1751,7 @@ impl QueryRouter {
         let testing = plugins
             .testing
             .as_ref()
-            .map_or(false, |testing| testing.enabled && testing.verify_identity);
+            .is_some_and(|testing| testing.enabled && testing.verify_identity);
         #[cfg(not(any(test, feature = "test-plugins")))]
         let testing = false;
         // A section no plugin parsed refuses every token.

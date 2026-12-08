@@ -35,6 +35,8 @@ use std::io::Write;
 
 use pin_project::pin_project;
 
+// Boxing the TLS stream would cost an allocation per server connection.
+#[allow(clippy::large_enum_variant)]
 #[pin_project(project = SteamInnerProj)]
 pub enum StreamInner {
     Plain {
@@ -505,14 +507,14 @@ impl Server {
             && address.host.parse::<IpAddr>().is_err()
             && !address.host.starts_with('/')
         {
-            debug!("Resolving {}", &address.host);
+            debug!("Resolving {}", address.host);
             addr_set = match cached_resolver.lookup_ip(&address.host).await {
                 Ok(ok) => {
                     debug!("Obtained: {:?}", ok);
                     Some(ok)
                 }
                 Err(err) => {
-                    warn!("Error trying to resolve {}, ({:?})", &address.host, err);
+                    warn!("Error trying to resolve {}, ({:?})", address.host, err);
                     None
                 }
             }
@@ -883,7 +885,7 @@ impl Server {
                                     return Err(err);
                                 }
                             };
-                            trace!("error fields: {}", &fields);
+                            trace!("error fields: {}", fields);
                             error!("server error: {}: {}", fields.severity, fields.message);
                         }
                     };
@@ -1452,10 +1454,7 @@ impl Server {
     }
 
     fn add_prepared_statement_to_cache(&mut self, name: &str) -> Option<String> {
-        let cache = match &mut self.prepared_statement_cache {
-            Some(cache) => cache,
-            None => return None,
-        };
+        let cache = self.prepared_statement_cache.as_mut()?;
 
         self.stats.prepared_cache_add();
 
@@ -2400,7 +2399,7 @@ mod tests {
         // Untracked parameters should NOT be added when startup is false
         params.set_param("custom_param".to_string(), "value".to_string(), false);
         assert_eq!(params.parameters.len(), original_len);
-        assert!(params.parameters.get("custom_param").is_none());
+        assert!(!params.parameters.contains_key("custom_param"));
     }
 
     #[test]
@@ -2541,7 +2540,7 @@ mod tests {
         assert!(!bytes.is_empty());
 
         // Check that the bytes contain at least one 'S' character (ParameterStatus message)
-        assert!(bytes.iter().any(|&b| b == b'S'));
+        assert!(bytes.contains(&b'S'));
     }
 
     #[test]

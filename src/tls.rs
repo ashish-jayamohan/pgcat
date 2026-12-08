@@ -199,9 +199,8 @@ mod tests {
         if invalid_path.exists() {
             let result = load_certs(&invalid_path);
             // Should either error or return empty/invalid certs
-            match result {
-                Ok(certs) => assert!(certs.is_empty()),
-                Err(_) => (), // Error is also acceptable
+            if let Ok(certs) = result {
+                assert!(certs.is_empty())
             }
         }
     }

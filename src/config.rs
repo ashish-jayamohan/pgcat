@@ -1109,9 +1109,7 @@ impl Default for DefaultShard {
 impl serde::Serialize for DefaultShard {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            DefaultShard::Shard(shard) => {
-                serializer.serialize_str(&format!("shard_{}", &shard.to_string()))
-            }
+            DefaultShard::Shard(shard) => serializer.serialize_str(&format!("shard_{}", shard)),
             DefaultShard::Random => serializer.serialize_str("random"),
             DefaultShard::RandomHealthy => serializer.serialize_str("random_healthy"),
             DefaultShard::All => serializer.serialize_str("all"),
@@ -1401,7 +1399,7 @@ fn as_printed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::E
 
 impl Intercept {
     pub fn substitute(&mut self, db: &str, user: &str) {
-        for (_, query) in self.queries.iter_mut() {
+        for query in self.queries.values_mut() {
             query.substitute(db, user);
             query.query = query.query.to_ascii_lowercase();
         }
@@ -1471,7 +1469,7 @@ impl Config {
     }
 
     pub fn fill_up_auth_query_config(&mut self) {
-        for (_name, pool) in self.pools.iter_mut() {
+        for pool in self.pools.values_mut() {
             if pool.auth_query.is_none() {
                 pool.auth_query.clone_from(&self.general.auth_query);
             }
@@ -1646,7 +1644,7 @@ impl From<&Config> for std::collections::HashMap<String, String> {
         ];
 
         r.append(&mut static_settings);
-        return r.iter().cloned().collect();
+        r.iter().cloned().collect()
     }
 }
 
@@ -1727,12 +1725,10 @@ impl Config {
                     .values()
                     .map(|user_cfg| user_cfg.pool_size)
                     .sum::<u32>()
-                    .to_string()
             );
             info!(
                 "[pool: {}] Default pool mode: {}",
-                pool_name,
-                pool_config.pool_mode.to_string()
+                pool_name, pool_config.pool_mode
             );
             info!(
                 "[pool: {}] Load Balancing mode: {:?}",
@@ -1764,8 +1760,7 @@ impl Config {
             };
             info!(
                 "[pool: {}] Sharding function: {}",
-                pool_name,
-                pool_config.sharding_function.to_string()
+                pool_name, pool_config.sharding_function
             );
             info!(
                 "[pool: {}] Sharding key type: {}",
@@ -1995,7 +1990,7 @@ impl Config {
                 return Err(Error::BadConfig);
             }
 
-            for (_name, user_data) in pool.users.iter() {
+            for user_data in pool.users.values() {
                 if (pool.auth_query.is_none()
                     || pool.auth_query_password.is_none()
                     || pool.auth_query_user.is_none())
@@ -2665,8 +2660,10 @@ mod test {
     fn test_pool_hash_value() {
         let pool1 = Pool::default();
         let pool2 = Pool::default();
-        let mut pool3 = Pool::default();
-        pool3.pool_mode = PoolMode::Session;
+        let pool3 = Pool {
+            pool_mode: PoolMode::Session,
+            ..Pool::default()
+        };
 
         // Same config should have same hash
         assert_eq!(pool1.hash_value(), pool2.hash_value());
@@ -2867,10 +2864,12 @@ mod test {
         assert!(!config.is_auth_query_configured());
 
         // Add a pool with auth query configured
-        let mut pool = Pool::default();
-        pool.auth_query = Some("SELECT".to_string());
-        pool.auth_query_user = Some("user".to_string());
-        pool.auth_query_password = Some("password".to_string());
+        let pool = Pool {
+            auth_query: Some("SELECT".to_string()),
+            auth_query_user: Some("user".to_string()),
+            auth_query_password: Some("password".to_string()),
+            ..Pool::default()
+        };
 
         config.pools.insert("test".to_string(), pool);
         assert!(config.is_auth_query_configured());
@@ -2883,10 +2882,12 @@ mod test {
         config.general.auth_query_user = Some("admin".to_string());
         config.general.auth_query_password = Some("secret".to_string());
 
-        let mut pool = Pool::default();
-        pool.auth_query = None;
-        pool.auth_query_user = None;
-        pool.auth_query_password = None;
+        let pool = Pool {
+            auth_query: None,
+            auth_query_user: None,
+            auth_query_password: None,
+            ..Pool::default()
+        };
         config.pools.insert("test".to_string(), pool);
 
         config.fill_up_auth_query_config();

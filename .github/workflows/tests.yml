@@ -147,6 +147,36 @@ jobs:
           cargo fmt --all --check
           cargo fmt --all --check --manifest-path tests/rust/Cargo.toml
 
+  # Its own job, like rustfmt, so a lint doesn't skip the tests.
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Same toolchain as the test job; lints change between releases.
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --target wasm32-unknown-unknown
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: clippy-${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: clippy-${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-
+
+      # The build's features, then the test job's, which add wasm.
+      - name: Clippy
+        run: |
+          cargo clippy --features test-plugins,datafusion --all-targets -- -Dwarnings
+          cargo clippy --features test-plugins,datafusion,wasm --all-targets -- -Dwarnings
+
   image:
     # The release images, as build-and-push.yaml and local development build
     # them, run as they ship (their CMD and pgcat.toml): they serve a query,

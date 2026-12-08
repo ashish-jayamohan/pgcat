@@ -591,7 +591,7 @@ impl Identity {
     pub fn expired(&self, now: SystemTime) -> bool {
         self.verified
             .expires_at
-            .map_or(false, |expires_at| now >= expires_at)
+            .is_some_and(|expires_at| now >= expires_at)
     }
 }
 

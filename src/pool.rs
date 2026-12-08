@@ -1266,9 +1266,12 @@ impl ConnectionPool {
                 let now = chrono::offset::Utc::now().naive_utc();
                 match ban_reason {
                     BanReason::AdminBan(duration) => {
-                        now.timestamp() - timestamp.timestamp() > *duration
+                        now.and_utc().timestamp() - timestamp.and_utc().timestamp() > *duration
                     }
-                    _ => now.timestamp() - timestamp.timestamp() > self.settings.ban_time,
+                    _ => {
+                        now.and_utc().timestamp() - timestamp.and_utc().timestamp()
+                            > self.settings.ban_time
+                    }
                 }
             }
             None => return true,
@@ -1759,9 +1762,9 @@ mod tests {
         assert_eq!(settings.pool_mode, PoolMode::Transaction);
         assert_eq!(settings.load_balancing_mode, LoadBalancingMode::Random);
         assert_eq!(settings.shards, 1);
-        assert!(settings.query_parser_enabled == false);
-        assert!(settings.primary_reads_enabled == true);
-        assert!(settings.db_activity_based_routing == false);
+        assert!(!settings.query_parser_enabled);
+        assert!(settings.primary_reads_enabled);
+        assert!(!settings.db_activity_based_routing);
         assert_eq!(settings.default_shard, DefaultShard::Shard(0));
         assert_eq!(settings.regex_search_limit, 1000);
         assert!(settings.plugins.is_none());

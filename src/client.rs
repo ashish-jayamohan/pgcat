@@ -3442,10 +3442,10 @@ where
                         .map(|(server, _)| usize::from(server.in_copy_mode()))
                         .collect();
                     let last = writers.len().saturating_sub(1);
-                    for writer in 0..writers.len() {
+                    for (writer, pending) in copy_pending.iter_mut().enumerate() {
                         two_phase::prepare(&mut writers, writer, name).await?;
                         if writer < last {
-                            copy_pending[writer] += 1;
+                            *pending += 1;
                         }
                     }
                 }
@@ -3516,6 +3516,7 @@ where
     /// client's. With `two_phase_commit`, all but the last prepare theirs
     /// under the name returned: right after their parts, or for a `copy`
     /// when the caller tells them to.
+    #[allow(clippy::too_many_arguments)] // The state of one scatter, borrowed piecewise.
     async fn ask(
         &mut self,
         gather: &mut Gather,
@@ -3959,7 +3960,7 @@ where
         let expired = self
             .identity
             .as_ref()
-            .map_or(false, |identity| identity.expired(SystemTime::now()));
+            .is_some_and(|identity| identity.expired(SystemTime::now()));
 
         if expired {
             debug!("Caller identity expired");
@@ -4338,10 +4339,7 @@ where
             };
 
             // A failing response hook couldn't undo what the query committed.
-            if result
-                .plan
-                .as_ref()
-                .map_or(false, |plan| plan.wants_response)
+            if result.plan.as_ref().is_some_and(|plan| plan.wants_response)
                 && rewritten.1.iter().any(is_transaction_end)
             {
                 let error = "a query whose results a plugin rewrites can't also COMMIT or ROLLBACK";
@@ -5578,7 +5576,7 @@ where
                         "a statement whose results a plugin rewrites can't be followed by COMMIT or ROLLBACK in the same batch",
                     )));
                 }
-                hooked |= plan.as_ref().map_or(false, |plan| plan.wants_response);
+                hooked |= plan.as_ref().is_some_and(|plan| plan.wants_response);
             }
         }
         Ok(None)
@@ -6626,7 +6624,7 @@ where
                             parse.name
                         );
                         self.register_parse_to_server_cache(
-                            false, &hash, &parse, &pool, server, &address,
+                            false, &hash, &parse, pool, server, address,
                         )
                         .await?;
                         self.buffer.put(&data[..]);
@@ -6666,7 +6664,7 @@ where
 
                     if let Some(statement) = metadata {
                         self.ensure_prepared_statement_is_on_server(
-                            statement, &pool, server, &address,
+                            statement, pool, server, address,
                         )
                         .await?;
                     }
@@ -6696,7 +6694,7 @@ where
 
                     if let Some(statement) = metadata {
                         self.ensure_prepared_statement_is_on_server(
-                            statement, &pool, server, &address,
+                            statement, pool, server, address,
                         )
                         .await?;
                     }
@@ -7172,8 +7170,10 @@ impl<S, T> Drop for Client<S, T> {
 
         // Dirty shutdown
         // TODO: refactor, this is not the best way to handle state management.
-        if self.connected_to_server && self.last_server_stats.is_some() {
-            self.last_server_stats.as_ref().unwrap().idle();
+        if self.connected_to_server {
+            if let Some(stats) = self.last_server_stats.as_ref() {
+                stats.idle();
+            }
         }
     }
 }

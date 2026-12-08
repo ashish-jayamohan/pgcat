@@ -73,7 +73,7 @@ fn enabled(registry: &PluginRegistry, config: &Config, name: &str) -> bool {
     config.pools.values().any(|pool| {
         pool.plugins_inheriting(config.plugins.as_ref())
             .and_then(|plugins| plugins.configured.get(name))
-            .map_or(false, |section| {
+            .is_some_and(|section| {
                 matches!(
                     Section::resolve(registry.configured_plugin(name), section),
                     Section::On(..)
@@ -142,7 +142,7 @@ fn plugin_line(prefix: &str, line: &str) -> bool {
         return metric_name(prefix, name) && help_text(text);
     }
     if let Some(kind) = line.strip_prefix("# TYPE ") {
-        return kind.split_once(' ').map_or(false, |(name, kind)| {
+        return kind.split_once(' ').is_some_and(|(name, kind)| {
             metric_name(prefix, name)
                 && matches!(
                     kind,
@@ -165,15 +165,15 @@ fn plugin_line(prefix: &str, line: &str) -> bool {
         None => return false,
     };
     metric_name(prefix, name)
-        && fields.next().map_or(false, sample_value)
-        && fields.next().map_or(true, timestamp)
+        && fields.next().is_some_and(sample_value)
+        && fields.next().is_none_or(timestamp)
         && fields.next().is_none()
 }
 
 /// A sample's value: a finite float, or `NaN`, `+Inf` or `-Inf`. Not one Rust
 /// parses as infinite (`1e9999`), which Go's parser refuses as out of range.
 fn sample_value(value: &str) -> bool {
-    matches!(value, "NaN" | "+Inf" | "-Inf") || value.parse::<f64>().map_or(false, f64::is_finite)
+    matches!(value, "NaN" | "+Inf" | "-Inf") || value.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 /// A sample's timestamp, in milliseconds: digits only, which is what
@@ -217,7 +217,7 @@ fn after_labels(mut labels: &str) -> Option<&str> {
         let mut chars = name.bytes();
         if !chars
             .next()
-            .map_or(false, |b| b.is_ascii_alphabetic() || b == b'_')
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
             || !chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
             || name == "__name__"
             || names.contains(&name)
