@@ -11,7 +11,6 @@ import pytest
 
 from sharded import PIPELINED, SCHEMA, Sharded, _answer, _same, _show, rows, running
 
-PORT = 6505
 
 # Subqueries that a shard can't answer alone, so DataFusion does.
 ORDERS = "o.customer_id NOT IN (SELECT c.customer_id FROM customers c WHERE c.score > 50)"
@@ -20,7 +19,7 @@ CUSTOMERS = "c.customer_id NOT IN (SELECT o.customer_id FROM orders o WHERE o.am
 
 @pytest.fixture(scope="module")
 def cluster():
-    cluster = Sharded("df_avg", port=PORT)
+    cluster = Sharded("df_avg")
     cluster.pgcat.log_level = "debug"
     with running(cluster.create(SCHEMA).load(rows())) as cluster:
         yield cluster

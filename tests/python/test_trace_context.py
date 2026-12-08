@@ -16,6 +16,7 @@ import psycopg2
 import pytest
 
 import utils
+from utils import free_port
 from otlp import (  # noqa: F401
     ENV,
     SPAN,
@@ -28,7 +29,7 @@ from otlp import (  # noqa: F401
     only,
 )
 
-PORT = 6486
+PORT = free_port()
 PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
 
 

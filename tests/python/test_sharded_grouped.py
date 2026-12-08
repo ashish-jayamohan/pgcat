@@ -9,8 +9,6 @@ import pytest
 
 from sharded import PG_HOST, PG_PORT, PROTOCOLS, SCHEMA, USER, Sharded, _answer, _same, _show, rows, running
 
-PORT = 6575
-NUMBERS_PORT = 6576
 
 NUMBERS_SCHEMA = """
 CREATE TABLE metrics (
@@ -79,14 +77,14 @@ def _numbers_rows():
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("sharded_grouped", port=PORT).create(SCHEMA).load(rows())
+    sharded = Sharded("sharded_grouped").create(SCHEMA).load(rows())
     with running(sharded) as running_cluster:
         yield running_cluster
 
 
 @pytest.fixture(scope="module")
 def numbers_cluster():
-    sharded = Sharded("sharded_grouped_num", port=NUMBERS_PORT).create(NUMBERS_SCHEMA).load(
+    sharded = Sharded("sharded_grouped_num").create(NUMBERS_SCHEMA).load(
         _numbers_rows()
     )
     with running(sharded) as running_cluster:
@@ -123,7 +121,7 @@ def _check_binary(cluster, sql, params=None, ordered=False, ref_sql=None):
 def _check_asyncpg(cluster, sql, *args, ordered=False):
     async def run():
         ref = await asyncpg.connect(
-            host=PG_HOST, port=PG_PORT, user=USER, password=USER, database=cluster.ref_db
+            host=PG_HOST, user=USER, password=USER, database=cluster.ref_db
         )
         pgcat = await asyncpg.connect(
             host=PG_HOST, port=cluster.port, user=USER, password=USER, database=cluster.name

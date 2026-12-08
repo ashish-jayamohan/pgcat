@@ -12,9 +12,9 @@ import struct
 import pytest
 
 import utils
-from utils import frontend
+from utils import free_port, frontend
 
-PORT = 6471
+PORT = free_port()
 PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
 CACHED = "close_reparse_db"
 UNCACHED = "close_reparse_no_cache_db"

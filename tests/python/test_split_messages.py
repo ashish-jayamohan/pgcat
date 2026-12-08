@@ -14,14 +14,14 @@ import psycopg2
 import pytest
 
 import utils
-from utils import frontend
+from utils import free_port, frontend
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PGCAT_TEST_PLUGINS") != "1",
     reason="needs pgcat built with --features test-plugins and PGCAT_TEST_PLUGINS=1",
 )
 
-PORT = 6455
+PORT = free_port()
 PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
 DB = "split_db"
 # Rows read from it lose their last column (the testing plugin's response hook).

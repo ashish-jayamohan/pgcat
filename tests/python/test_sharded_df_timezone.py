@@ -11,7 +11,6 @@ import pytest
 
 from sharded import PIPELINED, PROTOCOLS, SCHEMA, Sharded, _answer, _same, _show, rows, running
 
-PORT = 6508
 
 # A subquery that a shard can't answer alone, so DataFusion does.
 ORDERS = "o.customer_id NOT IN (SELECT c.customer_id FROM customers c WHERE c.score > 50)"
@@ -43,7 +42,7 @@ def eras():
 
 @pytest.fixture(scope="module")
 def cluster():
-    cluster = Sharded("df_timezone", port=PORT)
+    cluster = Sharded("df_timezone")
     cluster.pgcat.log_level = "debug"
     with running(cluster.create(SCHEMA + ERAS).load(rows()).load(eras())) as cluster:
         yield cluster

@@ -15,6 +15,7 @@ import pytest
 from psycopg import pq
 
 import utils
+from utils import free_port
 # no_inherited_otel is autouse: no pgcat started here inherits OTEL_ variables.
 from otlp import (  # noqa: F401
     ENV,
@@ -26,8 +27,8 @@ from otlp import (  # noqa: F401
     only,
 )
 
-PORT = 6457
-RELOAD_PORT = 6473
+PORT = free_port()
+RELOAD_PORT = free_port()
 BINARY = os.environ.get(
     "PGCAT_CONFIGURED_PLUGIN_BINARY", "./target/debug/examples/configured_plugin"
 )
@@ -161,7 +162,7 @@ def test_unparsed_statements_are_refused(pgcat, extended):
     assert sqlstate(pgcat.dsn("plain"), "selec * from somewhere_else", extended) == "42601"
 
 
-UNPARSED_PORT = 6470
+UNPARSED_PORT = free_port()
 # Past this length pgcat doesn't parse a statement.
 PADDED = "SELECT 8002" + " " * 100
 
@@ -216,7 +217,7 @@ def test_logs_show_whether_it_is_on_never_its_settings(pgcat):
     assert SENTINEL not in logs
 
 
-SENSITIVE_PORT = 6477
+SENSITIVE_PORT = free_port()
 # Routing that reads sharding keys from the query: its literals and a comment.
 SHARDED = r"""query_parser_enabled = true
 query_parser_read_write_splitting = true
@@ -304,7 +305,7 @@ def test_reload_applies_the_new_section_and_keeps_it_on_errors():
         process.stop()
 
 
-ANSWERED_PORT = 6467
+ANSWERED_PORT = free_port()
 
 
 def test_reload_refuses_a_statement_the_plugin_answered():
@@ -355,7 +356,7 @@ def test_reload_refuses_a_statement_the_plugin_answered():
         process.stop()
 
 
-ANSWERED_PORTAL_PORT = 6472
+ANSWERED_PORTAL_PORT = free_port()
 
 
 def test_reload_refuses_a_portal_the_plugin_answered():
@@ -437,7 +438,7 @@ def test_reload_refuses_a_portal_the_plugin_answered():
         process.stop()
 
 
-INHERIT_PORT = 6474
+INHERIT_PORT = free_port()
 
 
 def inheriting_config(port, section):
@@ -507,7 +508,7 @@ def test_the_standalone_binary_refuses_the_plugin_section():
     assert 'plugins."synthetic": no plugin of that name is registered' in output
 
 
-CORE_UNKNOWN_PORT = 6478
+CORE_UNKNOWN_PORT = free_port()
 UNKNOWN_SECTION = "\n[pools.plain.plugins.unregistered]\nenabled = true\n"
 UNKNOWN_REFUSED = 'plugins."unregistered": no plugin of that name is registered'
 
@@ -577,9 +578,9 @@ note = "{SENTINEL}"
     assert "query_parser_enabled = true" in output
 
 
-IDENTITY_PORT = 6475
-IDENTITY_METRICS_PORT = 9962
-VERIFIER_RELOAD_PORT = 6462
+IDENTITY_PORT = free_port()
+IDENTITY_METRICS_PORT = free_port(max_port=32767)
+VERIFIER_RELOAD_PORT = free_port()
 REFUSED_TOKEN = "configured-plugin-token-sentinel-91d2"
 # A second verifier for the "verified" pool.
 TESTING_VERIFIER = """
@@ -918,7 +919,7 @@ def test_reload_keeps_the_verifier_and_can_turn_it_off():
         process.stop()
 
 
-STALE_IDENTITY_PORT = 6463
+STALE_IDENTITY_PORT = free_port()
 SYNC = utils.frontend(b"S", b"")
 FLUSH = utils.frontend(b"H", b"")
 
@@ -1046,7 +1047,7 @@ def test_a_set_prepared_before_a_reload_is_verified_again():
     assert REFUSED_TOKEN not in process.logs()
 
 
-STALE_PORTAL_PORT = 6464
+STALE_PORTAL_PORT = free_port()
 STALE_PLAN = (
     "XX000",
     "the pool's configuration changed after the statement was planned, send it again",
@@ -1187,8 +1188,8 @@ def test_a_portal_bound_before_a_reload_is_refused():
         process.stop()
 
 
-LIFECYCLE_PORT = 6476
-LIFECYCLE_METRICS_PORT = 9961
+LIFECYCLE_PORT = free_port()
+LIFECYCLE_METRICS_PORT = free_port(max_port=32767)
 START_SECRET = "configured-plugin-start-sentinel-77ab"
 
 
@@ -1254,8 +1255,8 @@ def test_a_plugin_that_fails_to_start_stops_pgcat():
     assert "Waiting for clients" not in output
 
 
-WITHHOLD_PORT = 6465
-WITHHOLD_RELOAD_PORT = 6466
+WITHHOLD_PORT = free_port()
+WITHHOLD_RELOAD_PORT = free_port()
 WITHHELD = "the server's message is withheld: it can quote protected values"
 ROW_SENTINEL = "configured-plugin-row-sentinel-7a3e"
 NOTICE_TABLE = "configured_withheld_notice_3c1f"
@@ -1367,7 +1368,7 @@ def test_a_reload_that_changes_withholding_ends_held_sessions(extended, turns_on
         collector.close()
 
 
-WITHHOLD_COPY_PORT = 6482
+WITHHOLD_COPY_PORT = free_port()
 
 
 def test_a_reload_that_ends_a_session_mid_copy_leaves_the_copy_no_span():
@@ -1410,7 +1411,7 @@ def test_a_reload_that_ends_a_session_mid_copy_leaves_the_copy_no_span():
         collector.close()
 
 
-WITHHOLD_WAIT_PORT = 6481
+WITHHOLD_WAIT_PORT = free_port()
 
 
 @pytest.mark.parametrize("extended", [False, True])
@@ -1497,7 +1498,7 @@ def test_a_reload_that_changes_withholding_refuses_a_statement_waiting_for_a_ser
         process.stop()
 
 
-RECHECK_PORT = 6468
+RECHECK_PORT = free_port()
 # The pool's settings for the testing plugin, which doesn't verify identities.
 TESTING_OFF = """
 [pools.verified.plugins.testing]
@@ -1668,7 +1669,7 @@ def test_a_verifier_unavailable_after_a_reload_fails_statements_fast(extended):
     statements at the hook timeout with PH001, never running them with the old
     identity, and is asked again at each; once it answers the same, the
     session goes on, in a transaction too."""
-    port = RECHECK_PORT + 1
+    port = free_port()
     process = utils.PgcatProcess(identity_config(port), port, binary=BINARY)
 
     def reload(extra=""):
@@ -1708,7 +1709,7 @@ def test_a_verifier_unavailable_after_a_reload_fails_statements_fast(extended):
         process.stop()
 
 
-MID_COPY_RECHECK_PORT = 6483
+MID_COPY_RECHECK_PORT = free_port()
 
 
 @pytest.mark.parametrize("end", [b"S", b"H"])
@@ -1763,8 +1764,8 @@ def test_a_sync_or_flush_refused_during_an_extended_copy_leaves_the_copy_its_spa
     assert "pgcat.refused" not in span["attributes"]
 
 
-REFUSED_RECHECK_PORT = 6480
-REFUSED_RECHECK_METRICS_PORT = 9963
+REFUSED_RECHECK_PORT = free_port()
+REFUSED_RECHECK_METRICS_PORT = free_port(max_port=32767)
 
 
 @pytest.mark.parametrize("extended", [False, True])
@@ -1814,7 +1815,7 @@ def test_an_identity_set_buffered_across_a_verifier_reload_is_refused(after):
     Sync, or at a Flush: the SET would keep that verification. Whether
     another Execute, the Sync or a Flush is the first message after the
     reload."""
-    port = RECHECK_PORT + 2
+    port = free_port()
     unverified = identity_config(port).replace("verify_identity = true", "verify_identity = false")
     process = utils.PgcatProcess(unverified, port, binary=BINARY)
     set_acme = parse(b"set", "SET PGCAT_IDENTITY = 'synthetic:acme'")
@@ -1847,7 +1848,7 @@ def test_an_identity_set_buffered_across_a_verifier_reload_is_refused(after):
         process.stop()
 
 
-EXPIRY_PORT = 6479
+EXPIRY_PORT = free_port()
 
 
 @pytest.mark.parametrize("extended", [False, True])

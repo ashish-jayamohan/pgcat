@@ -32,7 +32,7 @@ ROWS = [
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("df_numeric_arith", port=6554)
+    sharded = Sharded("df_numeric_arith")
     sharded.create(SCHEMA).load(
         {"vals": (["customer_id", "grp", "k", "i", "r", "d", "n2"], ROWS)}
     )

@@ -11,15 +11,15 @@ import threading
 import pytest
 
 import utils
-from utils import frontend
+from utils import free_port, frontend
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PGCAT_TEST_PLUGINS") != "1",
     reason="needs pgcat built with --features test-plugins and PGCAT_TEST_PLUGINS=1",
 )
 
-PORT = 6458
-FAKE_PORT = 6459
+PORT = free_port()
+FAKE_PORT = free_port()
 DB = "malformed_db"
 # The testing plugin drops the last column of rows read from it.
 TABLE = "malformed_rows"

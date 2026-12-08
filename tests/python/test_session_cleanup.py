@@ -11,8 +11,9 @@ import psycopg
 import pytest
 
 import utils
+from utils import free_port
 
-PORT = 6731
+PORT = free_port()
 SUPERUSER = ("postgres", "postgres")
 
 

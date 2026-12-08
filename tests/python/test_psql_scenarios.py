@@ -38,8 +38,9 @@ import psycopg2
 import pytest
 
 import utils
+from utils import free_port
 
-PORT = 6450
+PORT = free_port()
 PG_HOST = "127.0.0.1"
 PG_PORT = 5432
 DIRECT_DB = "shard0"

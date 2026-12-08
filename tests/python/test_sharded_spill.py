@@ -100,7 +100,6 @@ def spill_cluster(tmp_path_factory):
     tmp_dir = tmp_path_factory.mktemp("pgcat_spill")
     cluster = Sharded(
         "spill",
-        port=6560,
         pool="scatter_memory_limit = 524288",
     )
     cluster.pgcat.log_level = "debug"
@@ -184,7 +183,6 @@ def test_rss_stays_bounded_when_spilling(tmp_path):
     limit = 1024 * 1024  # 1 MiB
     cluster = Sharded(
         "spill_rss",
-        port=6561,
         pool=f"scatter_memory_limit = {limit}",
     )
     cluster.pgcat.log_level = "debug"
@@ -255,7 +253,6 @@ def test_disk_limit_fails_with_54000_and_cleans_up(tmp_path):
     tmp_dir.mkdir()
     cluster = Sharded(
         "spill_diskcap",
-        port=6562,
         pool=(
             "scatter_memory_limit = 262144\n"
             "scatter_disk_limit = 262144\n"
@@ -295,13 +292,13 @@ def test_unspillable_operator_fails_with_54000(spill_cluster):
 
 
 @pytest.mark.parametrize(
-    "label,port,pool",
+    "label,pool",
     [
-        ("spilling", 6563, "scatter_memory_limit = 524288"),
-        ("default", 6564, ""),
+        ("spilling", "scatter_memory_limit = 524288"),
+        ("default", ""),
     ],
 )
-def test_filtered_outer_semi_anti_joins_match_reference(tmp_path, label, port, pool):
+def test_filtered_outer_semi_anti_joins_match_reference(tmp_path, label, pool):
     """LEFT, RIGHT, FULL, SEMI, and ANTI non-key joins with an extra non-equi
     filter, NULL keys, and duplicates match the unsharded reference both when
     spilling (SortMergeJoin) and at the default memory limit (HashJoin)."""
@@ -334,7 +331,7 @@ def test_filtered_outer_semi_anti_joins_match_reference(tmp_path, label, port, p
         (iid, ((iid * 13) % 1000) + 1, tags[(iid * 3) % len(tags)], (iid * 11) % 50, pad)
         for iid in range(1, 1001)
     ]
-    cluster = Sharded(f"spill_join_{label}", port=port, pool=pool)
+    cluster = Sharded(f"spill_join_{label}", pool=pool)
     cluster.pgcat.log_level = "debug"
     cluster.pgcat.env["TMPDIR"] = str(tmp_dir)
     cluster.create(schema).load(

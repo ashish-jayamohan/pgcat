@@ -20,12 +20,6 @@ import pytest
 from sharded import PROTOCOLS, SCHEMA, Sharded, rows
 from utils import error_fields, frontend, raw_connection
 
-PORT = 6590
-NO_TWO_PHASE_PORT = 6591
-ONE_CONNECTION_PORT = 6592
-SESSION_PORT = 6593
-PLUGIN_PORT = 6594
-
 # A table whose unique constraint is checked at COMMIT, on every shard.
 NOTES = """
 CREATE TABLE notes (
@@ -41,8 +35,8 @@ CONTROL = ("BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "SET"
 fresh = itertools.count(1_000_000)
 
 
-def cluster_of(name, port, **kwargs):
-    return Sharded(name, port, **kwargs).create(SCHEMA + NOTES).load(rows())
+def cluster_of(name, **kwargs):
+    return Sharded(name, **kwargs).create(SCHEMA + NOTES).load(rows())
 
 
 def fresh_rows(cluster):
@@ -58,9 +52,9 @@ def fresh_rows(cluster):
 def started():
     clusters = {}
 
-    def start(name, port, **kwargs):
+    def start(name, **kwargs):
         if name not in clusters:
-            clusters[name] = cluster_of(name, port, **kwargs).start()
+            clusters[name] = cluster_of(name, **kwargs).start()
         return fresh_rows(clusters[name])
 
     yield start
@@ -70,19 +64,19 @@ def started():
 
 @pytest.fixture
 def cluster(started):
-    return started("txn", PORT)
+    return started("txn")
 
 
 @pytest.fixture
 def no_two_phase(started):
-    return started("txn_one_phase", NO_TWO_PHASE_PORT, two_phase_commit=False)
+    return started("txn_one_phase", two_phase_commit=False)
 
 
 @pytest.fixture
 def one_connection(started):
     """A pool with one connection of each shard, so the next client gets the
     connections the last one had."""
-    return started("txn_one_conn", ONE_CONNECTION_PORT, pool_size=1)
+    return started("txn_one_conn", pool_size=1)
 
 
 def keys(cluster):
@@ -838,7 +832,7 @@ def documented_refusal(cluster, protocol):
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 def test_session_mode_refuses_every_shard_statements(protocol):
-    cluster = cluster_of("txn_session", SESSION_PORT)
+    cluster = cluster_of("txn_session")
     cluster.pgcat.write_config(
         cluster.config.replace('pool_mode = "transaction"', 'pool_mode = "session"')
     )
@@ -852,7 +846,7 @@ def test_session_mode_refuses_every_shard_statements(protocol):
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 def test_a_pool_with_plugins_refuses_every_shard_statements(protocol):
     plugin = "\n[pools.txn_plugin.plugins.testing]\nenabled = true\n"
-    cluster = cluster_of("txn_plugin", PLUGIN_PORT, pool=plugin)
+    cluster = cluster_of("txn_plugin", pool=plugin)
     cluster.start()
     try:
         documented_refusal(cluster, protocol)

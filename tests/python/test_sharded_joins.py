@@ -7,12 +7,10 @@ import pytest
 
 from sharded import PG_HOST, PG_PORT, SCHEMA, USER, Sharded, _answer, _same, _show, rows, running
 
-PORT = 6570
-
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("sharded_joins", port=PORT).create(SCHEMA).load(rows())
+    sharded = Sharded("sharded_joins").create(SCHEMA).load(rows())
     with running(sharded) as running_cluster:
         yield running_cluster
 
@@ -37,7 +35,7 @@ def _check_asyncpg(cluster, sql, *args, ordered=False):
 
     async def run():
         ref = await asyncpg.connect(
-            host=PG_HOST, port=PG_PORT, user=USER, password=USER, database=cluster.ref_db
+            host=PG_HOST, user=USER, password=USER, database=cluster.ref_db
         )
         pgcat = await asyncpg.connect(
             host=PG_HOST, port=cluster.port, user=USER, password=USER, database=cluster.name

@@ -41,7 +41,7 @@ ROWS = [
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("unconstrained_numeric", port=6554)
+    sharded = Sharded("unconstrained_numeric")
     sharded.create(SCHEMA).load(
         {"nums": (["customer_id", "grp", "rank_key", "val"], ROWS)}
     )

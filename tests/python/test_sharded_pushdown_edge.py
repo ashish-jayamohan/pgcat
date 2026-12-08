@@ -120,7 +120,7 @@ def _check_binary(cluster, sql, params=None, ordered=False, ref_sql=None):
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("sharded_pushdown_edge", port=6579).create(SCHEMA)
+    sharded = Sharded("sharded_pushdown_edge").create(SCHEMA)
 
     # Determine actual shard placement for candidate keys so shard skew is exact.
     with sharded.ref() as ref:

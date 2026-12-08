@@ -12,23 +12,20 @@ from sharded import PG_HOST, PG_PORT, PIPELINED, PROTOCOLS, SCHEMA, SHARDS, Shar
 from utils import admin_reload
 
 NAME = "twophase"
-PORT = 6690
-PORT_WITHOUT_2PC = 6691
-PORT_WITH_TIMEOUT = 6692
 
 DECISIONS = "public.pgcat_decisions"
 
 
 @pytest.fixture(scope="module")
 def cluster():
-    with running(Sharded(NAME, port=PORT).create(SCHEMA).load(rows())) as cluster:
+    with running(Sharded(NAME).create(SCHEMA).load(rows())) as cluster:
         yield cluster
 
 
 @pytest.fixture(scope="module")
 def cluster_without_2pc(cluster):
     """The same databases, behind a pgcat without `two_phase_commit`."""
-    with running(Sharded(NAME, port=PORT_WITHOUT_2PC, two_phase_commit=False)) as other:
+    with running(Sharded(NAME, two_phase_commit=False)) as other:
         yield other
 
 
@@ -36,7 +33,7 @@ def cluster_without_2pc(cluster):
 def cluster_with_timeout(cluster):
     """The same databases, behind a pgcat whose statements time out after a
     second."""
-    other = Sharded(NAME, port=PORT_WITH_TIMEOUT)
+    other = Sharded(NAME)
     other.pgcat.write_config(other.config.replace("statement_timeout = 0", "statement_timeout = 1000"))
     with running(other) as other:
         yield other
@@ -268,10 +265,6 @@ def test_no_route_reaches_the_decisions(cluster, decisions_restored, protocol, r
         assert error.value.sqlstate == "0A000"
 
 
-PORT_ONE_SHARD = 6693
-PORT_ONE_SHARD_2PC = 6695
-PORT_ONE_SHARD_SHARED = 6696
-PORT_LATE_DECISIONS = 6697
 OWNER = "twophase_owner"
 
 
@@ -289,8 +282,7 @@ def one_shard(request):
     or not, and a role whose objects its user may give away or drop."""
     two_phase = request.param
     name = f"{NAME}_one{'_2pc' if two_phase else ''}"
-    port = PORT_ONE_SHARD_2PC if two_phase else PORT_ONE_SHARD
-    sharded = Sharded(name, port=port, two_phase_commit=two_phase).create(SCHEMA)
+    sharded = Sharded(name, two_phase_commit=two_phase).create(SCHEMA)
     sharded.pgcat.write_config(sharded.config.split(f"\n[pools.{name}.shards.1]")[0])
     with sharded.shard(0, user="postgres", password="postgres") as conn:
         conn.execute(f"DROP ROLE IF EXISTS {OWNER}")
@@ -343,8 +335,8 @@ def test_a_pool_without_two_phase_commit_keeps_decisions_it_may_share(cluster):
     dropped, recovery would roll back what was decided to commit. Shards
     may get them after pgcat starts; a pool of one shard that has them when
     it starts keeps them too."""
-    late = Sharded(f"{NAME}_late", port=PORT_LATE_DECISIONS, two_phase_commit=False).create(SCHEMA)
-    one = Sharded(NAME, port=PORT_ONE_SHARD_SHARED, two_phase_commit=False)
+    late = Sharded(f"{NAME}_late", two_phase_commit=False).create(SCHEMA)
+    one = Sharded(NAME, two_phase_commit=False)
     one.pgcat.write_config(one.config.split(f"\n[pools.{NAME}.shards.1]")[0])
     with cluster.shard(0) as conn:
         wait_for(lambda: conn.execute(f"SELECT to_regclass('{DECISIONS}')").fetchone() != (None,))
@@ -471,12 +463,9 @@ def test_a_commit_that_times_out_ends_as_the_decision_says(cluster, cluster_with
     cluster.check_data()
 
 
-PORT_OTHER_SHARDS = 6694
-
-
 def with_shards(databases):
     """Another pgcat of the pool, whose shards are `databases`, in order."""
-    other = Sharded(NAME, port=PORT_OTHER_SHARDS)
+    other = Sharded(NAME)
     head = other.config.split(f"\n[pools.{NAME}.shards.0]")[0]
     shards = "".join(
         f'\n[pools.{NAME}.shards.{i}]\nservers = [["{PG_HOST}", {PG_PORT}, "primary"]]\n'
@@ -539,17 +528,13 @@ def test_recovery_finds_the_deciding_shard_after_the_shards_are_reordered(cluste
     cluster.check_data()
 
 
-
-PORT_ONE_CONNECTION = 6695
-
-
 def test_recovery_runs_without_the_startup_settings_of_the_last_client(cluster, cluster_with_timeout):
     """Recovery runs on the pool's server connections, which the last client
     left with its startup settings: not with its default_transaction_read_only,
     which would refuse the decision recovery writes."""
     cluster.stop()
     cluster_with_timeout.stop()
-    one = Sharded(NAME, port=PORT_ONE_CONNECTION, pool_size=1)
+    one = Sharded(NAME, pool_size=1)
     name = None
     try:
         with running(one):
@@ -585,7 +570,7 @@ def test_the_schema_is_read_without_the_client_encoding_of_the_last_client(clust
     for shard in range(SHARDS):
         with cluster.shard(shard) as conn:
             conn.execute(f"CREATE TABLE {table} (customer_id bigint)")
-    one = Sharded(NAME, port=PORT_ONE_CONNECTION, pool_size=1)
+    one = Sharded(NAME, pool_size=1)
     try:
         with running(one):
             # The schema is read on the first shard.
@@ -593,7 +578,7 @@ def test_the_schema_is_read_without_the_client_encoding_of_the_last_client(clust
             with one.connect(client_encoding="LATIN1") as conn:
                 found = conn.execute(f"SELECT 1 FROM customers WHERE customer_id = {first}")
                 assert found.fetchone() == (1,)
-            admin_reload(PORT_ONE_CONNECTION)
+            admin_reload(one.port)
             wait_for(lambda: one.pgcat.logs().count("schema loaded") == 2)
             assert "schema not loaded" not in one.pgcat.logs()
     finally:

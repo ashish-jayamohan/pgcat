@@ -15,9 +15,9 @@ import time
 import psycopg
 import pytest
 
-from utils import PG_HOST as HOST, PgcatProcess, TempPostgres
+from utils import PG_HOST as HOST, PgcatProcess, TempPostgres, free_port
 
-PORT = 6611
+PORT = free_port()
 USER = "sharding_user"
 POOL = "cutover"
 OLD = ["cutover_old0", "cutover_old1"]

@@ -18,14 +18,14 @@ import psycopg2
 import pytest
 
 import utils
-from utils import frontend
+from utils import free_port, frontend
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PGCAT_TEST_PLUGINS") != "1",
     reason="needs pgcat built with --features test-plugins and PGCAT_TEST_PLUGINS=1",
 )
 
-PORT = 6456
+PORT = free_port()
 PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
 DB = "copy_db"
 ROWS = "copy_rows"
@@ -388,7 +388,7 @@ def test_binary_copy_from_asyncpg(pgcat, rows):
     assert stored()[:2] == [(0, "row 0"), (1, "row 1")]
 
 
-STALL_PORT = 6461
+STALL_PORT = free_port()
 
 
 def stall_config(idle_timeout, statement_timeout):

@@ -14,9 +14,9 @@ import psycopg
 import pytest
 
 from sharded import PG_HOST, SUPERUSER, USER
-from utils import PgcatProcess, TempPostgres, wait_for
+from utils import PgcatProcess, TempPostgres, free_port, wait_for
 
-PORT = 6598
+PORT = free_port()
 
 # Superuser: it may set session_replication_role on any version.
 OWNER = "reshard_owner"

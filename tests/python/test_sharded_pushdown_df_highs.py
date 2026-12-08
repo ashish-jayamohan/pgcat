@@ -56,7 +56,7 @@ PARTNERS_ROWS = [
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("pushdown_df_highs", port=6553)
+    sharded = Sharded("pushdown_df_highs")
     sharded.create(SCHEMA).load(
         {
             "items": (

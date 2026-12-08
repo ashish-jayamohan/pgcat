@@ -10,7 +10,6 @@ import pytest
 
 from sharded import PROTOCOLS, SCHEMA, Sharded, _answer, _same, _show, rows, running
 
-PORT = 6515
 
 # A subquery that a shard can't answer alone, so DataFusion does.
 CUSTOMERS = "c.customer_id NOT IN (SELECT o.customer_id FROM orders o WHERE o.amount > 20)"
@@ -25,7 +24,7 @@ INT8 = "c.customer_id * 0 + {}"
 
 @pytest.fixture(scope="module")
 def cluster():
-    with running(Sharded("df_overflow", port=PORT).create(SCHEMA).load(rows())) as cluster:
+    with running(Sharded("df_overflow").create(SCHEMA).load(rows())) as cluster:
         yield cluster
 
 

@@ -32,7 +32,7 @@ CREATE MATERIALIZED VIEW mv_regions AS SELECT region, country FROM regions;
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("guards", port=6520).create(SCHEMA).load(rows(customers=60, orders_each=2))
+    sharded = Sharded("guards").create(SCHEMA).load(rows(customers=60, orders_each=2))
     with running(sharded) as live:
         yield live
 
@@ -40,7 +40,7 @@ def cluster():
 @pytest.fixture(scope="module")
 def views_cluster():
     sharded = (
-        Sharded("guards_views", port=6521)
+        Sharded("guards_views")
         .create(VIEWS_SCHEMA)
         .load(rows(customers=60, orders_each=2))
     )
@@ -309,7 +309,7 @@ def _with_shard0_port(sharded, port):
 
 
 def test_startup_waits_for_schema_load_before_routing():
-    sharded = Sharded("guards_start", port=6522).create(SCHEMA).load(rows(customers=60, orders_each=1))
+    sharded = Sharded("guards_start").create(SCHEMA).load(rows(customers=60, orders_each=1))
     with _DelayProxy(PG_HOST, PG_PORT, delay=0.6, delay_count=1) as proxy:
         sharded.pgcat = _with_shard0_port(sharded, proxy.port)
         with running(sharded) as live:
@@ -326,7 +326,7 @@ def test_startup_waits_for_schema_load_before_routing():
 
 
 def test_restart_immediate_read_and_write_loop():
-    sharded = Sharded("guards_loop", port=6525).create(SCHEMA).load(rows(customers=60, orders_each=1))
+    sharded = Sharded("guards_loop").create(SCHEMA).load(rows(customers=60, orders_each=1))
     for i in range(5):
         sharded.pgcat = PgcatProcess(sharded.config, sharded.port)
         with running(sharded) as live:
@@ -349,7 +349,7 @@ def test_failed_schema_load_at_startup_refuses_queries():
     sock.close()
 
     sharded = (
-        Sharded("guards_fail", port=6523, pool="connect_timeout = 500")
+        Sharded("guards_fail", pool="connect_timeout = 500")
         .create(SCHEMA)
         .load(rows(customers=60, orders_each=1))
     )
@@ -365,7 +365,7 @@ def test_failed_schema_load_at_startup_refuses_queries():
 
 def test_reload_and_sighup_keep_old_schema_until_new_loads():
     sharded = (
-        Sharded("guards_reload", port=6524, pool="connect_timeout = 1500\nidle_timeout = 40000")
+        Sharded("guards_reload", pool="connect_timeout = 1500\nidle_timeout = 40000")
         .create(SCHEMA)
         .load(rows(customers=60, orders_each=1))
     )
@@ -427,7 +427,7 @@ def test_reload_and_sighup_keep_old_schema_until_new_loads():
 def test_kill9_restart_never_reads_partial_shard():
     """After SIGKILL + restart, an unkeyed aggregate looped from the instant
     the port opens must always match the reference sum, never one shard's."""
-    s = Sharded("guards_kill9", port=6525).create(SCHEMA).load(rows(customers=100, orders_each=1))
+    s = Sharded("guards_kill9").create(SCHEMA).load(rows(customers=100, orders_each=1))
     with s.ref() as ref:
         expected = ref.execute("SELECT sum(score) FROM customers").fetchall()
 
@@ -794,7 +794,7 @@ CREATE TABLE ci_items (
 
 
 def test_nondeterministic_collation_refuses_cross_shard_merge():
-    sharded = Sharded("guards_ci", port=6529).create(CI_SCHEMA).load(rows(customers=9, orders_each=1))
+    sharded = Sharded("guards_ci").create(CI_SCHEMA).load(rows(customers=9, orders_each=1))
     # Insert case-variants of the same labels across different shards (customers 1..9).
     labels = ["Alpha", "alpha", "ALPHA", "Beta", "beta", "Gamma", "gamma", "Delta", "delta"]
     with running(sharded) as live:
@@ -838,7 +838,6 @@ def _prepared_xacts(shard_dbs):
     for db in shard_dbs:
         with psycopg.connect(
             host=PG_HOST,
-            port=PG_PORT,
             dbname=db,
             user="sharding_user",
             password="sharding_user",
@@ -852,16 +851,15 @@ def _prepared_xacts(shard_dbs):
 
 
 def test_statement_timeout_cancels_shards_and_rolls_back_prepared():
-    sharded = Sharded("guards_stmt_timeout", port=6530).create(SCHEMA).load(rows(customers=9, orders_each=2))
+    sharded = Sharded("guards_stmt_timeout").create(SCHEMA).load(rows(customers=9, orders_each=2))
     sharded.config = sharded.config.replace("statement_timeout = 0", "statement_timeout = 500")
-    sharded.pgcat = PgcatProcess(sharded.config, 6530)
+    sharded.pgcat = PgcatProcess(sharded.config, sharded.port)
 
     with running(sharded) as live:
         # Hold a row lock on shard 1 so shard 0 finishes UPDATE + PREPARE TRANSACTION
         # while shard 1 blocks on UPDATE with a queued PREPARE TRANSACTION behind it.
         blocker = psycopg.connect(
             host=PG_HOST,
-            port=PG_PORT,
             dbname=sharded.shard_dbs[1],
             user="sharding_user",
             password="sharding_user",
@@ -887,7 +885,5 @@ def test_statement_timeout_cancels_shards_and_rolls_back_prepared():
         time.sleep(0.3)
         assert _prepared_xacts(sharded.shard_dbs) == []
         live.check_data()
-
-
 
 

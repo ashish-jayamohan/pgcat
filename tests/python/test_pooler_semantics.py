@@ -22,10 +22,11 @@ import psycopg2
 import pytest
 
 import utils
+from utils import free_port
 
 PSQL = utils.find_psql()
 
-PORT = 6451
+PORT = free_port()
 PG = "postgres://postgres:postgres@127.0.0.1:5432/shard0"
 CONNECT_TIMEOUT_MS = 500
 IDLE_IN_TRANSACTION_MS = 1500

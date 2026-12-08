@@ -31,7 +31,7 @@ ROWS = [
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("df_interval_scale", port=6554)
+    sharded = Sharded("df_interval_scale")
     sharded.create(SCHEMA).load(
         {"events": (["customer_id", "grp", "k", "placed", "balance"], ROWS)}
     )

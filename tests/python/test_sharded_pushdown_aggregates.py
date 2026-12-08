@@ -9,7 +9,6 @@ import pytest
 
 from sharded import PIPELINED, PROTOCOLS, SCHEMA, Sharded, _answer, _same, _show, rows
 
-PORT = 6540
 
 # Floats and integers of every width, for the types avg returns.
 READINGS = """
@@ -190,7 +189,7 @@ def moments():
 
 @pytest.fixture(scope="module")
 def cluster():
-    cluster = Sharded("pushagg", port=PORT).create(SCHEMA + READINGS + SPECIALS + MOMENTS + WORDS + REALS + NUMS)
+    cluster = Sharded("pushagg").create(SCHEMA + READINGS + SPECIALS + MOMENTS + WORDS + REALS + NUMS)
     cluster.load(rows()).load(readings()).load(specials()).load(moments()).load(words()).load(reals()).load(nums()).start()
     yield cluster
     cluster.stop()
@@ -268,7 +267,6 @@ def test_avg_in_binary(cluster):
 )
 def test_floats_of_any_size(cluster, sql):
     cluster.check(sql)
-
 
 
 @pytest.mark.parametrize(
@@ -643,7 +641,7 @@ def test_negative_limit_and_offset_parameters_fail_as_postgres(cluster, params):
 @pytest.fixture(scope="module")
 def small_cluster():
     """A pgcat with 4 kB to hold the groups it sorts in."""
-    cluster = Sharded("pushaggmem", port=PORT + 3, pool="scatter_memory_limit = 4096")
+    cluster = Sharded("pushaggmem", pool="scatter_memory_limit = 4096")
     cluster.create(SCHEMA).load(rows()).start()
     yield cluster
     cluster.stop()

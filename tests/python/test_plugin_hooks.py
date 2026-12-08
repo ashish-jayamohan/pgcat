@@ -16,13 +16,14 @@ import psycopg2
 import pytest
 
 import utils
+from utils import free_port
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PGCAT_TEST_PLUGINS") != "1",
     reason="needs pgcat built with --features test-plugins and PGCAT_TEST_PLUGINS=1",
 )
 
-PORT = 6440
+PORT = free_port()
 DB = "plugin_db"
 
 CONFIG = f"""

@@ -16,8 +16,9 @@ import psycopg
 import pytest
 
 import utils
+from utils import free_port
 
-PORT = 6732
+PORT = free_port()
 PSQL = os.path.join(os.environ.get("PG_BIN", "/usr/lib/postgresql/14/bin"), "psql")
 # int4pl(int4, int4), the function behind +, at the same OID on every Postgres.
 INT4PL = 177

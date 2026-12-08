@@ -7,8 +7,6 @@ import pytest
 
 from sharded import PROTOCOLS, SCHEMA, Sharded, _answer, _same, rows, running
 
-PORT = 6577
-AVG_PORT = 6578
 
 AVG_SCHEMA = """
 CREATE TABLE measurements (
@@ -44,14 +42,14 @@ def _avg_rows():
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("sharded_slow_shapes", port=PORT).create(SCHEMA).load(rows())
+    sharded = Sharded("sharded_slow_shapes").create(SCHEMA).load(rows())
     with running(sharded) as running_cluster:
         yield running_cluster
 
 
 @pytest.fixture(scope="module")
 def avg_cluster():
-    sharded = Sharded("sharded_slow_avg", port=AVG_PORT).create(AVG_SCHEMA).load(_avg_rows())
+    sharded = Sharded("sharded_slow_avg").create(AVG_SCHEMA).load(_avg_rows())
     with running(sharded) as running_cluster:
         yield running_cluster
 

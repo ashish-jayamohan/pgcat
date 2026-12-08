@@ -19,7 +19,6 @@ import pytest
 from sharded import SCHEMA, SHARDS, Sharded, rows, running
 from utils import frontend, raw_connection
 
-PORT = 6589
 
 HELD = 4242
 HOLD_BACK = f"""
@@ -39,7 +38,7 @@ LAST = SHARDS - 1
 def started(statement_timeout=0):
     """Anew for each test, so that a write an interruption failed to stop
     doesn't show in the next test. `statement_timeout` is pgcat's, in ms."""
-    cluster = Sharded("interrupted", port=PORT, pool_size=1).create(SCHEMA + HOLD_BACK).load(rows())
+    cluster = Sharded("interrupted", pool_size=1).create(SCHEMA + HOLD_BACK).load(rows())
     cluster.pgcat.write_config(
         cluster.config.replace("statement_timeout = 0", f"statement_timeout = {statement_timeout}")
     )

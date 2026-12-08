@@ -8,7 +8,6 @@ import pytest
 
 from sharded import SCHEMA, Sharded, _answer, _same, _show, rows, running
 
-PORT = 6502
 
 JOINED = "FROM customers c JOIN orders o ON o.customer_id = c.customer_id"
 # A subquery that a shard can't answer alone, so DataFusion does.
@@ -17,7 +16,7 @@ NOT_IN = "c.customer_id NOT IN (SELECT o.customer_id FROM orders o WHERE o.amoun
 
 @pytest.fixture(scope="module")
 def cluster():
-    with running(Sharded("simple_describe", port=PORT).create(SCHEMA).load(rows())) as cluster:
+    with running(Sharded("simple_describe").create(SCHEMA).load(rows())) as cluster:
         yield cluster
 
 

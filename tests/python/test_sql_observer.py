@@ -23,14 +23,15 @@ import psycopg2
 import pytest
 
 import utils
+from utils import free_port
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PGCAT_TEST_PLUGINS") != "1",
     reason="needs pgcat built with --features test-plugins and PGCAT_TEST_PLUGINS=1",
 )
 
-PORT = 6442
-METRICS_PORT = 9942
+PORT = free_port()
+METRICS_PORT = free_port(max_port=32767)
 # The Postgres the pools connect to (the repo fixtures use 5432).
 PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
 DB = "observed_db"
@@ -1181,8 +1182,8 @@ def test_pools_not_observing_say_so(pgcat):
     assert set(counts.values()) == {None}
 
 
-RELOAD_PORT = 6443
-RELOAD_METRICS_PORT = 9943
+RELOAD_PORT = free_port()
+RELOAD_METRICS_PORT = free_port(max_port=32767)
 RELOAD_DB = "reloaded_db"
 
 
@@ -1237,8 +1238,8 @@ def test_reload_turns_observing_on_and_off_and_keeps_counts():
         process.stop()
 
 
-RACE_PORT = 6444
-RACE_METRICS_PORT = 9944
+RACE_PORT = free_port()
+RACE_METRICS_PORT = free_port(max_port=32767)
 RACE_DB = "race_db"
 
 
@@ -1814,8 +1815,8 @@ def test_relations_are_not_counted_without_the_parser_or_the_observer(pgcat):
     conn.close()
 
 
-CHANGE_PORT = 6445
-CHANGE_METRICS_PORT = 9945
+CHANGE_PORT = free_port()
+CHANGE_METRICS_PORT = free_port(max_port=32767)
 
 
 def change_config(cache_size):

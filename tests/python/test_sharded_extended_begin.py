@@ -17,13 +17,12 @@ import pytest
 
 from sharded import SCHEMA, SHARDS, Sharded, rows, running
 
-PORT = 6510
 LOOPS = 8  # psycopg prepares a statement at its 5th run
 
 
 @pytest.fixture(scope="module")
 def cluster():
-    with running(Sharded("extended_begin", port=PORT).create(SCHEMA).load(rows())) as cluster:
+    with running(Sharded("extended_begin").create(SCHEMA).load(rows())) as cluster:
         yield cluster
 
 

@@ -21,13 +21,14 @@ import psycopg2
 import pytest
 
 import utils
+from utils import free_port
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PGCAT_TEST_PLUGINS") != "1",
     reason="needs pgcat built with --features test-plugins and PGCAT_TEST_PLUGINS=1",
 )
 
-PORT = 6441
+PORT = free_port()
 DB = "identity_db"
 SESSION_DB = "identity_session_db"
 # No tenant parameter, parser or plugins: pgcat still keeps the token from the server.

@@ -7,12 +7,10 @@ import pytest
 
 from sharded import PROTOCOLS, SCHEMA, Sharded, _answer, _same, _show, rows, running
 
-PORT = 6552
-
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("pushb_distinct_expr", port=PORT).create(SCHEMA).load(rows())
+    sharded = Sharded("pushb_distinct_expr").create(SCHEMA).load(rows())
     with running(sharded) as running_cluster:
         yield running_cluster
 

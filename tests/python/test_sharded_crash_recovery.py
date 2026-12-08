@@ -18,9 +18,6 @@ import pytest
 from sharded import PG_HOST, PG_PORT, SCHEMA, SUPERUSER, USER, Sharded, rows
 from utils import TempPostgres, frontend, raw_connection, wait_for
 
-PORT = 6596
-SECOND_PORT = 6597
-
 # Checked as the transaction prepares or commits: waits while someone
 # holds the advisory lock HELD of the shard.
 HELD = 4242
@@ -39,7 +36,7 @@ BUMP = "UPDATE customers SET score = coalesce(score, 0) + 1 WHERE customer_id = 
 
 @pytest.fixture
 def cluster():
-    cluster = Sharded("crash", PORT).create(SCHEMA).load(rows())
+    cluster = Sharded("crash").create(SCHEMA).load(rows())
     for shard in range(3):
         with cluster.shard(shard) as conn:
             conn.execute(HOLD_BACK)
@@ -312,7 +309,7 @@ def test_a_prepared_shard_down_while_pgcat_recovers(cluster):
 
 def second(cluster):
     """Another pgcat with the same pool, on its own port."""
-    return Sharded(cluster.name, SECOND_PORT).start()
+    return Sharded(cluster.name).start()
 
 
 def test_a_second_pgcat_leaves_a_commit_going_on_alone(cluster):
@@ -452,10 +449,10 @@ class DeciderApart(Sharded):
     """Shard `apart` on a Postgres of its own, `decider`: by default shard 2,
     which decides a transaction that reached the shards in order."""
 
-    def __init__(self, name, port, decider, apart=2):
+    def __init__(self, name, decider, apart=2):
         self.decider = decider
         self.apart = apart
-        super().__init__(name, port)
+        super().__init__(name)
         here = f'servers = [["{PG_HOST}", {PG_PORT}, "primary"]]\ndatabase = "{self.shard_dbs[apart]}"'
         assert here in self.config
         there = here.replace(str(PG_PORT), str(decider.port), 1)
@@ -478,7 +475,7 @@ class DeciderApart(Sharded):
 def apart(shard):
     postgres = decider_postgres()
     try:
-        cluster = DeciderApart("crash_apart", PORT, postgres, shard).create(SCHEMA).load(rows())
+        cluster = DeciderApart("crash_apart", postgres, shard).create(SCHEMA).load(rows())
         for shard in range(3):
             with cluster.shard(shard) as conn:
                 conn.execute(HOLD_BACK)
@@ -533,7 +530,7 @@ def test_a_decision_outlasts_a_shard_that_left_the_pool(participant_apart):
     back, its own commits too."""
     cluster = participant_apart
     assert killed_once_decided(cluster) == 2
-    without = Sharded(cluster.name, SECOND_PORT)
+    without = Sharded(cluster.name)
     head = without.config.split(f"\n[pools.{cluster.name}.shards.0]")[0]
     shards = "".join(
         f'\n[pools.{cluster.name}.shards.{i}]\nservers = [["{PG_HOST}", {PG_PORT}, "primary"]]\n'

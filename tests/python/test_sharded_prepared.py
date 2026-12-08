@@ -17,7 +17,6 @@ import pytest
 from sharded import SHARDS, Sharded, SCHEMA, rows, running
 from utils import error_fields, frontend, raw_connection
 
-PORT = 6500
 CLIENTS = 6
 RUNS = 200
 SQL = "SELECT sum(score) FROM customers"
@@ -31,7 +30,7 @@ AS $$BEGIN EXECUTE 'DEALLOCATE ALL'; RETURN 1; END$$;
 
 @pytest.fixture(scope="module")
 def cluster():
-    cluster = Sharded("prepared_cache", port=PORT).create(SCHEMA + DROP_ALL).load(rows())
+    cluster = Sharded("prepared_cache").create(SCHEMA + DROP_ALL).load(rows())
     with running(cluster):
         yield cluster
 
@@ -104,7 +103,7 @@ def test_a_statement_is_prepared_again_after_a_transaction_rolls_back(cluster):
 def one_connection():
     """One server for each shard: every client's statement meets what the
     one before it left there."""
-    cluster = Sharded("prepared_cache_one", port=PORT + 1, pool_size=1)
+    cluster = Sharded("prepared_cache_one", pool_size=1)
     cluster.create(SCHEMA).load(rows())
     with running(cluster):
         yield cluster
@@ -186,7 +185,7 @@ def test_a_statement_parsed_in_a_refused_batch_stays(cluster, held):
     # in a transaction: Postgres would have run its Parse, so s1 stays.
     with cluster.ref() as ref:
         page = [str(row[0]) for row in ref.execute(PAGE.replace("$1", "3").replace("$2", "7"))]
-    sock, message = raw_connection(PORT, cluster.name, timeout=10)
+    sock, message = raw_connection(cluster.port, cluster.name, timeout=10)
     if held:
         # The transaction holds the server of one shard.
         sock.sendall(query("BEGIN"))

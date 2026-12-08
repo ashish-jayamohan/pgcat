@@ -10,8 +10,9 @@ import psycopg2
 import pytest
 
 import utils
+from utils import free_port
 
-PORT = 6447
+PORT = free_port()
 BINARY = os.environ.get(
     "PGCAT_REGISTERED_PLUGIN_BINARY", "./target/debug/examples/registered_plugin"
 )
@@ -56,7 +57,7 @@ def pgcat():
 
 @pytest.fixture(params=["text", "structured", "debug"])
 def logging_pgcat(request):
-    port = 6448
+    port = free_port()
     process = utils.PgcatProcess(
         CONFIG.replace(f"port = {PORT}", f"port = {port}"),
         port,
@@ -264,7 +265,7 @@ def test_denial_aborts_explicit_transaction(pgcat):
             assert cursor.fetchone() == (1,)
 
 
-POLICY_PORT = 6449
+POLICY_PORT = free_port()
 POLICY_CONFIG = CONFIG.replace(f"port = {PORT}", f"port = {POLICY_PORT}").replace(
     "query_parser_enabled = false", "query_parser_enabled = true"
 ) + """

@@ -10,9 +10,6 @@ import pytest
 
 from sharded import PG_HOST, PG_PORT, PROTOCOLS, SCHEMA, USER, Sharded, _answer, _same, _show, rows, running
 
-PORT = 6571
-EDGE_PORT = 6572
-BIG_PORT = 6573
 
 EDGE_SCHEMA = """
 CREATE TABLE items (
@@ -59,21 +56,21 @@ def _edge_rows():
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("sharded_sorted", port=PORT).create(SCHEMA).load(rows())
+    sharded = Sharded("sharded_sorted").create(SCHEMA).load(rows())
     with running(sharded) as running_cluster:
         yield running_cluster
 
 
 @pytest.fixture(scope="module")
 def edge_cluster():
-    sharded = Sharded("sharded_sorted_edge", port=EDGE_PORT).create(EDGE_SCHEMA).load(_edge_rows())
+    sharded = Sharded("sharded_sorted_edge").create(EDGE_SCHEMA).load(_edge_rows())
     with running(sharded) as running_cluster:
         yield running_cluster
 
 
 @pytest.fixture(scope="module")
 def big_cluster():
-    sharded = Sharded("sharded_sorted_big", port=BIG_PORT).create(SCHEMA).load(rows(customers=5000))
+    sharded = Sharded("sharded_sorted_big").create(SCHEMA).load(rows(customers=5000))
     with running(sharded) as running_cluster:
         yield running_cluster
 
@@ -110,7 +107,7 @@ def _check_binary_ordered(cluster, sql, params=None, ref_sql=None):
 def _check_asyncpg_ordered(cluster, sql, *args, ref_sql=None):
     async def run():
         ref = await asyncpg.connect(
-            host=PG_HOST, port=PG_PORT, user=USER, password=USER, database=cluster.ref_db
+            host=PG_HOST, user=USER, password=USER, database=cluster.ref_db
         )
         pgcat = await asyncpg.connect(
             host=PG_HOST, port=cluster.port, user=USER, password=USER, database=cluster.name
@@ -528,7 +525,7 @@ def test_infinity_date_and_timestamp_sorted():
         tstz timestamptz
     );
     """
-    sharded = Sharded("sharded_sorted_inf", port=6574).create(schema)
+    sharded = Sharded("sharded_sorted_inf").create(schema)
     inf_rows = [
         (1, "-infinity", "-infinity"),
         (2, "2024-01-01", "2024-01-01 00:00:00+00"),

@@ -17,9 +17,6 @@ import pytest
 from sharded import PROTOCOLS, _answer, SCHEMA, SHARDS, Sharded, rows, running
 
 NAME = "writes"
-PORT = 6580
-PORT_WITHOUT_2PC = 6581
-PORT_WITH_DEFAULTS = 6584
 
 # A statement for every shard that pgcat can't run so, and says so.
 NOT_FOR_SEVERAL_SHARDS = "0A000"
@@ -27,14 +24,14 @@ NOT_FOR_SEVERAL_SHARDS = "0A000"
 
 @pytest.fixture(scope="module")
 def cluster():
-    with running(Sharded(NAME, port=PORT).create(SCHEMA).load(rows())) as cluster:
+    with running(Sharded(NAME).create(SCHEMA).load(rows())) as cluster:
         yield cluster
 
 
 @pytest.fixture(scope="module")
 def cluster_without_2pc(cluster):
     """The same databases, behind a pgcat without `two_phase_commit`."""
-    with running(Sharded(NAME, port=PORT_WITHOUT_2PC, two_phase_commit=False)) as other:
+    with running(Sharded(NAME, two_phase_commit=False)) as other:
         yield other
 
 
@@ -514,7 +511,7 @@ CREATE TABLE notes (customer_id bigint, body text);
 
 @pytest.fixture(scope="module")
 def cluster_with_defaults():
-    with running(Sharded(f"{NAME}_defaults", port=PORT_WITH_DEFAULTS).create(DEFAULTS)) as cluster:
+    with running(Sharded(f"{NAME}_defaults").create(DEFAULTS)) as cluster:
         yield cluster
 
 

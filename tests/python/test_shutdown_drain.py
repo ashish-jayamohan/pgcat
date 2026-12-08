@@ -12,8 +12,9 @@ import psycopg
 import pytest
 
 import utils
+from utils import free_port
 
-PORT = 6485
+PORT = free_port()
 PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
 SPREAD = 5.0
 TIMEOUT = 10.0

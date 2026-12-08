@@ -2,7 +2,7 @@
 reference database holding the same rows. A statement is right when what
 pgcat answers, and what it leaves in the shards, is what the reference does.
 
-    cluster = Sharded("joins", port=6500).create(SCHEMA).load(ROWS).start()
+    cluster = Sharded("joins").create(SCHEMA).load(ROWS).start()
     cluster.check("SELECT region, count(*) FROM customers GROUP BY region")
     cluster.check_write("UPDATE customers SET score = 0 WHERE score < %s", (5,))
 
@@ -24,6 +24,7 @@ from utils import (
     PG_SUPERUSER as SUPERUSER,
     PG_SUPERUSER_PASSWORD as SUPERUSER_PASSWORD,
     PgcatProcess,
+    free_port,
 )
 
 USER = "sharding_user"
@@ -50,40 +51,47 @@ def _connect(dbname, port=PG_PORT, user=USER, password=USER, **kwargs):
 _reserved = {}
 
 
-def _reserve(port):
-    """Waits until no other test run on this machine has a pgcat on `port`.
-    Two runs sharing it would query each other's databases."""
-    if port not in _reserved:
-        lock = open(os.path.join(tempfile.gettempdir(), f"pgcat-test-{port}.lock"), "w")
+def _reserve(name):
+    """Waits until no other test run on this machine uses the databases for `name`.
+    Two runs sharing them would drop each other's databases."""
+    if name not in _reserved:
+        lock = open(os.path.join(tempfile.gettempdir(), f"pgcat-test-{name}.lock"), "w")
         fcntl.flock(lock, fcntl.LOCK_EX)
-        _reserved[port] = lock
+        _reserved[name] = [lock, 1]
+    else:
+        _reserved[name][1] += 1
 
 
-def _release(port):
-    """Lets the next run have `port`: held any longer, two runs that each
-    wait for a port the other has would never end."""
-    lock = _reserved.pop(port, None)
-    if lock:
-        lock.close()
+def _release(name):
+    """Lets the next run have `name`: held any longer, two runs that each
+    wait for a cluster the other has would never end."""
+    entry = _reserved.get(name)
+    if entry:
+        entry[1] -= 1
+        if entry[1] <= 0:
+            _reserved.pop(name)
+            entry[0].close()
 
 
 class Sharded:
     def __init__(
         self,
         name,
-        port,
+        port=None,
         key="customer_id",
         two_phase_commit=True,
         pool="",
         pool_size=10,
         cache_size=500,
     ):
-        """`name` prefixes the databases, `port` is pgcat's, `key` the sharding
-        key's column, `pool` is more settings for the pool, as TOML,
+        """`name` prefixes the databases, `port` is pgcat's (a free port if omitted),
+        `key` the sharding key's column, `pool` is more settings for the pool, as TOML,
         `pool_size` how many connections of each shard it has, and
         `cache_size` how many prepared statements pgcat keeps."""
+        port = free_port() if port is None else port
         self.name = name
         self.port = port
+        self._has_lock = False
         self.key = key
         self.shard_dbs = [f"{name}_shard{i}" for i in range(SHARDS)]
         self.ref_db = f"{name}_ref"
@@ -120,11 +128,16 @@ statement_timeout = 0
 
     # Setup
 
+    def _lock(self):
+        if not self._has_lock:
+            _reserve(self.name)
+            self._has_lock = True
+
     def create(self, schema):
-        """Makes the databases anew, each with `schema` (DDL). The port is
+        """Makes the databases anew, each with `schema` (DDL). The cluster name is
         reserved from here to `stop`: another run of the same test would
         drop these databases under this one."""
-        _reserve(self.port)
+        self._lock()
         with _connect("postgres", user=SUPERUSER, password=SUPERUSER_PASSWORD) as admin:
             for db in self.shard_dbs + [self.ref_db]:
                 admin.execute(f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)')
@@ -183,13 +196,15 @@ statement_timeout = 0
         return shard_of
 
     def start(self):
-        _reserve(self.port)
+        self._lock()
         self.pgcat.start()
         return self
 
     def stop(self):
         self.pgcat.stop()
-        _release(self.port)
+        if self._has_lock:
+            _release(self.name)
+            self._has_lock = False
 
     # Connections
 

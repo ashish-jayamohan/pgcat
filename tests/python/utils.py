@@ -2,6 +2,7 @@ import glob
 import hashlib
 import os
 import pathlib
+import random
 import re
 import shutil
 import signal
@@ -310,11 +311,31 @@ def closed(sock):
     return sock.recv(1) == b""
 
 
-def free_port(host: str = PGCAT_HOST) -> int:
-    """Return an unused TCP port on `host`."""
-    with socket.socket() as sock:
-        sock.bind((host, 0))
-        return sock.getsockname()[1]
+_picked_ports: set[int] = set()
+
+
+def free_port(host: str = PGCAT_HOST, max_port: int | None = None) -> int:
+    """Return an unused TCP port on `host`.
+
+    If `max_port` is given (for config fields typed as i16, e.g.
+    `prometheus_exporter_port`), probe random ports in 10000..max_port.
+    """
+    if max_port is None:
+        with socket.socket() as sock:
+            sock.bind((host, 0))
+            return sock.getsockname()[1]
+    for _ in range(200):
+        candidate = random.randint(10000, max_port)
+        if candidate in _picked_ports:
+            continue
+        with socket.socket() as sock:
+            try:
+                sock.bind((host, candidate))
+            except OSError:
+                continue
+            _picked_ports.add(candidate)
+            return candidate
+    raise RuntimeError(f"could not find a free port <= {max_port}")
 
 
 def pg_bin() -> str:

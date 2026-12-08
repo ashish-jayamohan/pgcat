@@ -6,8 +6,6 @@ import pytest
 
 from sharded import SCHEMA, Sharded, _answer, rows, running
 
-PORT = 6601
-PORT_OF_INTS = 6602
 
 TEXT_KEY = "CREATE TABLE t (id text PRIMARY KEY, v text);"
 KEYS = ["a", "ab", "ab ", "b", "c", "d", "e"]
@@ -15,7 +13,7 @@ KEYS = ["a", "ab", "ab ", "b", "c", "d", "e"]
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("sharded_text_key", port=PORT, key="id", pool='sharding_key_type = "text"')
+    sharded = Sharded("sharded_text_key", key="id", pool='sharding_key_type = "text"')
     sharded.create(TEXT_KEY).load({"t": (["id", "v"], [(key, f"v of {key!r}") for key in KEYS])})
     with running(sharded) as running_cluster:
         yield running_cluster
@@ -23,7 +21,7 @@ def cluster():
 
 @pytest.fixture(scope="module")
 def cluster_of_ints():
-    with running(Sharded("sharded_int_key_casts", port=PORT_OF_INTS).create(SCHEMA).load(rows(customers=60))) as cluster:
+    with running(Sharded("sharded_int_key_casts").create(SCHEMA).load(rows(customers=60))) as cluster:
         yield cluster
 
 

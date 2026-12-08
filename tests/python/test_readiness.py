@@ -10,9 +10,10 @@ import urllib.request
 import psycopg
 
 import utils
+from utils import free_port
 
-PORT = 6443
-METRICS_PORT = 9943
+PORT = free_port()
+METRICS_PORT = free_port(max_port=32767)
 # The Postgres the pools connect to (the repo fixtures use 5432).
 PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
 USER = "sharding_user"

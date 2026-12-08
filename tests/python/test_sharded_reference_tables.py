@@ -12,8 +12,6 @@ import pytest
 from sharded import PROTOCOLS, _answer, SCHEMA, SHARDS, Sharded, rows, running
 
 NAME = "reftables"
-PORT = 6582
-PORT_WITHOUT_2PC = 6583
 
 NOT_FOR_SEVERAL_SHARDS = "0A000"
 SHARDS_DIFFER = "XX001"
@@ -21,14 +19,14 @@ SHARDS_DIFFER = "XX001"
 
 @pytest.fixture(scope="module")
 def cluster():
-    with running(Sharded(NAME, port=PORT).create(SCHEMA).load(rows())) as cluster:
+    with running(Sharded(NAME).create(SCHEMA).load(rows())) as cluster:
         yield cluster
 
 
 @pytest.fixture(scope="module")
 def cluster_without_2pc(cluster):
     """The same databases, behind a pgcat without `two_phase_commit`."""
-    with running(Sharded(NAME, port=PORT_WITHOUT_2PC, two_phase_commit=False)) as other:
+    with running(Sharded(NAME, two_phase_commit=False)) as other:
         yield other
 
 
