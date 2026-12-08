@@ -341,9 +341,8 @@ impl QueryRouter {
     pub fn route_of(&self, ast: &[Statement]) -> Route {
         let mut route = Route::default();
         let schema = self.pool_settings.schema.load();
-        // Guard pgcat's internal two-phase-commit decision table whenever this pool
-        // uses 2PC, spans multiple shards that another pool's 2PC might share, or
-        // already has decisions recorded in its loaded schema.
+        // Another pool may create the decisions table on these servers after the
+        // schema was read, so `schema.decisions` can only be trusted on a one-shard pool.
         if self.pool_settings.two_phase_commit || self.pool_settings.shards > 1 || schema.decisions
         {
             route.refused = ast
@@ -358,9 +357,9 @@ impl QueryRouter {
         let key = self.key_column().unwrap_or_default();
 
         for q in ast {
-            // Replicated writes must reach every shard regardless of any key predicate,
-            // and refused statements, unloaded schemas, key updates, or non-colocated
-            // queries must bypass single-shard routing.
+            // Only applies when `default_shard` is `all`: writes to replicated tables
+            // go to every shard, views of sharded tables are refused, and every key is
+            // ignored before the schema loads.
             let bypass_key = every_shard
                 && (!schema.loaded
                     || scatter::replicates(q, &schema)
@@ -499,7 +498,7 @@ impl QueryRouter {
                 });
             }
         }
-        // Extracted keys contain query literals, so suppress them when redacting queries.
+        // The keys are the query's literals.
         if !self.redact_queries() {
             debug!("Sharding keys found: {:?}", keys);
         }
@@ -526,8 +525,7 @@ impl QueryRouter {
     ) -> Option<BTreeMap<usize, Statement>> {
         let mut part = Statement::InsertStmt(Box::new(insert.clone()));
         let rows = mem::take(&mut values(&mut part)?.values_lists);
-        // Reject `VALUES` clauses with trailing modifiers such as `LIMIT` or `ORDER BY`
-        // that could change which rows are inserted.
+        // Reject `VALUES` clauses with `LIMIT`, `OFFSET`, or anything else after the rows.
         let only_rows = ast::SelectStmt {
             limit_option: ast::LimitOption::Default.into(),
             op: ast::SetOperation::SetopNone.into(),
@@ -575,8 +573,8 @@ impl QueryRouter {
                         .collect(),
                 )
             }
-            // DataFusion runs locally inside pgcat, so send the describe/prepare
-            // probe to one random shard instead of executing on every shard.
+            // pgcat answers it with DataFusion, which reads every shard's rows;
+            // one shard, any, first describes the result.
             Plan::DataFusion => {
                 let any_shard = rand::random_range(0..self.pool_settings.shards);
                 Some(vec![(any_shard, None)])
@@ -661,8 +659,7 @@ impl QueryRouter {
         let written = self.one_shard(&route.keys);
         match (key, written) {
             (Some(NOWHERE), _) | (_, Some(NOWHERE)) => Some(NOWHERE),
-            // If bound and literal keys target different shards, scatter when possible;
-            // otherwise keep the bound key's shard.
+            // Go to every shard if the pool scatters (or refuse); otherwise the bound key's shard.
             (Some(key), Some(written)) if key != written => {
                 self.every_shard(route).is_none().then_some(key)
             }
@@ -690,10 +687,11 @@ impl QueryRouter {
 
     /// Extracts sharding-key values from a Postgres `Bind` (`'B'`) message for the
     /// 1-based parameter indices in `placeholders`, using `types` from the matching
-    /// `Parse` message (`0` or omitted means Postgres infers the type). Returns
-    /// `None` if the message is malformed, a key parameter is `NULL`, or a parameter
-    /// uses a type that Postgres may convert differently from pgcat (such as `numeric`
-    /// with a fraction or `text` for an `int8` key).
+    /// `Parse` message (`0` or omitted means Postgres infers the type). A message
+    /// that is not a `Bind` returns `Some(vec![])`. `None` means the `Bind` may be
+    /// for any shard: the message is malformed, a key parameter is `NULL`, or a
+    /// parameter is not a valid key (so `parameter()` fails, such as `numeric` with
+    /// a fraction or `text` for an `int8` key).
     fn keys_of_bind(
         &self,
         placeholders: &[i16],
@@ -735,10 +733,8 @@ impl QueryRouter {
         let _portal = message_cursor.read_string();
         let _name = message_cursor.read_string();
 
-        // Parameter format codes (`0` = text, `1` = binary): empty means all text,
-        // a single entry applies to every parameter, otherwise one per parameter.
-        // Postgres interprets wire counts as unsigned 16-bit integers, so any
-        // count mismatch causes us to bail out rather than misread a key.
+        // Postgres reads the counts as unsigned 16-bit, as `take_count` does.
+        // A Bind whose counts don't match its bytes may be for any shard, so this returns `None`.
         let formats: Vec<i16> = (0..message_cursor.take_count().ok()?)
             .map(|_| message_cursor.take_i16())
             .collect::<Result<_, _>>()

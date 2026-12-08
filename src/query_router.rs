@@ -98,7 +98,8 @@ pub enum Chose {
     /// Selected by explicit shard number via `SET SHARD` or a `shard_id` comment.
     Shard,
     /// Selected by sharding key via `SET SHARDING KEY` or a `sharding_key` comment.
-    /// The key is retained so the shard can be recomputed if the pool's shard count changes.
+    /// The key is retained so the shard can be recomputed if the shard count or
+    /// sharding function changes.
     Key(Key),
 }
 
@@ -127,10 +128,11 @@ pub struct QueryRouter {
 
     registered_plugins: Arc<PluginRegistry>,
 
-    /// Cached value of `plan_generation()`, updated whenever pool settings change.
+    /// `plan_generation()`, kept current with the pool settings.
     plan_generation: u64,
 
-    /// Name of the plugin most recently invoked by the plugin chain, used to attribute chain errors and timeouts.
+    /// The plugin the plugin chain last called: the one a chain error or
+    /// timeout is counted for.
     running: parking_lot::Mutex<&'static str>,
 }
 
@@ -167,9 +169,8 @@ impl QueryRouter {
         Self::with_plugins(registry::process_plugins())
     }
 
-    /// Creates a router with an injected plugin registry so library callers and
-    /// tests stay independent of the process-wide registry. The `Arc` is shared
-    /// rather than cloned per statement.
+    /// Explicit injection keeps library callers and tests independent of the
+    /// process-wide runner. The registry is shared, never copied per statement.
     pub fn with_plugins(registered_plugins: Arc<PluginRegistry>) -> QueryRouter {
         let mut router = QueryRouter {
             active_shard: None,
@@ -401,10 +402,9 @@ impl QueryRouter {
     }
 
     /// Routes a query using the cached decision for its SQL fingerprint without
-    /// parsing the full AST on cache hits. Returns `false` when full statement
-    /// inspection is required (for plugins, SQL observer, automatic shard
-    /// inference, database activity routing, transaction control, or unparseable
-    /// queries).
+    /// parsing the full AST on cache hits. Returns `false` when the parser or
+    /// read/write splitting is off, or when full statement inspection is required
+    /// (plugins, SQL observer, automatic sharding, DB activity, or unparseable SQL).
     pub fn route_by_shape(&mut self, message: &BytesMut) -> bool {
         let settings = &self.pool_settings;
         if !self.query_parser_enabled()
@@ -505,8 +505,8 @@ impl QueryRouter {
         Ok(query)
     }
 
-    /// Reparses SQL produced by a plugin rewrite under the same length limit as
-    /// client queries so downstream checks see the statements Postgres will execute.
+    /// Parse a plugin's rewrite again from the SQL that's sent, with the limits
+    /// of a client's query, so it's checked as the server will read it.
     fn parse_rewrite(&self, sql: &str) -> Result<Vec<Statement>, Error> {
         match self.pool_settings.query_parser_max_length {
             Some(max_length) if sql.len() > max_length => Err(Error::QueryRouterParserError(
@@ -522,8 +522,8 @@ impl QueryRouter {
             // inspect, so plugins cannot check it; treat it as unparseable.
             Ok(ast) if !ast.iter().any(|q| matches!(q, Statement::DoStmt(_))) => Ok(ast),
             _ => {
-                // Return a fixed error message because parser diagnostics can quote
-                // SQL literals (such as passwords), and callers may log or forward it.
+                // Parser errors can quote SQL literals, including passwords.
+                // Callers log this error and may also return it to the client.
                 debug!("SQL parsing failed");
                 Err(Error::QueryRouterParserError(
                     "SQL syntax is not supported by the query parser".into(),
