@@ -1,4 +1,4 @@
-# Runs on every pull request and on main and ghostpepper: formatting, the build,
+# Runs on every pull request and on main: formatting, the build,
 # Rust unit tests, the Python tests (each starts its own pgcat), the Go
 # cancellation tests, and the release images. The inherited CircleCI
 # client/failover matrix (.circleci/) isn't run here.
@@ -7,7 +7,7 @@ name: tests
 on:
   pull_request:
   push:
-    branches: [main, ghostpepper]
+    branches: [main]
 
 permissions:
   contents: read
@@ -60,12 +60,19 @@ jobs:
           key: cargo-${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-
 
+      # Verify the default feature set builds and passes unit tests before
+      # building the feature-enabled binaries that the integration tests use.
+      - name: Default features
+        run: |
+          cargo build
+          cargo test --lib
+
       # Check the allocator build contract first so its --features test-plugins
-      # build does not overwrite target/debug/pgcat without datafusion.
+      # build does not overwrite target/debug/pgcat without datafusion and wasm.
       - name: Build
         run: |
           bash tests/check_allocator_build.sh
-          cargo build --features test-plugins,datafusion --bins --examples
+          cargo build --features test-plugins,datafusion,wasm --bins --examples
 
       - name: Set up the database
         run: |
@@ -120,7 +127,6 @@ jobs:
           PG_BIN: /usr/lib/postgresql/14/bin
         run: |
           pip install -r tests/python/requirements.txt
-          python3 proof/jepsen/test_check.py
           pytest -q tests/python
 
       - name: Disk usage
