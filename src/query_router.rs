@@ -404,7 +404,8 @@ impl QueryRouter {
     /// Routes a query using the cached decision for its SQL fingerprint without
     /// parsing the full AST on cache hits. Returns `false` when the parser or
     /// read/write splitting is off, or when full statement inspection is required
-    /// (plugins, SQL observer, automatic sharding, DB activity, or unparseable SQL).
+    /// (plugins, SQL observer, automatic sharding, DB activity, transaction control,
+    /// or unparseable SQL).
     pub fn route_by_shape(&mut self, message: &BytesMut) -> bool {
         let settings = &self.pool_settings;
         if !self.query_parser_enabled()
@@ -753,8 +754,8 @@ impl QueryRouter {
     }
 
     /// Pins this router to the shard of the client's verified `tenant` when the
-    /// pool shards by tenant. Once pinned, SQL sharding-key extraction is skipped
-    /// and nothing else can move the client to another shard.
+    /// pool shards by tenant. Once pinned, the statements' sharding keys no longer
+    /// choose its shard, and nothing else moves the client to another shard.
     pub fn pin(&mut self, tenant: Option<&str>) {
         self.tenant_shard = self.pool_settings.tenant_shard(tenant);
     }

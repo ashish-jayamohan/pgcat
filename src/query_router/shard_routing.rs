@@ -358,8 +358,9 @@ impl QueryRouter {
 
         for q in ast {
             // Only applies when `default_shard` is `all`: writes to replicated tables
-            // go to every shard, views of sharded tables are refused, and every key is
-            // ignored before the schema loads.
+            // go to every shard, views of sharded tables are refused, every key is
+            // ignored before the schema loads, and a statement that updates the key, or
+            // reads sharded tables that aren't co-located, needs more than one shard.
             let bypass_key = every_shard
                 && (!schema.loaded
                     || scatter::replicates(q, &schema)
@@ -405,7 +406,7 @@ impl QueryRouter {
     }
 
     /// Returns `true` when statements with no resolved shard should scatter across
-    /// every shard (pool default is `All`, client has not pinned a shard, and shard
+    /// every shard (pool default is `All`, client has not chosen a shard, and shard
     /// inference is active).
     pub fn scatters(&self) -> bool {
         self.pool_settings.default_shard == DefaultShard::All
@@ -689,9 +690,9 @@ impl QueryRouter {
     /// 1-based parameter indices in `placeholders`, using `types` from the matching
     /// `Parse` message (`0` or omitted means Postgres infers the type). A message
     /// that is not a `Bind` returns `Some(vec![])`. `None` means the `Bind` may be
-    /// for any shard: the message is malformed, a key parameter is `NULL`, or a
-    /// parameter is not a valid key (so `parameter()` fails, such as `numeric` with
-    /// a fraction or `text` for an `int8` key).
+    /// for any shard: the message is malformed, a key parameter is `NULL`, is
+    /// declared with another type than the key's (a `numeric` that isn't a whole
+    /// number in text, `text` for an `int8` key), or isn't a valid key.
     fn keys_of_bind(
         &self,
         placeholders: &[i16],
@@ -733,7 +734,8 @@ impl QueryRouter {
         let _portal = message_cursor.read_string();
         let _name = message_cursor.read_string();
 
-        // Postgres reads the counts as unsigned 16-bit, as `take_count` does.
+        // Format codes, 1 for binary: none if all are text, one for all, or one per
+        // parameter. Postgres reads the counts as unsigned 16-bit, as `take_count` does.
         // A Bind whose counts don't match its bytes may be for any shard, so this returns `None`.
         let formats: Vec<i16> = (0..message_cursor.take_count().ok()?)
             .map(|_| message_cursor.take_i16())
