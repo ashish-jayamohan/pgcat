@@ -107,7 +107,7 @@ def _check_binary_ordered(cluster, sql, params=None, ref_sql=None):
 def _check_asyncpg_ordered(cluster, sql, *args, ref_sql=None):
     async def run():
         ref = await asyncpg.connect(
-            host=PG_HOST, user=USER, password=USER, database=cluster.ref_db
+            host=PG_HOST, port=PG_PORT, user=USER, password=USER, database=cluster.ref_db
         )
         pgcat = await asyncpg.connect(
             host=PG_HOST, port=cluster.port, user=USER, password=USER, database=cluster.name

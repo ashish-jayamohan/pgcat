@@ -24,11 +24,12 @@ PG_HOST = "127.0.0.1"
 PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
 PG_SUPERUSER = os.environ.get("PGCAT_TEST_PG_SUPERUSER", "postgres")
 PG_SUPERUSER_PASSWORD = os.environ.get("PGCAT_TEST_PG_SUPERUSER_PASSWORD", "postgres")
+MIN_PSQL_MAJOR = 18
 
 
 def _pgcat_start(config_path: str):
     pg_cat_send_signal(signal.SIGTERM)
-    os.system(f"{PGCAT_BINARY} {config_path} &")
+    os.system(f'"{REPO_ROOT / "target/debug/pgcat"}" {config_path} &')
     time.sleep(2)
 
 
@@ -314,16 +315,13 @@ def closed(sock):
 _picked_ports: set[int] = set()
 
 
-def free_port(host: str = PGCAT_HOST, max_port: int | None = None) -> int:
-    """Return an unused TCP port on `host`.
+def free_port(host: str = PGCAT_HOST, max_port: int = 32767) -> int:
+    """Return an unused TCP port on `host` below the Linux ephemeral range.
 
-    If `max_port` is given (for config fields typed as i16, e.g.
-    `prometheus_exporter_port`), probe random ports in 10000..max_port.
+    Picks a random bindable port in 10000..max_port (default 32767, which also
+    fits i16 config fields like `prometheus_exporter_port`) and records it so
+    the same process never hands out the same port twice.
     """
-    if max_port is None:
-        with socket.socket() as sock:
-            sock.bind((host, 0))
-            return sock.getsockname()[1]
     for _ in range(200):
         candidate = random.randint(10000, max_port)
         if candidate in _picked_ports:

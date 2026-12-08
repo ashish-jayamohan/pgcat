@@ -24,7 +24,7 @@ import pytest
 import utils
 from utils import free_port
 
-PSQL = utils.find_psql()
+PSQL = utils.find_psql(utils.MIN_PSQL_MAJOR)
 
 PORT = free_port()
 PG = f"postgres://{utils.PG_SUPERUSER}:{utils.PG_SUPERUSER_PASSWORD}@{utils.PG_HOST}:{utils.PG_PORT}/shard0"

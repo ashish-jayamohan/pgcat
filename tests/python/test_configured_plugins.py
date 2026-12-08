@@ -580,7 +580,7 @@ note = "{SENTINEL}"
 
 
 IDENTITY_PORT = free_port()
-IDENTITY_METRICS_PORT = free_port(max_port=32767)
+IDENTITY_METRICS_PORT = free_port()
 VERIFIER_RELOAD_PORT = free_port()
 REFUSED_TOKEN = "configured-plugin-token-sentinel-91d2"
 # A second verifier for the "verified" pool.
@@ -1190,7 +1190,7 @@ def test_a_portal_bound_before_a_reload_is_refused():
 
 
 LIFECYCLE_PORT = free_port()
-LIFECYCLE_METRICS_PORT = free_port(max_port=32767)
+LIFECYCLE_METRICS_PORT = free_port()
 START_SECRET = "configured-plugin-start-sentinel-77ab"
 
 
@@ -1766,7 +1766,7 @@ def test_a_sync_or_flush_refused_during_an_extended_copy_leaves_the_copy_its_spa
 
 
 REFUSED_RECHECK_PORT = free_port()
-REFUSED_RECHECK_METRICS_PORT = free_port(max_port=32767)
+REFUSED_RECHECK_METRICS_PORT = free_port()
 
 
 @pytest.mark.parametrize("extended", [False, True])

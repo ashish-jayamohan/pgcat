@@ -21,7 +21,7 @@ from sharded import (
     rows,
     running,
 )
-from utils import admin_reload, free_port
+from utils import admin_reload, free_port, wait_for
 
 NAME = "twophase"
 
@@ -65,13 +65,6 @@ def decisions(cluster, shard):
         return conn.execute(f"SELECT count(*) FROM {DECISIONS}").fetchone()[0]
 
 
-def wait_for(condition, seconds=25):
-    deadline = time.time() + seconds
-    while not condition():
-        assert time.time() < deadline, "timed out"
-        time.sleep(0.2)
-
-
 def test_a_read_only_transaction_on_several_shards_commits(cluster):
     with cluster.connect() as conn:
         conn.execute("BEGIN READ ONLY")
@@ -109,7 +102,7 @@ def test_a_transaction_writing_several_shards_commits_on_all(cluster):
 
 def test_decisions_are_forgotten_once_every_shard_committed(cluster):
     cluster.check_write("UPDATE customers SET score = coalesce(score, 0) + 1 WHERE score < %s", (50,))
-    wait_for(lambda: all(decisions(cluster, shard) == 0 for shard in range(SHARDS)))
+    wait_for(lambda: all(decisions(cluster, shard) == 0 for shard in range(SHARDS)), seconds=25)
 
 
 @pytest.fixture
@@ -351,7 +344,7 @@ def test_a_pool_without_two_phase_commit_keeps_decisions_it_may_share(cluster):
     one = Sharded(NAME, two_phase_commit=False)
     one.pgcat.write_config(one.config.split(f"\n[pools.{NAME}.shards.1]")[0])
     with cluster.shard(0) as conn:
-        wait_for(lambda: conn.execute(f"SELECT to_regclass('{DECISIONS}')").fetchone() != (None,))
+        wait_for(lambda: conn.execute(f"SELECT to_regclass('{DECISIONS}')").fetchone() != (None,), seconds=25)
     with running(late), running(one):
         for shard in range(SHARDS):
             with late.shard(shard) as conn:
@@ -519,7 +512,7 @@ def left_committed(cluster, cluster_with_timeout):
         cluster_with_timeout.stop()
         with cluster.shard(decider) as conn:
             committed = "SELECT score FROM customers WHERE customer_id = %s"
-            wait_for(lambda: conn.execute(committed, (customers[decider],)).fetchone() == (score,))
+            wait_for(lambda: conn.execute(committed, (customers[decider],)).fetchone() == (score,), seconds=25)
         assert len(cluster.prepared_transactions()) == SHARDS - 1
         with cluster.ref() as conn:
             conn.execute("UPDATE customers SET score = %s WHERE customer_id = ANY(%s)", (score, customers))
@@ -591,7 +584,7 @@ def test_the_schema_is_read_without_the_client_encoding_of_the_last_client(clust
                 found = conn.execute(f"SELECT 1 FROM customers WHERE customer_id = {first}")
                 assert found.fetchone() == (1,)
             admin_reload(one.port)
-            wait_for(lambda: one.pgcat.logs().count("schema loaded") == 2)
+            wait_for(lambda: one.pgcat.logs().count("schema loaded") == 2, seconds=25)
             assert "schema not loaded" not in one.pgcat.logs()
     finally:
         for shard in range(SHARDS):
@@ -599,7 +592,7 @@ def test_the_schema_is_read_without_the_client_encoding_of_the_last_client(clust
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
 
 
-PROMETHEUS_UNRESOLVED = free_port(max_port=32767)
+PROMETHEUS_UNRESOLVED = free_port()
 
 
 def test_a_transaction_recovery_cannot_end_is_warned_about_once_and_counted(cluster):

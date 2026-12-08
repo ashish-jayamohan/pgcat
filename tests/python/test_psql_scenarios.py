@@ -41,12 +41,12 @@ import utils
 from utils import free_port
 
 PORT = free_port()
-PG_HOST = "127.0.0.1"
+PG_HOST = utils.PG_HOST
 PG_PORT = utils.PG_PORT
 DIRECT_DB = "shard0"
 SCENARIOS = pathlib.Path(__file__).resolve().parent.parent / "psql"
 REPO = SCENARIOS.parent.parent
-MIN_PSQL_MAJOR = 18
+MIN_PSQL_MAJOR = utils.MIN_PSQL_MAJOR
 
 
 def pool(name, mode, cache_size=0):
@@ -117,7 +117,9 @@ def cases():
 
 @pytest.fixture(scope="module")
 def database():
-    conn = psycopg2.connect(f"postgres://postgres:postgres@{PG_HOST}:{PG_PORT}/{DIRECT_DB}")
+    conn = psycopg2.connect(
+        f"postgres://{utils.PG_SUPERUSER}:{utils.PG_SUPERUSER_PASSWORD}@{PG_HOST}:{PG_PORT}/{DIRECT_DB}"
+    )
     conn.autocommit = True
     cur = conn.cursor()
     # A role sharding_user may SET ROLE to, for the role-leak scenario.

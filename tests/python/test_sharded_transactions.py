@@ -19,7 +19,7 @@ import psycopg
 import pytest
 
 from sharded import PROTOCOLS, SCHEMA, Sharded, rows
-from utils import error_fields, frontend, raw_connection
+from utils import error_fields, frontend, raw_connection, wait_for
 
 # A table whose unique constraint is checked at COMMIT, on every shard.
 NOTES = """
@@ -677,13 +677,6 @@ def running(cluster, text):
             ).fetchone()[0]:
                 return True
     return False
-
-
-def wait_for(condition, seconds=10):
-    deadline = time.time() + seconds
-    while not condition():
-        assert time.time() < deadline, "timed out"
-        time.sleep(0.05)
 
 
 def test_client_leaving_between_statements_rolls_every_shard_back(one_connection):

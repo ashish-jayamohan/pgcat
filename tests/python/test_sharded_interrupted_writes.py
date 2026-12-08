@@ -17,7 +17,7 @@ from contextlib import contextmanager
 import pytest
 
 from sharded import SCHEMA, SHARDS, Sharded, rows, running
-from utils import frontend, raw_connection
+from utils import frontend, raw_connection, wait_for
 
 
 HELD = 4242
@@ -82,14 +82,6 @@ def timing_out():
     with running(cluster), at_most(15):
         yield cluster
         forget_prepared(cluster)
-
-
-def wait_for(condition, seconds=5):
-    deadline = time.time() + seconds
-    while not (found := condition()):
-        assert time.time() < deadline, "timed out"
-        time.sleep(0.05)
-    return found
 
 
 def waiting(cluster, shard):

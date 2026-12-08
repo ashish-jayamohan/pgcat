@@ -838,6 +838,7 @@ def _prepared_xacts(shard_dbs):
     for db in shard_dbs:
         with psycopg.connect(
             host=PG_HOST,
+            port=PG_PORT,
             dbname=db,
             user="sharding_user",
             password="sharding_user",
@@ -860,6 +861,7 @@ def test_statement_timeout_cancels_shards_and_rolls_back_prepared():
         # while shard 1 blocks on UPDATE with a queued PREPARE TRANSACTION behind it.
         blocker = psycopg.connect(
             host=PG_HOST,
+            port=PG_PORT,
             dbname=sharded.shard_dbs[1],
             user="sharding_user",
             password="sharding_user",

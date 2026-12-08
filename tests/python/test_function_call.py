@@ -19,7 +19,7 @@ import utils
 from utils import PG_HOST, PG_PORT, PG_SUPERUSER, PG_SUPERUSER_PASSWORD, free_port
 
 PORT = free_port()
-PSQL = utils.find_psql() or "psql"
+PSQL = os.path.join(utils.pg_bin(), "psql")
 # int4pl(int4, int4), the function behind +, at the same OID on every Postgres.
 INT4PL = 177
 

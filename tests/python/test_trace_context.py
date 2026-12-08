@@ -1076,9 +1076,7 @@ def test_export_failures_never_reach_statements(pgcat, collector):
 
 
 def test_an_unreachable_collector_never_reaches_statements():
-    with socket.socket() as unused:
-        unused.bind(("127.0.0.1", 0))
-        closed = f"http://127.0.0.1:{unused.getsockname()[1]}/v1/traces"
+    closed = f"http://127.0.0.1:{free_port()}/v1/traces"
     pgcat = utils.PgcatProcess(config(1, closed), PORT, env=ENV).start()
     try:
         deadline = time.monotonic() + 10
@@ -1123,9 +1121,7 @@ def test_a_bad_endpoint_from_the_environment_isnt_logged(collector):
 
 
 def unused_endpoint():
-    with socket.socket() as unused:
-        unused.bind(("127.0.0.1", 0))
-        return f"http://127.0.0.1:{unused.getsockname()[1]}"
+    return f"http://127.0.0.1:{free_port()}"
 
 
 def collector_base(collector):

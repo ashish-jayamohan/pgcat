@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 PORT = free_port()
-METRICS_PORT = free_port(max_port=32767)
+METRICS_PORT = free_port()
 # The Postgres the pools connect to (the repo fixtures use 5432).
 PG_PORT = utils.PG_PORT
 DB = "observed_db"
@@ -1183,7 +1183,7 @@ def test_pools_not_observing_say_so(pgcat):
 
 
 RELOAD_PORT = free_port()
-RELOAD_METRICS_PORT = free_port(max_port=32767)
+RELOAD_METRICS_PORT = free_port()
 RELOAD_DB = "reloaded_db"
 
 
@@ -1239,7 +1239,7 @@ def test_reload_turns_observing_on_and_off_and_keeps_counts():
 
 
 RACE_PORT = free_port()
-RACE_METRICS_PORT = free_port(max_port=32767)
+RACE_METRICS_PORT = free_port()
 RACE_DB = "race_db"
 
 
@@ -1816,7 +1816,7 @@ def test_relations_are_not_counted_without_the_parser_or_the_observer(pgcat):
 
 
 CHANGE_PORT = free_port()
-CHANGE_METRICS_PORT = free_port(max_port=32767)
+CHANGE_METRICS_PORT = free_port()
 
 
 def change_config(cache_size):

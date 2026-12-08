@@ -18,9 +18,9 @@ import utils
 @pytest.fixture(params=[False, True], ids=["ssl_declined_prefer", "tls_verify_full"])
 def cancel_listener(request, tmp_path):
     binary = utils.PGCAT_BINARY
-    backend_port = utils.PG_PORT
+    backend_port = int(os.environ.get("PGCAT_TEST_POSTGRES_PORT", str(utils.PG_PORT)))
     backend_user = utils.PG_SUPERUSER
-    backend_password = utils.PG_SUPERUSER_PASSWORD
+    backend_password = os.environ.get("PGCAT_TEST_POSTGRES_PASSWORD", utils.PG_SUPERUSER_PASSWORD)
     port = utils.free_port()
 
     tls_config = ""

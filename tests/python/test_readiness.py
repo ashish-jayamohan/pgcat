@@ -13,7 +13,7 @@ import utils
 from utils import free_port
 
 PORT = free_port()
-METRICS_PORT = free_port(max_port=32767)
+METRICS_PORT = free_port()
 # The Postgres the pools connect to (the repo fixtures use 5432).
 PG_PORT = utils.PG_PORT
 USER = "sharding_user"
