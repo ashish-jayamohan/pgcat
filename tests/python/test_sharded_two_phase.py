@@ -9,6 +9,7 @@ import psycopg
 import pytest
 
 from sharded import PG_HOST, PG_PORT, PIPELINED, PROTOCOLS, SCHEMA, SHARDS, Sharded, rows, running
+from utils import admin_reload
 
 NAME = "twophase"
 PORT = 6690
@@ -537,3 +538,65 @@ def test_recovery_finds_the_deciding_shard_after_the_shards_are_reordered(cluste
         wait_for(lambda: cluster.prepared_transactions() == [], seconds=40)
     cluster.check_data()
 
+
+
+PORT_ONE_CONNECTION = 6695
+
+
+def test_recovery_runs_without_the_startup_settings_of_the_last_client(cluster, cluster_with_timeout):
+    """Recovery runs on the pool's server connections, which the last client
+    left with its startup settings: not with its default_transaction_read_only,
+    which would refuse the decision recovery writes."""
+    cluster.stop()
+    cluster_with_timeout.stop()
+    one = Sharded(NAME, port=PORT_ONE_CONNECTION, pool_size=1)
+    name = None
+    try:
+        with running(one):
+            with one.connect(options="-c default_transaction_read_only=on") as conn:
+                assert conn.execute("SELECT count(*) > 0 FROM customers").fetchone() == (True,)
+            id = "00000000-0000-0000-0000-00000000b1b1"
+            with cluster.shard(0, autocommit=True) as conn:
+                system, database = conn.execute(
+                    "SELECT system_identifier, (SELECT oid FROM pg_database"
+                    " WHERE datname = current_database()) FROM pg_control_system()"
+                ).fetchone()
+                conn.execute(f"CREATE TABLE IF NOT EXISTS {DECISIONS} (id uuid PRIMARY KEY, pool text NOT NULL)")
+                conn.execute(f"INSERT INTO {DECISIONS} VALUES ('{id}', '')")
+                name = f"pgcat_0_{system}_{database}_{id}_1"
+                conn.execute("BEGIN")
+                conn.execute(f"PREPARE TRANSACTION '{name}'")
+            # Recovery runs every ten seconds.
+            wait_for(lambda: cluster.prepared_transactions() == [], seconds=25)
+    finally:
+        with cluster.shard(0, autocommit=True) as conn:
+            if name and conn.execute("SELECT 1 FROM pg_prepared_xacts WHERE gid = %s", (name,)).fetchone():
+                conn.execute(f"ROLLBACK PREPARED '{name}'")
+            conn.execute(f"DELETE FROM {DECISIONS} WHERE id = '00000000-0000-0000-0000-00000000b1b1'")
+        cluster_with_timeout.start()
+        cluster.start()
+
+
+def test_the_schema_is_read_without_the_client_encoding_of_the_last_client(cluster):
+    """Loading the schema, on a server connection whose last client had
+    LATIN1, reads a table name LATIN1 can't show: in the pool's own
+    client_encoding."""
+    table = '"客户_notes"'
+    for shard in range(SHARDS):
+        with cluster.shard(shard) as conn:
+            conn.execute(f"CREATE TABLE {table} (customer_id bigint)")
+    one = Sharded(NAME, port=PORT_ONE_CONNECTION, pool_size=1)
+    try:
+        with running(one):
+            # The schema is read on the first shard.
+            first = keys(cluster)[0]
+            with one.connect(client_encoding="LATIN1") as conn:
+                found = conn.execute(f"SELECT 1 FROM customers WHERE customer_id = {first}")
+                assert found.fetchone() == (1,)
+            admin_reload(PORT_ONE_CONNECTION)
+            wait_for(lambda: one.pgcat.logs().count("schema loaded") == 2)
+            assert "schema not loaded" not in one.pgcat.logs()
+    finally:
+        for shard in range(SHARDS):
+            with cluster.shard(shard) as conn:
+                conn.execute(f"DROP TABLE IF EXISTS {table}")

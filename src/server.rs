@@ -29,6 +29,7 @@ use crate::messages::BytesMutReader;
 use crate::messages::*;
 use crate::pool::ClientServerMap;
 use crate::scram::ScramSha256;
+use crate::startup_settings;
 use crate::stats::ServerStats;
 use std::io::Write;
 
@@ -231,6 +232,15 @@ enum TenantParameter {
     Unknown,
 }
 
+/// What setting a client's startup settings on a server connection did.
+#[derive(Debug, Default)]
+pub struct StartupSync {
+    /// The lenient settings the server refused, with its ErrorResponse.
+    pub refused: Vec<(String, BytesMut)>,
+    /// The server refusing another: the client's session can't go on.
+    pub error: Option<BytesMut>,
+}
+
 /// The `application_name` pgcat connects to the server with. With
 /// `sync_application_name` off, server connections keep it.
 pub const PGCAT_APPLICATION_NAME: &str = "pgcat";
@@ -292,6 +302,15 @@ impl ServerParameters {
         if TRACKED_PARAMETERS.contains(&key) || startup {
             self.parameters.insert(key, value);
         }
+    }
+
+    /// The name pgcat tracks a parameter by, if it tracks it, for a name in
+    /// any case: Postgres reads them all the same.
+    pub fn tracked_name(name: &str) -> Option<&'static str> {
+        TRACKED_PARAMETERS
+            .iter()
+            .find(|tracked| tracked.eq_ignore_ascii_case(name))
+            .map(String::as_str)
     }
 
     pub fn set_from_hashmap(&mut self, parameters: &HashMap<String, String>, startup: bool) {
@@ -445,6 +464,15 @@ pub struct Server {
 
     /// Prepared statements
     prepared_statement_cache: Option<LruCache<String, ()>>,
+
+    /// The client startup settings pgcat set for the last client (lowercase
+    /// names), and whether they're known to still hold: a statement that
+    /// sets or resets settings may have changed them.
+    startup_settings: Vec<(String, String)>,
+    startup_settings_known: bool,
+
+    /// A reply since `take_settings_set` had a SET tag.
+    settings_set: bool,
 
     /// Prepared statement being currently registered on the server.
     registering_prepared_statement: VecDeque<String>,
@@ -935,6 +963,9 @@ impl Server {
                         data_available: false,
                         bad: false,
                         cleanup_state: CleanupState::new(),
+                        startup_settings: Vec::new(),
+                        startup_settings_known: true,
+                        settings_set: false,
                         transaction_failed: false,
                         tenant: TenantParameter::Unknown,
                         tenant_set_in_transaction: false,
@@ -1260,6 +1291,15 @@ impl Server {
                                 "RESET" | "DISCARD ALL" => {
                                     self.tenant = TenantParameter::Unknown;
                                 }
+                                _ => (),
+                            }
+
+                            // RESET and DISCARD ALL return settings to the server
+                            // connection's defaults; whether a SET changed one of the
+                            // client's startup settings, the client can tell.
+                            match command.as_str() {
+                                "SET" => self.settings_set = true,
+                                "RESET" | "DISCARD ALL" => self.startup_settings_known = false,
                                 _ => (),
                             }
 
@@ -1601,10 +1641,124 @@ impl Server {
         // The SETs are pgcat's, not the client's: what was pending before
         // them still is.
         let pending = self.cleanup_state;
+        let view = (self.startup_settings_known, self.settings_set);
         let res = self.query(&query).await;
         self.cleanup_state = pending;
+        (self.startup_settings_known, self.settings_set) = view;
 
         res
+    }
+
+    /// Set the client's startup settings, `wanted`, on this connection,
+    /// unless it has them already, resetting those the last client had and
+    /// this one doesn't. The server refusing one of the `lenient` ones leaves
+    /// it out: it's returned with the server's error, and the others are set
+    /// one at a time. Refusing another is the error returned; the connection
+    /// is then as it was, the statement having failed as a whole.
+    pub async fn sync_startup_settings(
+        &mut self,
+        wanted: &[(String, String)],
+        lenient: &[String],
+    ) -> Result<StartupSync, Error> {
+        let major = self
+            .server_parameters
+            .get("server_version")
+            .and_then(|version| {
+                let major = version.split(|c: char| !c.is_ascii_digit()).next()?;
+                major.parse::<u32>().ok()
+            });
+        let wanted: Vec<(String, String)> = wanted
+            .iter()
+            .filter(|(name, value)| {
+                name != "extra_float_digits" || !startup_settings::same_float_output(value, major)
+            })
+            .cloned()
+            .collect();
+
+        let mut sync = StartupSync::default();
+        let Some(query) = startup_settings::apply_query(
+            &self.startup_settings,
+            &wanted,
+            self.startup_settings_known,
+        ) else {
+            return Ok(sync);
+        };
+
+        let view = (self.cleanup_state, self.settings_set);
+        let known = self.startup_settings_known;
+        sync.error = self.run_statement(&query).await?;
+        // A failed statement changed nothing; its RESETs were rolled back.
+        self.startup_settings_known = known;
+        if sync.error.is_none() {
+            self.startup_settings = wanted;
+            self.startup_settings_known = true;
+        } else if self.in_transaction() {
+            self.mark_bad("failed to set the client's startup settings");
+        } else if wanted.iter().any(|(name, _)| lenient.contains(name)) {
+            sync.error = None;
+            let mut applied = Vec::new();
+            if let Some(reset) = startup_settings::apply_query(
+                &self.startup_settings,
+                &[],
+                self.startup_settings_known,
+            ) {
+                sync.error = self.run_statement(&reset).await?;
+            }
+            // A failed reset changed nothing: the last client's are still set.
+            if sync.error.is_some() {
+                applied = self.startup_settings.clone();
+            }
+            for setting in &wanted {
+                if sync.error.is_some() {
+                    break;
+                }
+                let one = std::slice::from_ref(setting);
+                let query = startup_settings::apply_query(&[], one, false).unwrap_or_default();
+                match self.run_statement(&query).await? {
+                    None => applied.push(setting.clone()),
+                    Some(error) if lenient.contains(&setting.0) => {
+                        sync.refused.push((setting.0.clone(), error))
+                    }
+                    Some(error) => sync.error = Some(error),
+                }
+            }
+            self.startup_settings = applied;
+            self.startup_settings_known = sync.error.is_none();
+        }
+        (self.cleanup_state, self.settings_set) = view;
+        Ok(sync)
+    }
+
+    /// Reset the startup settings the last client had, and the parameters
+    /// pgcat tracks to the pool's, `pool` (its client_encoding, say), for
+    /// pgcat's own statements. Free when they're the pool's already.
+    pub async fn clear_startup_settings(
+        &mut self,
+        pool: &ServerParameters,
+        sync_application_name: bool,
+    ) -> Result<(), Error> {
+        self.sync_parameters(pool, sync_application_name).await?;
+        if let Some(error) = self.sync_startup_settings(&[], &[]).await?.error {
+            let error = PgErrorMsg::parse(&error[5..])?;
+            error!(
+                "Failed to reset the last client's startup settings: {}",
+                error.message
+            );
+            self.mark_bad("failed to reset the last client's startup settings");
+            return Err(Error::ServerError);
+        }
+        Ok(())
+    }
+
+    /// Whether a reply since the last call had a SET tag.
+    pub fn take_settings_set(&mut self) -> bool {
+        std::mem::take(&mut self.settings_set)
+    }
+
+    /// The client's statements may have changed its startup settings: they're
+    /// set again at the next checkout.
+    pub fn forget_startup_settings(&mut self) {
+        self.startup_settings_known = false;
     }
 
     /// Make the tenant parameter hold `tenant`, or nothing, unless pgcat knows it
@@ -1640,8 +1794,10 @@ impl Server {
 
         // This isn't the client changing the session: keep the cleanup state.
         let cleanup_state = self.cleanup_state;
+        let view = (self.startup_settings_known, self.settings_set);
         let result = self.query_checked(&query).await;
         self.cleanup_state = cleanup_state;
+        (self.startup_settings_known, self.settings_set) = view;
 
         match result {
             Ok(()) => {
@@ -1793,14 +1949,23 @@ impl Server {
         if self.cleanup_state.needs_cleanup() && self.cleanup_connections {
             info!(target: "pgcat::server::cleanup", "Server returned with session state altered, discarding state ({}) for application {}", self.cleanup_state, self.application_name);
             let reset_string = self.cleanup_state.reset_query();
+            // RESET ALL and DISCARD ALL leave none of the client's settings.
+            let resets_settings =
+                self.cleanup_state.needs_cleanup_set || self.cleanup_state.needs_discard_all;
+            let view = (self.startup_settings_known, self.settings_set);
             // A reset that failed (a statement_timeout the client set, a
             // cancel) is rolled back: what it had to reset is still there.
             if self.run_statement(&reset_string).await?.is_some() || self.in_transaction() {
                 self.mark_bad("its session state couldn't be reset");
                 return Ok(());
             }
+            (self.startup_settings_known, self.settings_set) = view;
             self.cleanup_state.reset();
             self.tenant = TenantParameter::Unknown;
+            if resets_settings {
+                self.startup_settings.clear();
+                self.startup_settings_known = true;
+            }
         }
         self.cleanup_state.in_session = false;
 

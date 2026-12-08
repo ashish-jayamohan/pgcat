@@ -10,11 +10,13 @@ feature. Tests marked xfail are known pgcat bugs and are strict: they fail
 when the bug is fixed, so the marker goes with the fix.
 """
 
+import asyncio
 import re
 import struct
 import subprocess
 import time
 
+import asyncpg
 import psycopg
 import psycopg2
 import pytest
@@ -65,6 +67,7 @@ idle_client_in_transaction_timeout = {IDLE_IN_TRANSACTION_MS}
     + pool("sem_lifetime", extra=f"server_lifetime = {SERVER_LIFETIME_MS}")
     + pool("sem_appname_off", extra="sync_application_name = false")
     + pool("sem_limit", extra="checkout_failure_limit = 1")
+    + pool("sem_session").replace('"transaction"', '"session"')
 )
 
 
@@ -571,3 +574,357 @@ def test_a_lost_server_reply_is_fatal_connection_failure(pgcat):
     finally:
         sock.close()
         su.close()
+
+
+# Regression: the options startup parameter (PGOPTIONS) is dropped, and so
+# are the other startup parameters pgcat doesn't track. As on Postgres, each
+# client gets its own startup settings, on any server connection, in either
+# pool mode.
+DIRECT = "postgres://sharding_user:sharding_user@127.0.0.1:5432/shard0"
+OPTIONS = (
+    r"-c geqo=off -c statement_timeout=5min --work-mem=7MB -c DateStyle=German"
+    r" -c search_path=public,\ pg_catalog"
+)
+SETTINGS = (
+    "SELECT current_setting('geqo'), current_setting('statement_timeout'),"
+    " current_setting('work_mem'), current_setting('DateStyle'),"
+    " current_setting('search_path')"
+)
+MODES = ["sem_one", "sem_session"]
+
+
+def settings(conn, prepare=False):
+    return conn.execute(SETTINGS, prepare=prepare).fetchone()
+
+
+@pytest.mark.parametrize("prepare", [False, True])
+@pytest.mark.parametrize("db", MODES)
+def test_options_settings_apply_as_on_postgres(pgcat, db, prepare):
+    with psycopg.connect(DIRECT, options=OPTIONS, autocommit=True) as direct:
+        expected = settings(direct, prepare)
+    assert expected == ("off", "5min", "7MB", "German, DMY", "public, pg_catalog")
+    with connect(pgcat, db, options=OPTIONS) as conn:
+        for _ in range(2):
+            assert settings(conn, prepare) == expected
+
+
+@pytest.mark.parametrize("db", MODES)
+def test_options_settings_do_not_leak_to_the_next_client(pgcat, db):
+    with psycopg.connect(DIRECT, autocommit=True) as direct:
+        defaults = settings(direct)
+    with connect(pgcat, db, options=OPTIONS) as conn:
+        assert settings(conn) != defaults
+    # One server connection: the next client gets the one the last had.
+    with connect(pgcat, db) as conn:
+        assert settings(conn) == defaults
+
+
+def test_options_settings_follow_their_client_between_transactions(pgcat):
+    with psycopg.connect(DIRECT, options=OPTIONS, autocommit=True) as direct:
+        expected = settings(direct)
+    with connect(pgcat, "sem_one", options=OPTIONS) as a, connect(pgcat, "sem_one") as b:
+        defaults = settings(b)
+        for _ in range(2):
+            assert settings(a) == expected
+            assert settings(b) == defaults
+
+
+@pytest.mark.parametrize("db", MODES)
+def test_other_startup_parameters_apply_as_on_postgres(pgcat, db):
+    async def startup_settings(dsn):
+        conn = await asyncpg.connect(dsn, server_settings={"geqo": "off", "work_mem": "3MB"})
+        try:
+            row = await conn.fetchrow("SELECT current_setting('geqo'), current_setting('work_mem')")
+            return tuple(row)
+        finally:
+            await conn.close()
+
+    assert asyncio.run(startup_settings(DIRECT)) == ("off", "3MB")
+    assert asyncio.run(startup_settings(pgcat.dsn(db))) == ("off", "3MB")
+
+
+@pytest.mark.parametrize(
+    "options, error",
+    [
+        ("-c role=postgres", 'pgcat sets "role" itself'),
+        ("-c session_authorization=postgres", 'pgcat sets "session_authorization" itself'),
+        ("-c work_mem", "-c work_mem requires a value"),
+        ("foo", "invalid command-line argument for server process: foo"),
+        ("-c " + "x" * 64 + "=1", "pgcat can't set a setting named"),
+    ],
+)
+def test_options_pgcat_cannot_apply_are_refused_at_connect(pgcat, options, error):
+    with pytest.raises(psycopg.OperationalError, match=re.escape(error)):
+        connect(pgcat, "sem_one", options=options)
+
+
+# Postgres's other switches, settings it reads only when a session starts,
+# those for one transaction, and idle_session_timeout, which would act while
+# the server connection waits in the pool: they're ignored, with a warning
+# in the log, and the rest of options applies.
+@pytest.mark.parametrize("db", MODES)
+def test_options_pgcat_cannot_apply_are_ignored(pgcat, db):
+    options = (
+        "-e -B 64 -S 1024 -c log_connections=on -c transaction_isolation=serializable"
+        " -c idle_session_timeout=1000 -c geqo=off"
+    )
+    probe = (
+        "SELECT current_setting('geqo'), current_setting('transaction_isolation'),"
+        " current_setting('idle_session_timeout')"
+    )
+    with connect(pgcat, db, options=options) as conn:
+        assert conn.execute(probe).fetchone() == ("off", "read committed", "0")
+    for ignored in [
+        "ignoring -e in options",
+        "ignoring -B 64 in options",
+        "ignoring -S 1024 in options",
+        'ignoring "log_connections"',
+        'ignoring "transaction_isolation"',
+        'ignoring "idle_session_timeout"',
+    ]:
+        assert ignored in pgcat.logs()
+
+
+# Set on a pooled server connection, idle_session_timeout would close it
+# under the next client.
+def test_idle_session_timeout_does_not_close_the_next_clients_connection(pgcat):
+    with connect(pgcat, "sem_one", options="-c idle_session_timeout=1000") as a:
+        a.execute("SELECT 1")
+    time.sleep(2)
+    with connect(pgcat, "sem_one") as b:
+        assert b.execute("SELECT 1").fetchone() == (1,)
+
+
+# Postgres refuses the session; pgcat can only tell once it sets them on a
+# server connection, before the first statement, which closes the session.
+@pytest.mark.parametrize("db", MODES)
+def test_options_the_server_refuses_close_the_session(pgcat, db):
+    with connect(pgcat, db, options="-c work_mem=bogus") as conn:
+        with pytest.raises(psycopg.errors.InvalidParameterValue, match="bogus"):
+            conn.execute("SELECT 1")
+        with pytest.raises(psycopg.OperationalError):
+            conn.execute("SELECT 1")
+    with connect(pgcat, db) as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+
+
+# Drivers send startup parameters of their own that a server may not have,
+# or not accept, and pgcat used to ignore them all: the server refusing one
+# leaves it out, with a warning in the log, where Postgres would refuse the
+# session. The others still apply.
+@pytest.mark.parametrize("db", MODES)
+def test_startup_parameters_the_server_refuses_are_ignored(pgcat, db):
+    async def startup_settings():
+        refused = {"nosuch_param": "x", "work_mem": "bogus", "shared_buffers": "1MB"}
+        conn = await asyncpg.connect(pgcat.dsn(db), server_settings={"geqo": "off", **refused})
+        try:
+            seen = []
+            for _ in range(2):
+                row = await conn.fetchrow("SELECT current_setting('geqo'), current_setting('work_mem')")
+                seen.append(tuple(row))
+            return seen
+        finally:
+            await conn.close()
+
+    with psycopg.connect(DIRECT, autocommit=True) as direct:
+        work_mem = direct.execute("SHOW work_mem").fetchone()[0]
+    assert asyncio.run(startup_settings()) == [("off", work_mem)] * 2
+    assert 'ignoring startup parameter "nosuch_param"' in pgcat.logs()
+    assert 'ignoring startup parameter "work_mem"' in pgcat.logs()
+
+
+# What each driver sends at startup by default (pgjdbc, Npgsql, pgx and
+# asyncpg's own keys, sent here through asyncpg), and libpq's (psycopg, psql):
+# all connect and run, as they did.
+DRIVER_STARTUP = {
+    "pgjdbc": {
+        "DateStyle": "ISO",
+        "TimeZone": "America/Los_Angeles",
+        "extra_float_digits": "3",
+        "application_name": "PostgreSQL JDBC Driver",
+    },
+    "npgsql": {"application_name": "npgsql"},
+    "pgx": {},
+    "asyncpg": {},
+}
+
+
+FLOATS = "SELECT 0.1::float8::text, (1/3.0)::float4::text, pi()::text"
+
+
+@pytest.mark.parametrize("driver", sorted(DRIVER_STARTUP))
+@pytest.mark.parametrize("db", MODES)
+def test_driver_startup_packets_still_connect(pgcat, db, driver):
+    async def floats(dsn):
+        conn = await asyncpg.connect(dsn, server_settings=DRIVER_STARTUP[driver])
+        try:
+            return tuple(await conn.fetchrow(FLOATS))
+        finally:
+            await conn.close()
+
+    # pgjdbc's extra_float_digits is left out on Postgres 12 and later,
+    # which shows floats the same with it.
+    assert asyncio.run(floats(pgcat.dsn(db))) == asyncio.run(floats(DIRECT))
+
+
+# A session pool's check-in ends the client's session with DISCARD ALL: the
+# next client on the same server connection gets its own settings, none of
+# the last one's.
+def test_session_pool_clients_take_turns_on_one_server_connection(pgcat):
+    other = "-c geqo=on -c statement_timeout=7s -c DateStyle=SQL"
+    with psycopg.connect(DIRECT, autocommit=True) as direct:
+        defaults = settings(direct)
+    with psycopg.connect(DIRECT, options=OPTIONS, autocommit=True) as direct:
+        startup = settings(direct)
+    with psycopg.connect(DIRECT, options=other, autocommit=True) as direct:
+        other_startup = settings(direct)
+
+    pids = set()
+    for options, expected in [
+        (OPTIONS, startup),
+        ("", defaults),
+        (other, other_startup),
+        (OPTIONS, startup),
+        (OPTIONS, startup),
+        ("", defaults),
+    ]:
+        with connect(pgcat, "sem_session", options=options) as conn:
+            pids.add(conn.execute("SELECT pg_backend_pid()").fetchone())
+            assert settings(conn) == expected
+            conn.execute("SET work_mem = '1MB'")
+    assert len(pids) == 1
+
+
+# The check-in cleanup (RESET ALL, or DISCARD ALL) leaves the server
+# connection with its own defaults, settings Postgres doesn't report
+# included: the next client with the same startup settings gets them set
+# again, and a client without gets the defaults.
+@pytest.mark.parametrize("db", MODES)
+def test_startup_settings_are_set_again_after_the_check_in_cleanup(pgcat, db):
+    options = r"-c work_mem=5MB -c search_path=public,\ pg_catalog"
+    probe = "SELECT current_setting('work_mem'), current_setting('search_path')"
+    with psycopg.connect(DIRECT, autocommit=True) as direct:
+        defaults = direct.execute(probe).fetchone()
+    pids = set()
+    with connect(pgcat, db, options=options) as a:
+        pids.add(a.execute("SELECT pg_backend_pid()").fetchone())
+        a.execute("SET statement_timeout = '3s'")
+    with connect(pgcat, db, options=options) as b:
+        pids.add(b.execute("SELECT pg_backend_pid()").fetchone())
+        assert b.execute(probe).fetchone() == ("5MB", "public, pg_catalog")
+        assert b.execute("SHOW statement_timeout").fetchone() == ("0",)
+    with connect(pgcat, db) as c:
+        pids.add(c.execute("SELECT pg_backend_pid()").fetchone())
+        assert c.execute(probe).fetchone() == defaults
+    assert len(pids) == 1
+
+
+# What README.md says RESET does to a startup setting given in options: on
+# Postgres it returns to it; through pgcat it returns to the server's
+# default, until the next checkout sets it again, which in a transaction
+# pool is the next transaction.
+@pytest.mark.parametrize("db", MODES)
+def test_reset_returns_to_the_servers_default_until_the_next_checkout(pgcat, db):
+    probe = "SELECT current_setting('work_mem')"
+    with psycopg.connect(DIRECT, autocommit=True) as direct:
+        default = direct.execute(probe).fetchone()
+    with connect(pgcat, db, options="-c work_mem=5MB") as conn:
+        conn.execute("BEGIN")
+        conn.execute("RESET work_mem")
+        assert conn.execute(probe).fetchone() == default
+        conn.execute("COMMIT")
+        later = ("5MB",) if db == "sem_one" else default
+        assert conn.execute(probe).fetchone() == later
+
+
+# Postgres reports IntervalStyle and default_transaction_read_only: a client
+# that sets them at startup is told its own values, as Postgres tells it.
+@pytest.mark.parametrize("db", MODES)
+def test_reported_startup_settings_are_reported_with_the_clients_values(pgcat, db):
+    options = "-c IntervalStyle=ISO_8601 -c default_transaction_read_only=true"
+    reported = ("IntervalStyle", "default_transaction_read_only")
+    with psycopg.connect(DIRECT, options=options, autocommit=True) as direct:
+        expected = [direct.info.parameter_status(name) for name in reported]
+    assert expected == ["iso_8601", "on"]
+    with connect(pgcat, db, options=options) as conn:
+        assert [conn.info.parameter_status(name) for name in reported] == expected
+        assert conn.execute("SHOW IntervalStyle").fetchone() == ("iso_8601",)
+
+
+def statements_seen(pattern):
+    """How many statements matching `pattern` (LIKE) pg_stat_statements counted
+    since it was reset."""
+    with psycopg.connect(PG, autocommit=True) as conn:
+        return conn.execute(
+            "SELECT coalesce(sum(calls), 0) FROM pg_stat_statements WHERE query LIKE %s",
+            (pattern,),
+        ).fetchone()[0]
+
+
+@pytest.fixture
+def counted(pgcat):
+    # The last test's client may have left settings to reset.
+    with connect(pgcat, "sem_one") as conn:
+        conn.execute("SELECT 1")
+    with psycopg.connect(PG, autocommit=True) as conn:
+        conn.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+        conn.execute("SELECT pg_stat_statements_reset()")
+
+
+# pgcat's statements setting startup settings are round trips a client
+# didn't have: none for pgjdbc's startup packet, which pgcat leaves its
+# extra_float_digits out of, as Postgres 12 and later shows floats the same
+# with it; and none for a SET LOCAL of another setting.
+def test_startup_settings_cost_no_statement_they_do_not_need(pgcat, counted):
+    async def jdbc_like():
+        conn = await asyncpg.connect(
+            pgcat.dsn("sem_one"), server_settings=DRIVER_STARTUP["pgjdbc"]
+        )
+        try:
+            await conn.fetchval("SELECT 1")
+        finally:
+            await conn.close()
+
+    for _ in range(3):
+        asyncio.run(jdbc_like())
+        with connect(pgcat, "sem_one") as conn:
+            conn.execute("SELECT 1")
+    with connect(pgcat, "sem_one", options="-c geqo=off") as conn:
+        for _ in range(3):
+            conn.execute("BEGIN")
+            conn.execute("SET LOCAL work_mem = '2MB'")
+            assert conn.execute("SELECT current_setting('geqo')").fetchone() == ("off",)
+            conn.execute("COMMIT")
+    assert statements_seen("%set_config%") == 1
+    assert statements_seen("RESET%") == 0
+
+
+# A value is the client's bytes, as Postgres reads it: not text pgcat wrote
+# into a statement, which a client encoding like SJIS, whose characters can
+# end in a backslash, could make another statement.
+def test_options_values_reach_the_server_as_the_client_sent_them(pgcat):
+    options = r"-c search_path=Ábc,\ public"
+    probe = "SELECT current_setting('search_path')"
+    with psycopg.connect(DIRECT, options=options, autocommit=True) as direct:
+        expected = direct.execute(probe).fetchone()
+    assert expected[0].startswith("Ábc")
+    with connect(pgcat, "sem_one", options=options) as conn:
+        assert conn.execute(probe).fetchone() == expected
+
+    crafted = "-c search_path=Á" + "\\\\" + r"\',\ false);\ SELECT\ pg_sleep(3);\ --"
+    with connect(pgcat, "sem_one") as conn:
+        conn.execute("BEGIN")
+        conn.execute("SET backslash_quote = on")
+        conn.execute("COMMIT")
+    try:
+        start = time.time()
+        # Postgres refuses the value too: it isn't a list.
+        with pytest.raises(psycopg.Error):
+            with connect(pgcat, "sem_one", options=crafted, client_encoding="SJIS") as conn:
+                conn.execute("SELECT 1")
+        assert time.time() - start < 2
+    finally:
+        with connect(pgcat, "sem_one") as conn:
+            conn.execute("BEGIN")
+            conn.execute("RESET backslash_quote")
+            conn.execute("COMMIT")

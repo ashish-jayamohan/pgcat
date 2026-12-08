@@ -55,6 +55,7 @@ use crate::scatter::{placeholders, Gather, Plan, Rows};
 use crate::server::{Server, ServerParameters};
 use crate::sql::{self, ast::TransactionStmtKind as Transaction, Statement};
 use crate::sql_observer::{self, BindKey, ClientObserver, Gap, QueryAdmission, Snap, SqlObserver};
+use crate::startup_settings::{self, StartupSettings};
 use crate::stats::{ClientStats, ServerStats};
 use crate::tls::Tls;
 use crate::trace_context;
@@ -150,6 +151,14 @@ pub struct Client<S, T> {
 
     /// Server startup and session parameters that we're going to track
     server_parameters: ServerParameters,
+
+    /// The settings the client connected with, which its server connections
+    /// are given.
+    startup_settings: StartupSettings,
+
+    /// The client prepared a statement that may change its startup settings
+    /// (`startup_settings::may_change`).
+    prepared_changes_settings: bool,
 
     /// Used to notify clients about an impending shutdown
     shutdown: Receiver<()>,
@@ -1036,7 +1045,7 @@ where
         let mut prepared_statements_enabled = false;
 
         // Authenticate admin user.
-        let (transaction_mode, mut server_parameters, tenant_guarded) = if admin {
+        let (transaction_mode, mut server_parameters, tenant_guarded, tenant_parameter) = if admin {
             let config = get_config();
             // TODO: Add SASL support.
             // Perform MD5 authentication.
@@ -1107,7 +1116,7 @@ where
                     }
                 }
             }
-            (false, generate_server_parameters_for_admin(), false)
+            (false, generate_server_parameters_for_admin(), false, None)
         }
         // Authenticate normal user.
         else {
@@ -1301,11 +1310,44 @@ where
                 transaction_mode,
                 pool.server_parameters(),
                 pool.settings.tenant_guard.is_some(),
+                pool.settings
+                    .tenant_guard
+                    .as_ref()
+                    .map(|guard| guard.parameter().to_string()),
             )
         };
 
         // Update the parameters to merge what the application sent and what's originally on the server
         server_parameters.set_from_hashmap(&parameters, false);
+
+        // The client's other startup parameters and `options` are settings too,
+        // which Postgres would refuse the session for if they're wrong.
+        let startup_settings = if admin {
+            StartupSettings::default()
+        } else {
+            match StartupSettings::read(&parameters, tenant_parameter.as_deref()) {
+                Ok(settings) => settings,
+                Err((code, error)) => {
+                    fatal_response(&mut write, code, &error).await?;
+                    return Err(Error::ClientGeneralError(error, client_identifier));
+                }
+            }
+        };
+        for ignored in &startup_settings.ignored {
+            warn!("Client {:?}: ignoring {}", addr, ignored);
+        }
+        for (name, value) in &startup_settings.tracked {
+            server_parameters.set_param(name.clone(), value.clone(), false);
+        }
+        // The server reports these too: the client is told its own value,
+        // as Postgres would, when pgcat can write it the way Postgres does.
+        for (name, value) in &startup_settings.other {
+            if let Some((key, value)) = startup_settings::reported(name, value) {
+                if server_parameters.get(key).is_some() {
+                    server_parameters.set_param(key.to_string(), value, true);
+                }
+            }
+        }
 
         // These go to the server connection without passing the tenant guard, and
         // some change how Postgres reads the queries the guard checks.
@@ -1353,6 +1395,8 @@ where
             pool_name: pool_name.clone(),
             username: username.clone(),
             server_parameters,
+            startup_settings,
+            prepared_changes_settings: false,
             shutdown,
             drain_at: None,
             prepared_statements_enabled,
@@ -1430,6 +1474,8 @@ where
             pool_name: String::from("undefined"),
             username: String::from("undefined"),
             server_parameters: ServerParameters::new(),
+            startup_settings: StartupSettings::default(),
+            prepared_changes_settings: false,
             shutdown,
             drain_at: None,
             prepared_statements_enabled: false,
@@ -3151,6 +3197,26 @@ where
         server
             .sync_parameters(&self.server_parameters, pool.settings.sync_application_name)
             .await?;
+        let sync = server
+            .sync_startup_settings(&self.startup_settings.other, &self.startup_settings.lenient)
+            .await?;
+        for (name, error) in sync.refused {
+            let error = PgErrorMsg::parse(&error[5..])?;
+            warn!(
+                "Client {:?}: ignoring startup parameter \"{}\", which the server refused ({}: {})",
+                self.addr, name, error.code, error.message
+            );
+            self.startup_settings.remove(&name);
+        }
+        if let Some(mut error) = sync.error {
+            // Postgres would have refused the session.
+            if self.withhold_server_text {
+                withhold_server_text(&mut error);
+            }
+            let error = PgErrorMsg::parse(&error[5..])?;
+            fatal_response(&mut self.write, &error.code, &error.message).await?;
+            return Err(Error::ClientError(error.message));
+        }
         // The last user's statements may have changed the tenant parameter
         // without naming it (a function, view or default that sets it), so
         // it's set at every checkout, whatever pgcat set before.
@@ -4380,6 +4446,10 @@ where
         if self.discarding_extended_messages() {
             return Ok(());
         }
+
+        // It may run in a batch that only binds it.
+        self.prepared_changes_settings |=
+            startup_settings::may_change(&message, &self.startup_settings.other);
 
         self.parse_meta = Snap::Unparsed;
 
@@ -6716,6 +6786,7 @@ where
     ) -> Result<(), Error> {
         debug!("Sending to server");
         self.sending_statements(server);
+        server.take_settings_set();
 
         self.send_server_message(server, message.unwrap_or(&self.buffer), address, pool)
             .await?;
@@ -6733,6 +6804,19 @@ where
             let response = self.rewrite_response(response, server, pool).await?;
             let response = self.splice_held_replies(response, server)?;
             let response = self.finish_batch(response, server).await?;
+
+            // A SET that may have changed the client's startup settings: they're
+            // set again at the next checkout.
+            if !server.is_data_available()
+                && server.take_settings_set()
+                && (self.prepared_changes_settings
+                    || startup_settings::may_change(
+                        message.unwrap_or(&self.buffer),
+                        &self.startup_settings.other,
+                    ))
+            {
+                server.forget_startup_settings();
+            }
 
             match write_all_flush(&mut self.write, &response).await {
                 Ok(_) => (),

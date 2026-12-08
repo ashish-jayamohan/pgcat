@@ -152,6 +152,21 @@ In transaction mode, a client talks to one server for the duration of a single t
 
 This mode is enabled by default.
 
+### Startup parameters
+The settings a client connects with, as startup parameters (`DateStyle`, `TimeZone`, asyncpg's `server_settings`, ...) or in `options` (`PGOPTIONS`, `options=-c geqo=off -c statement_timeout=5min`), are the client's in either pool mode, as on Postgres. pgcat reads `options` as Postgres does (`-c name=value`, `-cname=value`, `--name=value`, a backslash escaping the next character, a startup parameter winning over the same setting in `options`), and sets the settings on each server connection it gives the client, resetting those the connection's last client had. pgcat's own statements on pooled connections (two-phase commit recovery, resharding, loading the schema, shadow reads) run without them, and with the pool's own `client_encoding`, `DateStyle`, `TimeZone`, `standard_conforming_strings` and `application_name`.
+
+These differ from Postgres:
+- Every startup parameter but `user`, `database`, `options` and `replication` (and the protocol's `_pq_.` ones) is a setting, as on Postgres.
+- A connection is refused with a setting pgcat sets itself (`role`, `session_authorization`, the pool's `identity_tenant_parameter`), with `options` Postgres can't read (`-c` without `name=value`, an argument that isn't a switch), or with a name in `options` that isn't plain ASCII letters, digits, `_`, `.` and `$`, or is longer than 63 bytes. Such a name as a startup parameter of its own is ignored.
+- Ignored, with a warning in pgcat's log: Postgres's other switches in `options` (`-e`, `-B 64`, `-S 1024`, ...); settings Postgres reads only when a session starts (`log_connections`, `session_preload_libraries`, ...); `transaction_isolation`, `transaction_read_only` and `transaction_deferrable`, which are for one transaction (`default_transaction_isolation` and the like do apply); and `idle_session_timeout`, which would close the server connection while it waits in the pool.
+- A setting the server refuses (a bad value, an unknown name, a superuser-only setting) closes the session at its first statement, with the server's error, if it came in `options`; Postgres refuses it at connect. If it came as a startup parameter of its own, as drivers send them, it's ignored, with a warning in pgcat's log, and the client's other settings apply.
+- `extra_float_digits` above 0 (pgjdbc sends 2 or 3) isn't set on Postgres 12 and later, which shows floats the same for any value above 0 as for its default, 1. pgcat doesn't check the server's own default: on a server configured with `extra_float_digits` at 0 or less, such a client gets the server's value, and fewer digits than on Postgres.
+- In transaction mode, a client's own `SET` of a setting pgcat doesn't track (all but `client_encoding`, `DateStyle`, `TimeZone`, `standard_conforming_strings` and `application_name`) lasts until the end of its transaction, after which the setting is back to the client's startup value.
+
+Known limitation: `RESET`, `RESET ALL`, `DISCARD ALL` and `SET ... TO DEFAULT` return a setting to the server's default, not to the client's startup value as Postgres does.
+- For a setting pgcat doesn't track, in transaction mode, the server's default holds for the rest of the transaction (or, outside one, the statement); the client's startup value is set again at the next checkout, so the next transaction or statement sees it. In session mode the client keeps its server connection, and the server's default holds for the rest of the session.
+- For `client_encoding`, `DateStyle`, `TimeZone`, `standard_conforming_strings` and `application_name`, pgcat follows what the server reports to the client, so in either mode the server's default holds for the rest of the session.
+
 ### Load balancing of read queries
 All queries are load balanced against the configured servers using either the random or least open connections algorithms. The most straightforward configuration example would be to put this pooler in front of several replicas and let it load balance all queries.
 

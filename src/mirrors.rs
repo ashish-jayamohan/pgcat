@@ -150,6 +150,14 @@ impl Read {
             .await
             .map_err(|_| NO_SERVER_CONNECTION)?;
         let server = &mut *server;
+        // Not with the last client's settings.
+        server
+            .clear_startup_settings(
+                &target.server_parameters(),
+                target.settings.sync_application_name,
+            )
+            .await
+            .map_err(|_| NO_SERVER_CONNECTION)?;
 
         let timeout = match target.settings.user.statement_timeout {
             0 => Duration::MAX,

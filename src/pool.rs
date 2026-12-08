@@ -829,7 +829,17 @@ impl ConnectionPool {
         let mut values = Err(Error::AllServersDown);
         for server in self.databases.first().into_iter().flatten() {
             if let Ok(mut server) = server.get().await {
-                values = server.rows(&Schema::query(key)).await;
+                // Read without the last client's settings (its search_path,
+                // its client_encoding).
+                let parameters = self.server_parameters();
+                let sync_application_name = self.settings.sync_application_name;
+                values = match server
+                    .clear_startup_settings(&parameters, sync_application_name)
+                    .await
+                {
+                    Ok(()) => server.rows(&Schema::query(key)).await,
+                    Err(err) => Err(err),
+                };
                 break;
             }
         }
@@ -1344,7 +1354,14 @@ impl ConnectionPool {
         let servers = self.databases.get(shard).into_iter().flatten();
         for (address, server) in addresses.zip(servers) {
             if address.role == Role::Primary {
-                return server.get().await;
+                // pgcat's own statements run without the last client's settings.
+                let mut connection = server.get().await?;
+                let parameters = self.server_parameters();
+                let sync_application_name = self.settings.sync_application_name;
+                connection
+                    .clear_startup_settings(&parameters, sync_application_name)
+                    .await?;
+                return Ok(connection);
             }
         }
         Err(Error::InvalidShardId(shard))

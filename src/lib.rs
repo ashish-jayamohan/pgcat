@@ -47,6 +47,7 @@ pub mod server;
 pub mod sharding;
 pub mod sql;
 pub mod sql_observer;
+pub mod startup_settings;
 pub mod stats;
 #[cfg(test)]
 mod test_allocator;
