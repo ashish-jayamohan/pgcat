@@ -19,7 +19,7 @@ A module is not trusted:
 
 - It imports nothing: no clock, no files, no network. A module that imports anything isn't loaded.
 - Every call runs in a new instance. A module keeps nothing between calls. What a statement's later
-  hooks need goes in its plan's `state`, which pgcat hands back to them.
+  hooks need goes in its plan's `state` (at most 64 KiB), which pgcat hands back to them.
 - A call has `fuel` (about one unit per instruction) and `memory_bytes`. One that runs out of
   either, or crashes, fails its own call and nothing else.
 

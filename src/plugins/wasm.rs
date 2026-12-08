@@ -29,6 +29,11 @@ use crate::wasm::Plugin;
 /// [`Source`](crate::wasm::Source), and turns it on.
 pub struct Wasm;
 
+/// The largest `plan.state` a module may attach to a statement. Prepared
+/// statements retain their plan until closed, so capping the state bounds the
+/// memory a module can pin per statement.
+const MAX_PLAN_STATE_BYTES: usize = 64 << 10;
+
 /// The module failed: its statement fails (`XX000`).
 fn failed(why: impl Into<String>) -> Error {
     Error::PluginError(why.into())
@@ -45,6 +50,28 @@ fn session(settings: &PoolSettings, identity: Option<&Identity>) -> wit::Session
         user: settings.user.username.clone(),
         tenant: identity.and_then(Identity::tenant).map(str::to_string),
     }
+}
+
+fn build_plan(
+    module: &Plugin,
+    plan: wit::Plan,
+    client_params: usize,
+) -> Result<StatementPlan, Error> {
+    if plan.state.len() > MAX_PLAN_STATE_BYTES {
+        return Err(failed(format!(
+            "the wasm module's plan state exceeds {MAX_PLAN_STATE_BYTES} bytes"
+        )));
+    }
+    let hooks = Hooks {
+        module: module.clone(),
+        wanted: plan.hooks,
+    };
+    let appended = plan.appended_param_types.iter().map(|oid| *oid as i32);
+    let mut planned = StatementPlan::new(Arc::new(hooks), Box::new(plan.state))
+        .with_client_params(client_params)
+        .with_appended_params(appended.collect());
+    planned.wants_response = plan.hooks.contains(wit::Hooks::ROWS);
+    Ok(planned)
 }
 
 fn decide(
@@ -84,18 +111,10 @@ fn decide(
             sql::parse(&sql).map_err(|_| failed("the wasm module's rewrite is not SQL"))?,
         ),
     };
-    let plan = verdict.plan.map(|plan| {
-        let hooks = Hooks {
-            module: module.clone(),
-            wanted: plan.hooks,
-        };
-        let appended = plan.appended_param_types.iter().map(|oid| *oid as i32);
-        let mut planned = StatementPlan::new(Arc::new(hooks), Box::new(plan.state))
-            .with_client_params(client_params)
-            .with_appended_params(appended.collect());
-        planned.wants_response = plan.hooks.contains(wit::Hooks::ROWS);
-        planned
-    });
+    let plan = verdict
+        .plan
+        .map(|plan| build_plan(module, plan, client_params))
+        .transpose()?;
     Ok(PluginResult { output, plan })
 }
 
@@ -501,5 +520,26 @@ mod tests {
         let section = "[wasm]\npath = 'no/such.wasm'\nsha256 = ''";
         let mut plugins: Plugins = toml::from_str(section).unwrap();
         assert!(registry().load_sections(&mut plugins).is_err());
+    }
+
+    #[test]
+    fn plan_state_larger_than_the_cap_is_rejected() {
+        let module: Plugin = toml::from_str(&test_source("plugin")).unwrap();
+        let make_plan = |len: usize| wit::Plan {
+            state: vec![0u8; len],
+            hooks: wit::Hooks::BIND,
+            appended_param_types: Vec::new(),
+        };
+
+        let at_limit = build_plan(&module, make_plan(MAX_PLAN_STATE_BYTES), 0).unwrap();
+        assert_eq!(Hooks::state(&at_limit).len(), MAX_PLAN_STATE_BYTES);
+
+        let err = build_plan(&module, make_plan(MAX_PLAN_STATE_BYTES + 1), 0)
+            .err()
+            .expect("oversized plan state must fail");
+        assert_eq!(
+            err.to_string(),
+            format!("the wasm module's plan state exceeds {MAX_PLAN_STATE_BYTES} bytes")
+        );
     }
 }
