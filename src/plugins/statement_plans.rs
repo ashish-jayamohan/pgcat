@@ -198,19 +198,40 @@ impl StatementPlans {
         self.cached.remove(name)
     }
 
-    /// Forget every statement but those whose cache entry `keeps`.
-    pub fn retain(&mut self, keeps: impl Fn(&Cached) -> bool) {
-        let kept: HashSet<String> = self
-            .cached
-            .iter()
-            .filter(|(_, cached)| keeps(cached))
-            .map(|(name, _)| name.clone())
-            .collect();
-        self.plans.retain(|name, _| kept.contains(name));
-        self.origins.retain(|name, _| kept.contains(name));
-        self.effects.retain(|name, _| kept.contains(name));
-        self.routes.retain(|name, _| kept.contains(name));
-        self.cached.retain(|name, _| kept.contains(name));
+    /// Drop every tracked statement (for example after `DEALLOCATE ALL` or
+    /// `DISCARD ALL` finishes on the server).
+    pub fn clear(&mut self) {
+        self.plans.clear();
+        self.origins.clear();
+        self.effects.clear();
+        self.routes.clear();
+        self.cached.clear();
+        self.journal.clear();
+    }
+
+    /// Drop every named tracked statement, preserving the unnamed statement (`""`).
+    pub fn clear_named(&mut self) {
+        self.plans.retain(|name, _| name.is_empty());
+        self.origins.retain(|name, _| name.is_empty());
+        self.effects.retain(|name, _| name.is_empty());
+        self.routes.retain(|name, _| name.is_empty());
+        self.cached.retain(|name, _| name.is_empty());
+        self.journal.clear();
+    }
+
+    /// Drop every tracked statement except those named in `keep` (e.g. statements
+    /// parsed after `DEALLOCATE ALL` in the same pipelined batch).
+    pub fn clear_except(&mut self, keep: &HashSet<String>) {
+        if keep.is_empty() {
+            self.clear();
+            return;
+        }
+        self.plans.retain(|name, _| keep.contains(name));
+        self.origins.retain(|name, _| keep.contains(name));
+        self.effects.retain(|name, _| keep.contains(name));
+        self.routes.retain(|name, _| keep.contains(name));
+        self.cached.retain(|name, _| keep.contains(name));
+        self.journal.clear();
     }
 
     /// The buffered batch went to the server: its changes stand.
@@ -357,22 +378,6 @@ mod tests {
         assert_eq!(statements.route("s"), Some(&keyed));
     }
 
-    #[test]
-    fn retain_forgets_all_of_the_statements_it_doesnt_keep() {
-        let mut statements = StatementPlans::default();
-        for (name, sql) in [("kept", "SELECT 'A'"), ("gone", "SELECT 'B'")] {
-            statements.cache(name.into(), Some(cached(sql, false, None)));
-            statements.set(name.into(), None, None, BEGINS, Route::default());
-        }
-        statements.commit();
-
-        statements.retain(|cached| cached.parse.query() == "SELECT 'A'");
-        assert_eq!(query(&statements, "kept").as_deref(), Some("SELECT 'A'"));
-        assert_eq!(statements.effects("kept"), Some(BEGINS));
-        assert_eq!(query(&statements, "gone"), None);
-        assert_eq!(statements.effects("gone"), None);
-    }
-
     fn cached(sql: &str, rewritten: bool, label: Option<Snap>) -> Cached {
         use bytes::BufMut;
         let mut buf = BytesMut::new();
@@ -438,5 +443,47 @@ mod tests {
         let entry = statements.cached("s").expect("held");
         assert!(entry.rewritten);
         assert_eq!(entry.label.as_deref(), Some(&Snap::Unparsed));
+    }
+
+    #[test]
+    fn clear_drops_every_tracked_statement() {
+        let mut statements = StatementPlans::default();
+        statements.set("s".into(), None, None, BEGINS, keyed());
+        statements.cache("s".into(), Some(cached("SELECT 1", false, None)));
+        statements.commit();
+
+        statements.clear();
+        assert!(statements.is_empty());
+        assert!(!statements.has_origins());
+        assert!(!statements.has_effects());
+        assert!(statements.cached("s").is_none());
+        assert_eq!(statements.route("s"), None);
+    }
+
+    #[test]
+    fn clear_except_keeps_named_statements() {
+        let mut statements = StatementPlans::default();
+        statements.set("before".into(), None, None, BEGINS, keyed());
+        statements.cache("before".into(), Some(cached("SELECT 1", false, None)));
+        statements.set("after".into(), None, None, BEGINS, keyed());
+        statements.cache("after".into(), Some(cached("SELECT 2", false, None)));
+        statements.commit();
+
+        let keep: HashSet<String> = ["after".to_string()].into_iter().collect();
+        statements.clear_except(&keep);
+
+        assert!(statements.cached("before").is_none());
+        assert!(statements.effects("before").is_none());
+        assert_eq!(statements.route("before"), None);
+        assert_eq!(query(&statements, "after").as_deref(), Some("SELECT 2"));
+        assert_eq!(statements.effects("after"), Some(BEGINS));
+        assert_eq!(statements.route("after"), Some(&keyed()));
+    }
+
+    fn keyed() -> Route {
+        Route {
+            placeholders: vec![1],
+            ..Route::default()
+        }
     }
 }

@@ -1255,7 +1255,7 @@ impl BytesMutReader for BytesMut {
 pub enum ExtendedProtocolData {
     Parse {
         data: BytesMut,
-        metadata: Option<(Arc<Parse>, u64)>,
+        metadata: Option<(String, Arc<Parse>, u64)>,
     },
     Bind {
         data: BytesMut,
@@ -1285,7 +1285,7 @@ pub enum ExtendedProtocolData {
 }
 
 impl ExtendedProtocolData {
-    pub fn create_new_parse(data: BytesMut, metadata: Option<(Arc<Parse>, u64)>) -> Self {
+    pub fn create_new_parse(data: BytesMut, metadata: Option<(String, Arc<Parse>, u64)>) -> Self {
         Self::Parse { data, metadata }
     }
 

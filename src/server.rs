@@ -436,9 +436,8 @@ pub struct Server {
     /// the ReadyForQuery status byte.
     reply_error: bool,
     reply_rfq: Option<u8>,
-
-    /// The last `recv` saw a DEALLOCATE ALL or DISCARD ALL end.
-    reply_dropped_statements: bool,
+    reply_deallocated_all: bool,
+    deallocated_in_batch: bool,
 
     /// Mapping of clients and servers used for query cancellation.
     client_server_map: ClientServerMap,
@@ -977,7 +976,8 @@ impl Server {
                         tenant_set_in_transaction: false,
                         reply_error: false,
                         reply_rfq: None,
-                        reply_dropped_statements: false,
+                        reply_deallocated_all: false,
+                        deallocated_in_batch: false,
                         client_server_map,
                         addr_set,
                         connected_at: chrono::offset::Utc::now().naive_utc(),
@@ -1111,10 +1111,9 @@ impl Server {
         (self.reply_error, self.reply_rfq)
     }
 
-    /// The last `recv` saw a DEALLOCATE ALL or DISCARD ALL end: the server
-    /// has only the statements parsed after it.
-    pub fn dropped_statements(&self) -> bool {
-        self.reply_dropped_statements
+    /// Whether the last `recv` saw `DEALLOCATE ALL` or `DISCARD ALL` complete.
+    pub fn last_reply_deallocated_all(&self) -> bool {
+        self.reply_deallocated_all
     }
 
     /// Receive data from the server in response to a client request.
@@ -1126,7 +1125,7 @@ impl Server {
     ) -> Result<BytesMut, Error> {
         self.reply_error = false;
         self.reply_rfq = None;
-        self.reply_dropped_statements = false;
+        self.reply_deallocated_all = false;
 
         loop {
             let mut message = match read_message(&mut self.stream).await {
@@ -1195,6 +1194,7 @@ impl Server {
                     };
 
                     // There is no more data available from the server.
+                    self.deallocated_in_batch = false;
                     self.data_available = false;
                     break;
                 }
@@ -1292,10 +1292,26 @@ impl Server {
                                     self.tenant = TenantParameter::Unknown;
                                 }
 
-                                // RESET ALL and DISCARD ALL reset it however they were
-                                // sent. A RESET of another parameter costs a SET.
-                                "RESET" | "DISCARD ALL" => {
+                                // DEALLOCATE ALL and DISCARD ALL drop every prepared statement
+                                // on this server connection, so clear the cache to stay in sync
+                                // with Postgres and signal the client to drop its statement map.
+                                "DEALLOCATE ALL" => {
+                                    self.clear_prepared_statement_cache();
+                                    self.reply_deallocated_all = true;
+                                    self.deallocated_in_batch = true;
+                                }
+
+                                // RESET ALL resets the tenant parameter however it was sent.
+                                // A RESET of another parameter costs a SET.
+                                "RESET" => {
                                     self.tenant = TenantParameter::Unknown;
+                                }
+
+                                "DISCARD ALL" => {
+                                    self.tenant = TenantParameter::Unknown;
+                                    self.clear_prepared_statement_cache();
+                                    self.reply_deallocated_all = true;
+                                    self.deallocated_in_batch = true;
                                 }
                                 _ => (),
                             }
@@ -1310,20 +1326,6 @@ impl Server {
                                     self.settings_reset = true;
                                 }
                                 _ => (),
-                            }
-
-                            // The server has no prepared statement left, whoever
-                            // sent it: a client, or the cleanup at checkin. But
-                            // those parsed after it, still to be answered.
-                            if matches!(command.as_str(), "DEALLOCATE ALL" | "DISCARD ALL") {
-                                if let Some(cache) = &mut self.prepared_statement_cache {
-                                    cache.clear();
-                                    let parsed = self.registering_prepared_statement.iter();
-                                    for name in parsed.filter(|name| !name.is_empty()) {
-                                        cache.push(name.clone(), ());
-                                    }
-                                }
-                                self.reply_dropped_statements = true;
                             }
                         }
 
@@ -1398,7 +1400,18 @@ impl Server {
 
                 // Parse complete successfully
                 '1' => {
-                    self.registering_prepared_statement.pop_front();
+                    if let Some(prepared_stmt_name) =
+                        self.registering_prepared_statement.pop_front()
+                    {
+                        // A Parse pgcat doesn't track has no name to cache.
+                        if self.deallocated_in_batch && !prepared_stmt_name.is_empty() {
+                            if let Some(ref mut cache) = self.prepared_statement_cache {
+                                if cache.put(prepared_stmt_name, ()).is_none() {
+                                    self.stats.prepared_cache_add();
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Anything else, e.g. errors, notices, etc.
@@ -1480,6 +1493,13 @@ impl Server {
 
         self.stats.prepared_cache_remove();
         cache.pop(name);
+    }
+
+    fn clear_prepared_statement_cache(&mut self) {
+        if let Some(cache) = &mut self.prepared_statement_cache {
+            cache.clear();
+            self.stats.prepared_cache_clear();
+        }
     }
 
     pub async fn register_prepared_statement(

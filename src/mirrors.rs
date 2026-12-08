@@ -104,7 +104,7 @@ pub fn batch_read(
                 prepared.push(parse.clone());
             }
             ExtendedProtocolData::Parse { metadata, .. } => {
-                prepared.push(metadata.as_ref()?.0.clone())
+                prepared.push(metadata.as_ref()?.1.clone())
             }
             ExtendedProtocolData::Describe { metadata, .. } => {
                 prepared.extend(metadata.iter().map(|(_, parse, _)| parse.clone()))
@@ -530,7 +530,10 @@ mod tests {
             "DELETE FROM data WHERE id = $1",
         );
         let write = bind("write", &write, "5");
-        let parse = ExtendedProtocolData::create_new_parse(BytesMut::new(), Some((statement, 0)));
+        let parse = ExtendedProtocolData::create_new_parse(
+            BytesMut::new(),
+            Some(("read".to_string(), statement, 0)),
+        );
         let five_of = |count| Some((Key::Int(5), count));
 
         assert_eq!(read(&mut router, &statements, &[&five]), five_of(1));

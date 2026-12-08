@@ -1,7 +1,5 @@
 -- pool: psql_tx
 -- pool: psql_tx_small_cache
--- xfail: with the statement cache on, Bind of a statement the client's DEALLOCATE ALL dropped gets a FATAL and pgcat closes the client connection (as for any unknown name, see prepared_unknown_name); Postgres returns an ERROR and the session continues
--- xfail-shows: FATAL:  prepared statement "mine" does not exist
 -- A client's DISCARD ALL or DEALLOCATE ALL removes only its own prepared
 -- statements (as in Postgres), and must not break other clients that share
 -- the server connection.
