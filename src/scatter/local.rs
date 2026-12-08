@@ -365,7 +365,7 @@ impl Local {
                     strip_c_collation(&mut statement);
                     checked::cut_varchar(&mut statement);
                     checked::refuse_char(&statement)?;
-                    rewrite_outer_using(&mut statement);
+                    rewrite_outer_using(&mut statement)?;
                     let plan = match state.statement_to_plan(statement.clone()).await {
                         // Two columns of one name, which only DataFusion minds.
                         Err(error) if error.to_string().contains("unique expression names") => {
@@ -377,6 +377,7 @@ impl Local {
                     };
                     let plan = checked::literals(plan)?;
                     let mut plan = plan.with_param_values(params)?;
+                    plan = uuid_literals(plan)?;
                     plan = read_as_numbers(plan)?;
                     plan = round_int_casts(plan)?;
                     plan = guard_unconstrained_numeric(plan)?;
@@ -483,15 +484,27 @@ impl Local {
                         Field::new(&column.name, DataType::Utf8, true).with_metadata(HashMap::from(
                             [(UNCONSTRAINED_NUMERIC.into(), String::new())],
                         ))
+                    } else if column.type_oid == UUID_OID {
+                        Field::new(&column.name, of, true)
+                            .with_metadata(HashMap::from([(UUID.into(), String::new())]))
                     } else {
                         Field::new(&column.name, of, true)
                     }
                 };
                 let columns: Vec<_> = columns.fields.iter().map(column).collect();
                 let schema = table.schema().unwrap_or_default();
+                // A table named without its schema may be sharded in one
+                // schema and not in another: pgcat can't tell which shards
+                // to read it on.
+                let Some(sharded) = self.schema.is_sharded(schema, table.table()) else {
+                    return plan_err!(
+                        "table {} is sharded in one schema and not in another: name its schema",
+                        table.table()
+                    );
+                };
                 let remote = Remote {
                     name: name(&table),
-                    sharded: self.schema.is_sharded(schema, table.table()) == Some(true),
+                    sharded,
                     columns: Arc::new(Columns::new(columns)),
                     reads: self.reads.clone(),
                 };
@@ -1246,47 +1259,52 @@ fn strip_c_collation(statement: &mut datafusion::sql::parser::Statement) {
 /// explicit `ON l.c = r.c` joins and replaces unqualified references to `c` with
 /// `r.c` (RIGHT) or `COALESCE(l.c, r.c)` (FULL). DataFusion's planner otherwise
 /// projects only the left side's column for outer `USING` joins.
-fn rewrite_outer_using(statement: &mut datafusion::sql::parser::Statement) {
+///
+/// `SELECT *` over such a join is refused: its columns would have to be
+/// listed to merge them, and DataFusion's would be wrong.
+fn rewrite_outer_using(statement: &mut datafusion::sql::parser::Statement) -> Result<()> {
     use datafusion::sql::sqlparser::ast as sqla;
 
     let datafusion::sql::parser::Statement::Statement(stmt) = statement else {
-        return;
+        return Ok(());
     };
     if let sqla::Statement::Query(query) = stmt.as_mut() {
-        rewrite_query_outer_using(query);
+        rewrite_query_outer_using(query)?;
     }
+    Ok(())
 }
 
-fn rewrite_query_outer_using(query: &mut datafusion::sql::sqlparser::ast::Query) {
+fn rewrite_query_outer_using(query: &mut datafusion::sql::sqlparser::ast::Query) -> Result<()> {
     use datafusion::sql::sqlparser::ast as sqla;
 
     if let Some(with) = &mut query.with {
         for cte in &mut with.cte_tables {
-            rewrite_query_outer_using(&mut cte.query);
+            rewrite_query_outer_using(&mut cte.query)?;
         }
     }
     match query.body.as_mut() {
         sqla::SetExpr::Select(select) => {
-            rewrite_select_outer_using(select, query.order_by.as_mut());
+            rewrite_select_outer_using(select, query.order_by.as_mut())?;
         }
-        sqla::SetExpr::Query(inner) => rewrite_query_outer_using(inner),
+        sqla::SetExpr::Query(inner) => rewrite_query_outer_using(inner)?,
         sqla::SetExpr::SetOperation { left, right, .. } => {
             for side in [left.as_mut(), right.as_mut()] {
                 match side {
-                    sqla::SetExpr::Select(select) => rewrite_select_outer_using(select, None),
-                    sqla::SetExpr::Query(inner) => rewrite_query_outer_using(inner),
+                    sqla::SetExpr::Select(select) => rewrite_select_outer_using(select, None)?,
+                    sqla::SetExpr::Query(inner) => rewrite_query_outer_using(inner)?,
                     _ => {}
                 }
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn rewrite_select_outer_using(
     select: &mut datafusion::sql::sqlparser::ast::Select,
     order_by: Option<&mut datafusion::sql::sqlparser::ast::OrderBy>,
-) {
+) -> Result<()> {
     use datafusion::sql::sqlparser::ast as sqla;
     use std::ops::ControlFlow;
 
@@ -1306,11 +1324,11 @@ fn rewrite_select_outer_using(
 
     for twj in &mut select.from {
         if let sqla::TableFactor::Derived { subquery, .. } = &mut twj.relation {
-            rewrite_query_outer_using(subquery);
+            rewrite_query_outer_using(subquery)?;
         }
         for join in &mut twj.joins {
             if let sqla::TableFactor::Derived { subquery, .. } = &mut join.relation {
-                rewrite_query_outer_using(subquery);
+                rewrite_query_outer_using(subquery)?;
             }
         }
     }
@@ -1320,7 +1338,21 @@ fn rewrite_select_outer_using(
         .iter()
         .any(|item| matches!(item, sqla::SelectItem::Wildcard(_)))
     {
-        return;
+        let outer_using = select.from.iter().flat_map(|twj| &twj.joins).any(|join| {
+            matches!(
+                &join.join_operator,
+                sqla::JoinOperator::RightOuter(sqla::JoinConstraint::Using(_))
+                    | sqla::JoinOperator::Right(sqla::JoinConstraint::Using(_))
+                    | sqla::JoinOperator::FullOuter(sqla::JoinConstraint::Using(_))
+            )
+        });
+        if outer_using {
+            return plan_err!(
+                "SELECT * with a RIGHT or FULL JOIN ... USING is not supported across shards: \
+                 list the columns"
+            );
+        }
+        return Ok(());
     }
 
     let mut replaced: BTreeMap<String, sqla::Expr> = BTreeMap::new();
@@ -1403,7 +1435,7 @@ fn rewrite_select_outer_using(
     }
 
     if replaced.is_empty() {
-        return;
+        return Ok(());
     }
 
     let replace_expr = |expr: &mut sqla::Expr| {
@@ -1454,6 +1486,98 @@ fn rewrite_select_outer_using(
             }
         }
     }
+    Ok(())
+}
+
+/// Metadata key marking a Postgres `uuid` column, carried as its text.
+const UUID: &str = "pgcat.uuid";
+
+/// A shard writes a uuid in lower case with hyphens, and DataFusion compares
+/// a uuid column's text as text. A text literal (or parameter) compared with
+/// a uuid column is written the same way first, as Postgres reads it as a
+/// uuid in any of its spellings. One compared with an expression of a uuid
+/// column that isn't the column itself is refused unless it's written that
+/// way already: whether Postgres reads it as a uuid depends on the
+/// expression.
+fn uuid_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|plan| {
+        let inputs: Vec<_> = plan
+            .inputs()
+            .into_iter()
+            .map(|input| Arc::clone(input.schema()))
+            .collect();
+        let is_uuid = |expr: &Expr| match expr {
+            Expr::Column(column) => inputs.iter().any(|schema| {
+                schema
+                    .qualified_field_from_column(column)
+                    .is_ok_and(|(_, field)| field.metadata().contains_key(UUID))
+            }),
+            _ => false,
+        };
+        let has_uuid = |expr: &Expr| expr.exists(|expr| Ok(is_uuid(expr))).unwrap_or(false);
+        // `value` as it's compared with `other`.
+        let compared = |other: &Expr, value: Expr| -> Result<Expr> {
+            let Expr::Literal(ScalarValue::Utf8(Some(text)), metadata) = &value else {
+                return Ok(value);
+            };
+            if !has_uuid(other) {
+                return Ok(value);
+            }
+            let canonical = convert(UUID_OID, text.as_bytes(), 0, 1)
+                .and_then(|binary| convert(UUID_OID, &binary, 1, 0))
+                .ok()
+                .and_then(|text| String::from_utf8(text).ok());
+            match canonical {
+                Some(canonical) if canonical == *text => Ok(value),
+                Some(canonical) if is_uuid(other) => Ok(Expr::Literal(
+                    ScalarValue::Utf8(Some(canonical)),
+                    metadata.clone(),
+                )),
+                None if !is_uuid(other) => Ok(value),
+                None => plan_err!("invalid input syntax for type uuid: \"{text}\""),
+                Some(_) => plan_err!(
+                    "a uuid not written in lower case with hyphens can only be compared \
+                     with a uuid column across shards"
+                ),
+            }
+        };
+        plan.map_expressions(|expr| {
+            expr.transform_up(|expr| {
+                Ok(Transformed::yes(match expr {
+                    Expr::BinaryExpr(mut binary)
+                        if matches!(
+                            binary.op,
+                            Operator::Eq
+                                | Operator::NotEq
+                                | Operator::Lt
+                                | Operator::LtEq
+                                | Operator::Gt
+                                | Operator::GtEq
+                                | Operator::IsDistinctFrom
+                                | Operator::IsNotDistinctFrom
+                        ) =>
+                    {
+                        *binary.right = compared(&binary.left, *binary.right)?;
+                        *binary.left = compared(&binary.right, *binary.left)?;
+                        Expr::BinaryExpr(binary)
+                    }
+                    Expr::InList(mut in_list) => {
+                        let list = mem::take(&mut in_list.list).into_iter();
+                        let list = list.map(|value| compared(&in_list.expr, value));
+                        in_list.list = list.collect::<Result<_>>()?;
+                        Expr::InList(in_list)
+                    }
+                    Expr::Between(mut between) => {
+                        *between.low = compared(&between.expr, *between.low)?;
+                        *between.high = compared(&between.expr, *between.high)?;
+                        Expr::Between(between)
+                    }
+                    other => return Ok(Transformed::no(other)),
+                }))
+            })
+        })
+    })
+    .data()
 }
 
 /// Rewrites `CAST(x AS int2|int4|int8)` so decimals round half-away-from-zero
@@ -3094,7 +3218,10 @@ mod tests {
     static SLOW_THREADS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     fn this_thread() -> String {
-        std::thread::current().name().unwrap_or_default().to_string()
+        std::thread::current()
+            .name()
+            .unwrap_or_default()
+            .to_string()
     }
 
     impl ScalarUDFImpl for Slow {
@@ -3146,7 +3273,123 @@ mod tests {
         assert!(ticks.load(Ordering::Relaxed) > 10, "{ticks:?}");
         let threads = SLOW_THREADS.lock().clone();
         assert!(threads.len() >= 2, "{threads:?}");
-        assert!(threads.iter().all(|name| name == ENGINE_THREAD), "{threads:?}");
+        assert!(
+            threads.iter().all(|name| name == ENGINE_THREAD),
+            "{threads:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_table_sharded_in_one_schema_and_not_another_is_refused() {
+        let tables = [("public.t", true), ("archive.t", false)];
+        let schema = Schema {
+            sharded: tables
+                .map(|(table, sharded)| (table.to_string(), sharded))
+                .into(),
+            ..Default::default()
+        };
+        let sql = "SELECT count(*) AS n FROM t";
+        let local = Local::new(sql, Arc::new(schema), 3, MEMORY, 0).unwrap();
+        let mut local = described(local, &[("n", INT8_OID, -1)]);
+        local.ask().await;
+        let why = reply(&mut local, [columns(&T)]).unwrap_err();
+        assert!(why.starts_with(&with_sqlstate(UNSUPPORTED, "")), "{why}");
+        assert!(why.contains("name its schema"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn select_star_over_a_right_or_full_join_using_is_refused() {
+        let cols = [("id", INT4_OID, -1), ("tag", TEXT_OID, -1)];
+        for join in ["RIGHT", "FULL"] {
+            let sql = format!("SELECT * FROM a {join} JOIN b USING (tag)");
+            let said = [
+                ("tag", TEXT_OID, -1),
+                ("id", INT4_OID, -1),
+                ("id", INT4_OID, -1),
+            ];
+            let mut local = described(local(&sql, MEMORY), &said);
+            local.ask().await;
+            reply(&mut local, [columns(&cols), columns(&cols)]).unwrap();
+            assert_eq!(local.ask().await, []);
+            let why = answer(&mut local).await.unwrap_err();
+            assert!(why.starts_with(&with_sqlstate(UNSUPPORTED, "")), "{why}");
+            assert!(why.contains("list the columns"), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_uuid_is_compared_in_any_of_its_spellings() {
+        let uuid = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        // The ids of the rows the statement returns, bound with `params`.
+        async fn ids(sql: &str, params: &[(i16, Option<&[u8]>)]) -> Result<Vec<String>, String> {
+            let table = [("id", INT8_OID, -1), ("u", UUID_OID, -1)];
+            let said = [("id", INT8_OID, -1)];
+            let mut local = match params.is_empty() {
+                true => described(local(sql, MEMORY), &said),
+                false => bound(sql, params, &[], &[UUID_OID], &said, 0),
+            };
+            local.ask().await;
+            reply(&mut local, [columns(&table)]).unwrap();
+            for (shard, read) in local.ask().await {
+                // A shard is asked for the uuid as it writes them.
+                assert!(!read.contains("A0EE"), "{read}");
+                let rows = match shard {
+                    0 => vec![row("1|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")],
+                    _ => vec![row(&format!(
+                        "{}|{}",
+                        shard + 1,
+                        "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+                    ))],
+                };
+                reply(&mut local, rows)?;
+            }
+            local.ask().await;
+            match params.is_empty() {
+                true => answer(&mut local).await.map(|(_, rows)| rows),
+                false => values(&mut local).await.map(|rows| {
+                    let id = |row: &Vec<Option<Bytes>>| {
+                        String::from_utf8(row[0].as_ref().unwrap().to_vec()).unwrap()
+                    };
+                    rows.iter().map(id).collect()
+                }),
+            }
+        }
+
+        let upper = uuid.to_uppercase();
+        let braced = format!("{{{}}}", uuid.replace('-', ""));
+        for spelling in [uuid, upper.as_str(), braced.as_str()] {
+            for sql in [
+                format!("SELECT id FROM t WHERE u = '{spelling}' ORDER BY id"),
+                format!("SELECT id FROM t WHERE '{spelling}' = u ORDER BY id"),
+                format!("SELECT id FROM t WHERE u IN ('{spelling}') ORDER BY id"),
+            ] {
+                assert_eq!(ids(&sql, &[]).await, Ok(vec!["1".into()]), "{sql}");
+            }
+            let sql = format!("SELECT id FROM t WHERE u <> '{spelling}' ORDER BY id");
+            assert_eq!(
+                ids(&sql, &[]).await,
+                Ok(vec!["2".into(), "3".into()]),
+                "{sql}"
+            );
+            let sql = "SELECT id FROM t WHERE u = $1 ORDER BY id";
+            let params = [(0, Some(spelling.as_bytes()))];
+            assert_eq!(ids(sql, &params).await, Ok(vec!["1".into()]), "{spelling}");
+        }
+
+        // Text that isn't a uuid, and one compared with an expression of a
+        // uuid column, are refused.
+        let unsupported = |why: &str| why.starts_with(&with_sqlstate(UNSUPPORTED, ""));
+        for sql in [
+            "SELECT id FROM t WHERE u = 'zzz'".to_string(),
+            format!("SELECT id FROM t WHERE u::text = '{upper}'"),
+            format!("SELECT id FROM t WHERE lower(u::text) = '{upper}'"),
+        ] {
+            let why = ids(&sql, &[]).await.unwrap_err();
+            assert!(unsupported(&why), "{sql}: {why}");
+        }
+        // Written as a shard writes it, it's compared as text.
+        let sql = format!("SELECT id FROM t WHERE lower(u::text) = '{uuid}'");
+        assert_eq!(ids(&sql, &[]).await, Ok(vec!["1".into()]));
     }
 
     #[test]
