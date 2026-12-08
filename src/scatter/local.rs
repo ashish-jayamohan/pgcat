@@ -1374,7 +1374,8 @@ fn strip_c_collation(statement: &mut datafusion::sql::parser::Statement) {
 
 /// Refuses a RIGHT or FULL join with USING or NATURAL that is still one
 /// after `rewrite_outer_using`, as in parentheses, in a set operation inside
-/// another, or in a subquery of an expression. DataFusion's answer would
+/// another, in a subquery of an expression, or one whose sides or USING
+/// names the rewrite doesn't take. DataFusion's answer would
 /// have the left side's columns, which are NULL where only the right side
 /// has the row.
 fn refuse_outer_using(statement: &datafusion::sql::parser::Statement) -> Result<()> {
@@ -1427,9 +1428,8 @@ fn refuse_outer_using(statement: &datafusion::sql::parser::Statement) -> Result<
     };
     if statement.visit(&mut Joins).is_break() {
         return plan_err!(
-            "a RIGHT or FULL JOIN with USING or NATURAL is not supported across shards in \
-             parentheses, in a set operation of more than two queries or in a subquery of an \
-             expression: join with ON"
+            "a RIGHT or FULL JOIN with USING or NATURAL that pgcat cannot rewrite is not \
+             supported across shards: join with ON instead"
         );
     }
     Ok(())
@@ -1563,16 +1563,25 @@ fn rewrite_select_outer_using(
                 // After a rewritten join, the left side has the column of
                 // both its sides, and DataFusion can't tell which one a
                 // USING or NATURAL join means: Postgres means the merged
-                // one, which only an outer join rewritten here has.
+                // one, which only an outer join rewritten here has. A
+                // USING join on other columns only is planned as it is.
                 sqla::JoinOperator::Join(c)
                 | sqla::JoinOperator::Inner(c)
                 | sqla::JoinOperator::Left(c)
                 | sqla::JoinOperator::LeftOuter(c)
                     if rewritten
-                        && matches!(
-                            c,
-                            sqla::JoinConstraint::Using(_) | sqla::JoinConstraint::Natural
-                        ) =>
+                        && match &*c {
+                            sqla::JoinConstraint::Natural => true,
+                            sqla::JoinConstraint::Using(names) => {
+                                names.iter().any(|name| match name.0.as_slice() {
+                                    [part] => part.as_ident().is_none_or(|id| {
+                                        replaced.contains_key(&id.value.to_ascii_lowercase())
+                                    }),
+                                    _ => true,
+                                })
+                            }
+                            _ => false,
+                        } =>
                 {
                     return plan_err!(
                         "a JOIN with USING or NATURAL after a RIGHT or FULL JOIN ... USING is \
@@ -3583,6 +3592,7 @@ mod tests {
             assert_eq!(local.ask().await, [], "{sql}");
             let why = answer(&mut local).await.unwrap_err();
             assert!(why.starts_with(&with_sqlstate(UNSUPPORTED, "")), "{why}");
+            assert!(why.contains("cannot rewrite"), "{sql}: {why}");
             assert!(why.contains("join with ON"), "{sql}: {why}");
         }
     }
@@ -3624,6 +3634,30 @@ mod tests {
         let sql = "SELECT x FROM a FULL JOIN b USING (x) FULL JOIN c USING (x) ORDER BY 1";
         let all = ["both", "c_only", "left_only", "right_only"];
         assert_eq!(xs(sql).await, Ok(all.map(String::from).to_vec()));
+
+        // A join USING a column that isn't the merged one is answered, as
+        // Postgres answers it: b's y is the only y left of c.
+        let sql = "SELECT x, y FROM a RIGHT JOIN b USING (x) JOIN c USING (y) ORDER BY 1";
+        let said = [("x", TEXT_OID, -1), ("y", INT4_OID, -1)];
+        let mut local = described(local(sql, MEMORY), &said);
+        local.ask().await;
+        let x = [("x", TEXT_OID, -1)];
+        let b = [("x", TEXT_OID, -1), ("y", INT4_OID, -1)];
+        let c = [("y", INT4_OID, -1)];
+        reply(&mut local, [columns(&x), columns(&b), columns(&c)]).unwrap();
+        for (_, read) in local.ask().await {
+            let rows: &[&str] = if read.contains("\"a\"") {
+                &["left_only", "both"]
+            } else if read.contains("\"b\"") {
+                &["both|1", "right_only|2"]
+            } else {
+                &["1", "2", "3"]
+            };
+            reply(&mut local, rows.iter().map(|x| row(x))).unwrap();
+        }
+        assert!(local.ask().await.is_empty());
+        let (_, rows) = answer(&mut local).await.unwrap();
+        assert_eq!(rows, ["both|1", "right_only|2"]);
     }
 
     #[tokio::test]

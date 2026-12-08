@@ -1265,13 +1265,17 @@ key still goes to that key's shard, and so does every statement of a client that
   table whose name is sharded in one schema and not in another, unless the statement names its
   schema; a `SELECT *` over a `RIGHT` or `FULL JOIN ... USING` (list the columns instead); a
   `NATURAL RIGHT JOIN` or `NATURAL FULL JOIN` (join with `USING` instead); a `RIGHT` or `FULL JOIN`
-  with `USING` or `NATURAL` in parentheses, in a set operation of more than two queries or in a
-  subquery of an expression (join with `ON` instead); an inner or `LEFT JOIN` with `USING` or
-  `NATURAL` after a `RIGHT` or `FULL JOIN ... USING` (join with `ON` instead); and a uuid not written
+  with `USING` or `NATURAL` that pgcat cannot rewrite, such as one in parentheses, in a set
+  operation of more than two queries or in a subquery of an expression (join with `ON` instead);
+  an inner or `LEFT JOIN` with `NATURAL`, or with `USING` on a column that a `RIGHT` or
+  `FULL JOIN ... USING` before it merged (join with `ON` instead); and a uuid not written
   in lower case with hyphens compared with an expression of a uuid column other than the column
   itself or the column cast to text, such as `COALESCE(u, v)`. A text literal compared with a uuid
-  column that isn't a uuid fails with error `22P02`, as in Postgres. With more statements running
-  than [`scatter_query_concurrency`](#scatter_query_concurrency) allows, one fails with `53000`.
+  column that isn't a uuid fails with error `22P02`, as in Postgres. Inside a subquery, a
+  reference to the merged column of a `RIGHT` or `FULL JOIN ... USING` has to be qualified with a
+  table name: an unqualified one (that isn't a column of the subquery's own tables) is an error.
+  With more statements running than [`scatter_query_concurrency`](#scatter_query_concurrency)
+  allows, one fails with `53000`.
 - An `INSERT ... VALUES` with a column list and a sharding key in every row is split: each shard
   inserts its rows.
 - A `COPY ... FROM STDIN` in the text or the CSV format, with a column list that has the sharding
