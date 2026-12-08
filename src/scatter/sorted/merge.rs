@@ -1,3 +1,45 @@
+//! Streaming k-way merge and group combiner for sorted shard replies.
+//!
+//! Buffering and emission:
+//! Each shard has a `VecDeque<DataRow>` holding rows already read from that shard
+//! but not yet consumed, plus a flag set when `ReadyForQuery` (`'Z'`) arrives.
+//! `Merge::waits` reports the first unfinished shard whose buffer is empty so the
+//! caller reads from it next. A row can only be emitted once every unfinished shard
+//! has at least one row buffered; `Merge::grouped` then compares the front rows
+//! across all non-empty shards and pops the least one (ties go to the lower shard
+//! index). When merging `GROUP BY`, `DISTINCT`, or `DISTINCT ON`, rows sharing the
+//! same group key are folded into `self.group` (and into `self.counting` for
+//! `count(DISTINCT x)`) and emitted only when a different key arrives or every
+//! shard has finished. If a post-group `ORDER BY` (`plan.then`) is present, all
+//! completed groups are collected in `self.whole` (bounded by `self.memory`),
+//! sorted once every shard has finished, and drained from `self.sorted`.
+//!
+//! Ordering with `NULLS FIRST`/`LAST` and `DESC`:
+//! Both shard-key comparison (`order_n`) and post-group sorting (`then`) delegate
+//! to `order_option`. Two `NULL` values compare equal; a `NULL` and a non-`NULL`
+//! compare `Less` when `nulls_first` is true and `Greater` otherwise. `DESC`
+//! reverses only the comparison of two non-`NULL` values and does not change `NULL`
+//! placement.
+//!
+//! Handling `LIMIT` and `OFFSET`:
+//! Shards receive `LIMIT (limit + offset)` with no `OFFSET` (or no `LIMIT` when
+//! groups must be materialized whole). `Merge::cut` drops the first `self.skip`
+//! (`offset`) merged rows and truncates hidden columns from each emitted row; the
+//! caller stops after `limit` rows. When `self.whole` buffers groups for post-group
+//! sorting and a limit applies, once the buffer exceeds `2 * (offset + limit)` rows
+//! it is sorted and truncated to `offset + limit` to bound memory use.
+//!
+//! Types whose text order differs from value order:
+//! Integers and `numeric` are converted to text and compared in `decimals` by
+//! special-value rank (`-Infinity`, finite, `Infinity`, `NaN`), sign, integer digit
+//! length, integer digits, and trimmed fractional digits. Floats (`float4`,
+//! `float8`) and date/time types (`date`, `timestamp`, `timestamptz`) are requested
+//! from shards via `pg_catalog.*send` encoded as hex so `order` decodes IEEE-754
+//! bits (with `NaN` ordered greatest and equal to itself) or signed days/microseconds
+//! since 2000-01-01 independently of session formatting settings. Text and `varchar`
+//! are sorted on shards with `COLLATE "C"` and compared byte-by-byte, as are `bool`
+//! and `uuid`.
+
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -14,35 +56,31 @@ use crate::codec::{convert, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID
 use crate::messages::{with_sqlstate, BindParams, DataRow, FieldDescription, RowDescription};
 use crate::plugins::{LIMIT_EXCEEDED, OUT_OF_RANGE, PROTOCOL_VIOLATION, UNSUPPORTED};
 
-/// Puts the rows of shards that each sorted theirs in the one order, and
-/// makes one row of the rows of a group.
+/// Merges pre-sorted rows from multiple shards in order and combines partial groups.
 pub struct Merge {
     plan: Arc<Sorted>,
-    /// The type and the format of each column of the shards' rows, once a
-    /// shard's RowDescription says.
+    /// Type OID and wire format (`0` text, `1` binary) for each column in the shard rows,
+    /// populated from the first `RowDescription`.
     columns: Vec<(i32, i16)>,
-    /// What each shard has replied that the client hasn't got: its next
-    /// rows, in its order, and whether they are its last.
+    /// Buffered unread rows per shard and whether that shard has sent `ReadyForQuery`.
     shards: Vec<(VecDeque<DataRow>, bool)>,
-    /// The shard whose reply is being read.
+    /// Index of the shard currently being read.
     shard: usize,
-    /// The rows of the group that the shards' last row was of, as one.
+    /// Active group row being accumulated across shards for `GROUP BY`, `DISTINCT`, or `DISTINCT ON`.
     group: Option<DataRow>,
-    /// For a `count(DISTINCT x)`, the groups of x so far of the group of
-    /// the SELECT, as one, with how many x each count has.
+    /// Active outer group row being accumulated for `count(DISTINCT x)`, paired with `counts`.
     counting: Option<DataRow>,
     counts: Vec<u64>,
-    /// The OFFSET and the LIMIT, as the Bind says them.
+    /// Resolved `OFFSET` and `LIMIT` counts (updated on `Bind` when parameterized).
     offset: u64,
     limit: u64,
-    /// How many of the next rows the client doesn't get: what is left of
-    /// the OFFSET.
+    /// Remaining rows to skip for `OFFSET` before emitting to the client.
     skip: u64,
-    /// The groups so far, until all of them are, if pgcat sorts them.
+    /// Buffer of completed groups awaiting post-group `ORDER BY` (`plan.then`).
     whole: Option<Vec<DataRow>>,
-    /// The groups that pgcat has sorted, the next first.
+    /// Sorted groups ready to be drained to the client after all shards finish.
     sorted: VecDeque<DataRow>,
-    /// How many bytes of groups pgcat may hold to sort them, and holds.
+    /// Maximum allowed byte size for `whole`, and the current estimated byte count held.
     pub(in crate::scatter) memory: usize,
     held: usize,
 }
@@ -67,29 +105,29 @@ impl Merge {
         }
     }
 
-    /// The shard, of `shards`, whose reply has to be read on for the next
-    /// row to be known: it has more rows, and pgcat has none of them.
-    /// `None` once every shard's reply is read.
+    /// Returns the index of the next shard that must be read before the next
+    /// merged row can be determined, or `None` when every shard has finished
+    /// or already has a buffered row.
     pub fn waits(&mut self, shards: usize) -> Option<usize> {
         self.shards.resize_with(shards, Default::default);
         self.shard = self.waited()?;
         Some(self.shard)
     }
 
-    /// The first shard that has more rows, none of which pgcat has.
+    /// Returns the first unfinished shard whose row buffer is empty.
     fn waited(&self) -> Option<usize> {
         let waited = |(rows, ended): &(VecDeque<DataRow>, bool)| rows.is_empty() && !ended;
         self.shards.iter().position(waited)
     }
 
-    /// Whether a shard's reply was read to its end.
+    /// Returns whether the given shard has sent `ReadyForQuery`.
     pub fn ended(&self, shard: usize) -> bool {
         self.shards.get(shard).is_some_and(|(_, ended)| *ended)
     }
 
-    /// Takes in a message of the reply of the shard that `waits` said. A
-    /// RowDescription is left as the client gets it: of the SELECT's own
-    /// columns. `Err` is why the shards' rows don't merge.
+    /// Consumes one wire message from the shard selected by `waits`.
+    /// A `RowDescription` message is rewritten in place to expose only the
+    /// client's columns with their final output types.
     pub fn read(&mut self, message: &mut BytesMut) -> Result<(), String> {
         let keys = &self.plan.keys;
         let shard = self.shards.get_mut(self.shard).ok_or_else(unreadable)?;
@@ -106,8 +144,7 @@ impl Merge {
                     _ => key.sent() == field.type_oid,
                 };
                 let sorted = keys.iter().zip(sorted_by).all(sorted);
-                // Of the types the schema said: a number, but for the
-                // min and max of a time or of text.
+                // Verify that aggregated columns have numeric, time, or text types matching the plan.
                 let plan = &self.plan;
                 let grouped = plan.groups.as_ref().is_none_or(|groups| {
                     let mut combined = groups.iter().zip(own).enumerate();
@@ -131,7 +168,7 @@ impl Merge {
                     .map(|field| (field.type_oid, field.format))
                     .collect();
                 description.fields.truncate(self.shown());
-                // The avg of integers is a numeric, as their sum may not be.
+                // Postgres returns `numeric` for `avg` over integer columns even when `sum` is `bigint`.
                 for at in &self.plan.averages {
                     if let Some(field) = description.fields.get_mut(*at) {
                         let oid = avg_result_oid(field.type_oid);
@@ -143,8 +180,7 @@ impl Merge {
                 *message = BytesMut::from(&description);
             }
             b'D' => {
-                // A row has the columns its description said, and there are
-                // some: those it is sorted by.
+                // Reject rows whose column count does not match the RowDescription.
                 let row = DataRow::try_from(&message[..]).ok();
                 let row = row.filter(|row| row.values.len() == self.columns.len());
                 let row = row.filter(|row| row.values.len() >= keys.len());
@@ -156,8 +192,9 @@ impl Merge {
         Ok(())
     }
 
-    /// The next row for the client, if the shards' replies so far say which
-    /// it is: every shard that has more rows has one read.
+    /// Returns the next merged row for the client if enough shard data has been
+    /// read to determine it, or `Ok(None)` when more shard messages are needed
+    /// or all rows have been emitted.
     pub fn next(&mut self) -> Result<Option<DataRow>, String> {
         let counts = self.columns.len().saturating_sub(
             self.plan.keys.len() + self.plan.times.len() + self.plan.averages.len(),
@@ -175,7 +212,7 @@ impl Merge {
                 return Ok(Some(row));
             }
         }
-        // The groups are whole once no shard has more rows.
+        // Once all shards finish, sort any buffered post-group rows and begin draining them.
         let ended = self.waited().is_none();
         if let Some(mut whole) = self.whole.take_if(|_| ended) {
             self.sort(&mut whole)?;
@@ -189,8 +226,8 @@ impl Merge {
         Ok(None)
     }
 
-    /// The OFFSET and the LIMIT, of a Bind's values and their types.
-    /// Returns the LIMIT, or `None` if either is no integer.
+    /// Resolves parameterized `OFFSET` and `LIMIT` values from a `Bind` message.
+    /// Returns the resolved `LIMIT`, or `None` if either parameter is not a valid integer.
     pub(in crate::scatter) fn bind(&mut self, bind: (&BindParams, &[i32])) -> Option<u64> {
         self.offset = self.plan.offset.rows(Some(bind), 0)?;
         self.limit = self.plan.limit.rows(Some(bind), u64::MAX)?;
@@ -198,11 +235,11 @@ impl Merge {
         Some(self.limit)
     }
 
-    /// Holds a group until all are, in up to `memory` bytes. With a LIMIT,
-    /// only the groups the client may get: once there are twice as many,
-    /// pgcat sorts them and drops the rest.
+    /// Buffers a completed group row for post-group sorting while enforcing `self.memory`.
+    /// When a `LIMIT` applies and the buffer exceeds `2 * (offset + limit)` rows, it sorts
+    /// and truncates to `offset + limit` so memory stays bounded.
     fn hold(&mut self, row: DataRow) -> Result<(), String> {
-        // Each value, and its length.
+        // Account for each column's payload bytes plus its 4-byte wire length prefix.
         let size = |row: &DataRow| {
             let values = row.values.iter().flatten().map(Bytes::len);
             values.sum::<usize>() + 4 * row.values.len()
@@ -224,8 +261,7 @@ impl Merge {
         Ok(())
     }
 
-    /// Sorts whole groups by what pgcat sorts them by. Of groups that
-    /// sort the same, the first stays first.
+    /// Stably sorts completed group rows by `plan.then`.
     fn sort(&self, rows: &mut [DataRow]) -> Result<(), String> {
         let mut failed = None;
         rows.sort_by(|a, b| {
@@ -237,12 +273,12 @@ impl Merge {
         failed.map_or(Ok(()), Err)
     }
 
-    /// How many of the shards' columns the client gets: the SELECT's own.
+    /// Returns the number of client-visible columns (excluding appended hidden columns).
     fn shown(&self) -> usize {
         self.columns.len().saturating_sub(self.plan.keys())
     }
 
-    /// A row as the client gets it, unless the OFFSET skips it.
+    /// Applies `OFFSET` skipping and strips hidden columns before emitting a row to the client.
     fn cut(&mut self, mut row: DataRow) -> Option<DataRow> {
         if self.skip > 0 {
             self.skip -= 1;
@@ -252,7 +288,7 @@ impl Merge {
         Some(row)
     }
 
-    /// Whether a group's row is kept: its HAVING is true.
+    /// Returns whether a completed group row satisfies the `HAVING` clause (if any).
     fn holds(&self, row: &DataRow) -> Result<bool, String> {
         match &self.plan.having {
             Some(having) => Ok(self.is(row, having)? == Some(true)),
@@ -260,8 +296,7 @@ impl Merge {
         }
     }
 
-    /// Whether a condition is true of a group's row: `None` if it is
-    /// neither, as a comparison with a NULL.
+    /// Evaluates a `HAVING` condition in SQL three-valued logic (`None` represents unknown).
     fn is(&self, row: &DataRow, condition: &Condition) -> Result<Option<bool>, String> {
         Ok(match condition {
             Condition::Compare(a, holds, b) => match (self.value(row, *a)?, self.value(row, *b)?) {
@@ -273,7 +308,7 @@ impl Merge {
             },
             Condition::Null(at) => Some(self.value(row, *at)?.is_none()),
             Condition::Not(condition) => self.is(row, condition)?.map(|is| !is),
-            // False if one is, else neither if one is, else true.
+            // In three-valued AND, any false yields false; otherwise any unknown yields unknown.
             Condition::All(conditions) => {
                 let mut all = Some(true);
                 for condition in conditions {
@@ -288,7 +323,7 @@ impl Merge {
         })
     }
 
-    /// The order of two whole groups' rows, by what pgcat sorts them by.
+    /// Compares two completed group rows according to the post-group `ORDER BY` (`plan.then`).
     fn then(&self, a: &DataRow, b: &DataRow) -> Result<Ordering, String> {
         for &(at, descending, nulls_first) in &self.plan.then {
             let order = order_option(
@@ -305,7 +340,7 @@ impl Merge {
         Ok(Ordering::Equal)
     }
 
-    /// A column of a row, once its avg is made, as its type and its text.
+    /// Decodes column `at` of a row to `(type_oid, text)` after `avg` substitution.
     fn value(&self, row: &DataRow, at: usize) -> Result<Option<(i32, String)>, String> {
         let (mut type_oid, format) = self.columns[at];
         if self.plan.averages.contains(&at) {
@@ -319,8 +354,7 @@ impl Merge {
         Ok(Some((type_oid, text.ok_or_else(unreadable)?)))
     }
 
-    /// The avg that a column of a group's row is the sum of, with the
-    /// count of its values in another column: NULL of none.
+    /// Computes an `avg` column by dividing its combined `sum` column by its `count` column.
     fn average(&self, sum: usize, count: usize, row: &DataRow) -> Result<Option<Bytes>, String> {
         let text = |at: usize| {
             let (type_oid, format) = self.columns[at];
@@ -331,7 +365,6 @@ impl Merge {
         let (Some(sum), Some(count)) = (text(sum), text(count)) else {
             return Ok(None);
         };
-        // The avg of integers is a numeric.
         let type_oid = avg_result_oid(type_oid);
         let average = quotient(type_oid, &sum, &count)
             .ok_or_else(|| with_sqlstate(OUT_OF_RANGE, "can't make the avg: out of range"))?;
@@ -339,14 +372,14 @@ impl Merge {
         Ok(Some(average.map_err(|_| unreadable())?.into()))
     }
 
-    /// The next group's row, if the shards' replies so far say which it is.
-    /// For a `count(DISTINCT x)`, of the groups of x that `grouped` makes.
+    /// Returns the next merged row, collapsing inner `(group, x)` rows into outer
+    /// group rows when `count(DISTINCT x)` is present.
     fn merged(&mut self) -> Result<Option<DataRow>, String> {
         if self.plan.distinct_counts.is_empty() {
             return self.grouped();
         }
         let keys = self.plan.keys.len() - 1;
-        // A count of one x is 1, or 0 for NULL: a bigint, in text or binary.
+        // Each shard's per-x count is 1 for a non-NULL x or 0 for NULL/filtered, as int8 text or binary.
         let one = |value: &Option<Bytes>| {
             matches!(value.as_deref(), Some(b"1" | [0, 0, 0, 0, 0, 0, 0, 1]))
         };
@@ -380,7 +413,7 @@ impl Merge {
             .transpose()
     }
 
-    /// A group's row with the counts of its x.
+    /// Writes the accumulated `count(DISTINCT x)` totals into their output columns.
     fn with_counts(&self, mut group: DataRow) -> Result<DataRow, String> {
         for (at, count) in self.plan.distinct_counts.iter().zip(&self.counts) {
             let format = self.columns[*at].1;
@@ -390,12 +423,11 @@ impl Merge {
         Ok(group)
     }
 
-    /// The next of the shards' rows in their one order, or of their groups
-    /// as one row each, if their replies so far say which it is.
+    /// Pops the next row in merged sort order across all shards, combining adjacent
+    /// rows that belong to the same group when `plan.groups` is set.
     fn grouped(&mut self) -> Result<Option<DataRow>, String> {
         while self.waited().is_none() {
-            // The first of the shards' next rows. Of rows that sort the
-            // same, the first shard's is.
+            // Pick the least front row across all shards; ties keep the lower shard index.
             let mut first: Option<(usize, &DataRow)> = None;
             for (shard, (rows, _)) in self.shards.iter().enumerate() {
                 let Some(row) = rows.front() else {
@@ -422,7 +454,7 @@ impl Merge {
                     self.group = Some(combine(&self.plan, &self.columns, group, row, false)?)
                 }
                 (None, Some(row)) => self.group = Some(row),
-                // The group before is whole: no shard has more of it.
+                // The new row starts a new group (or shards are exhausted), so the prior group is complete.
                 (group, row) => {
                     self.group = row;
                     return Ok(group);
@@ -432,15 +464,15 @@ impl Merge {
         Ok(None)
     }
 
-    /// The order of two of the shards' rows, by what they are sorted by.
+    /// Compares two shard rows across all sort keys.
     fn order(&self, a: &DataRow, b: &DataRow) -> Result<Ordering, String> {
         self.order_n(a, b, self.plan.keys.len())
     }
 
-    /// The order of two of the shards' rows by their first `count` sort keys.
+    /// Compares two shard rows across their first `count` sort keys.
     fn order_n(&self, a: &DataRow, b: &DataRow, count: usize) -> Result<Ordering, String> {
         let keys = &self.plan.keys;
-        // Every row read has them (`read`).
+        // `read` guarantees every row has at least `keys.len()` columns.
         let first = self.columns.len() - keys.len();
         for (key, column) in keys[..count].iter().zip(first..) {
             let (col_oid, format) = self.columns[column];
@@ -464,9 +496,9 @@ impl Merge {
     }
 }
 
-/// Two shards' rows of a group as one: each column as `groups` says, and a
-/// time as the one of the least or the greatest bytes. Of rows of two x
-/// (`counting`), pgcat counts a `count(DISTINCT x)` itself.
+/// Folds `row` into `group` according to `plan.groups`, updating time `min`/`max`
+/// columns using their hex-encoded wire bytes. When `counting` is true, `count(DISTINCT x)`
+/// columns are skipped because `Merge::merged` tracks them separately.
 fn combine(
     plan: &Sorted,
     columns: &[(i32, i16)],
@@ -477,7 +509,7 @@ fn combine(
     let groups = plan.groups.as_deref().unwrap_or_default();
     for (at, sent) in &plan.times {
         let (type_oid, format) = (columns[*at].0, columns[*sent].1);
-        // The row's, if the group's is NULL, or comes before it.
+        // Replace the group's value if it is NULL or the incoming value wins the min/max.
         let takes = match (&group.values[*sent], &row.values[*sent]) {
             (_, None) => false,
             (None, Some(_)) => true,
@@ -548,8 +580,9 @@ fn cmp_floats(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or(a.is_nan().cmp(&b.is_nan()))
 }
 
-/// The order of two values in text, of types: as numbers if either is one,
-/// or else byte by byte. `None` if one isn't a number that it has to be.
+/// Compares two text-formatted values for `HAVING` or post-group `ORDER BY`.
+/// Values are compared numerically if either side has a numeric OID, or byte-by-byte
+/// otherwise; returns `None` when a required numeric value cannot be parsed.
 fn values((a_type, a): (i32, String), (b_type, b): (i32, String)) -> Option<Ordering> {
     if !is_number(a_type) && !is_number(b_type) {
         return Some(a.as_bytes().cmp(b.as_bytes()));
@@ -558,7 +591,7 @@ fn values((a_type, a): (i32, String), (b_type, b): (i32, String)) -> Option<Orde
         let (a, b) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
         return Some(cmp_floats(a, b));
     }
-    // Text, as a $1 of no type is, has to be written as the numbers are.
+    // Untyped text parameters (such as `$1`) must match decimal syntax when compared with numbers.
     let decimal = |type_oid, number: &str| {
         let digits = number.strip_prefix('-').unwrap_or(number);
         let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
@@ -573,12 +606,11 @@ fn unreadable() -> String {
     with_sqlstate(PROTOCOL_VIOLATION, "a shard's reply is unreadable")
 }
 
-/// The order of two values that shards sort by, of a column of a type, in
-/// a format (0 text, 1 binary), as Postgres sorts them. `None` if they
-/// aren't of it.
+/// Compares two raw wire values of a shard sort key in Postgres value order.
+/// `format` is `0` for text or `1` for binary; returns `None` if decoding fails.
 fn order(type_oid: i32, format: i16, a: &[u8], b: &[u8]) -> Option<Ordering> {
     let text = |value: &[u8]| String::from_utf8(convert(type_oid, value, format, 0).ok()?).ok();
-    // The bytes that a shard sent the hex of (`send`), as one number.
+    // Parse the hex-encoded binary payload produced by `pg_catalog.*send`.
     let bytes = |hex: &[u8]| u64::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok();
 
     Some(match type_oid {
@@ -588,27 +620,24 @@ fn order(type_oid: i32, format: i16, a: &[u8], b: &[u8]) -> Option<Ordering> {
             cmp_floats(float(a)?, float(b)?)
         }
         FLOAT8_OID => cmp_floats(f64::from_bits(bytes(a)?), f64::from_bits(bytes(b)?)),
-        // Its days, or its microseconds, since 2000: before it, negative.
+        // Dates are signed days since 2000-01-01; timestamps are signed microseconds since 2000-01-01.
         DATE_OID => (bytes(a)? as i32).cmp(&(bytes(b)? as i32)),
         TIMESTAMP_OID | TIMESTAMPTZ_OID => (bytes(a)? as i64).cmp(&(bytes(b)? as i64)),
-        // Text, which the shards sort byte by byte, and what is written
-        // in the order of its values: a uuid, a boolean.
+        // Text (sorted under `COLLATE "C"`), `uuid`, and `bool` sort directly in byte order.
         _ => a.cmp(b),
     })
 }
 
-/// The order of two integers or numerics in text, however many digits they
-/// have.
+/// Compares two arbitrary-precision integers or `numeric` values in Postgres text form.
 fn decimals(a: &str, b: &str) -> Ordering {
-    // Where a number that isn't one stands among those that are.
+    // Order non-finite numeric values around finite numbers: -Infinity < finite < Infinity < NaN.
     let rank = |number: &str| match number {
         "-Infinity" => -1,
         "Infinity" => 1,
         "NaN" => 2,
         _ => 0,
     };
-    // How far a number is from zero: the more digits its whole part has
-    // the further, then the greater they are, then those of its fraction.
+    // Compare magnitude by integer digit count, then integer digits, then trimmed fractional digits.
     fn size(number: &str) -> (usize, &str, &str) {
         let digits = number.trim_start_matches('-');
         let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));

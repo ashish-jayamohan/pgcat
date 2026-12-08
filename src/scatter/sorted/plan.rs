@@ -1,3 +1,9 @@
+//! Plans shard queries for sorted, grouped, and deduplicated `SELECT` statements.
+//!
+//! `plan` handles queries whose rows or partial groups must be merged and combined
+//! across shards. `plan_whole` handles queries grouped or deduplicated on the sharding
+//! key where each shard already computes complete groups and pgcat only merges their order.
+
 use super::super::gather::is_number;
 use super::super::{aggregate, aggregated, calls, counts, plain, rows, Aggregate};
 use super::expr::{
@@ -13,20 +19,15 @@ use crate::query_router::node;
 use crate::schema::Schema;
 use crate::sql::{self, ast, Statement};
 
-/// How every shard sorts the rows of a SELECT whose FROM is each shard's
-/// share of it (`joins::colocated`), for pgcat to merge them. `None` if
-/// their rows don't merge.
+/// Builds a [`Sorted`] plan for a `SELECT` whose `FROM` tables are colocated per shard,
+/// or returns `None` if pgcat cannot merge the query's rows directly.
 ///
-/// They do when the SELECT sorts by columns of its tables, of types pgcat
-/// knows the order of, and does nothing else but filter rows, skip an
-/// OFFSET and stop at a LIMIT. It may also GROUP BY such columns, if each
-/// column of its own is one of them, or a count, a sum, a min, a max or an
-/// avg. Without a GROUP BY, such aggregates are of one group: all the rows.
+/// Supported queries sort by mergeable columns or expressions, optionally with `WHERE`,
+/// `LIMIT`, `OFFSET`, `DISTINCT`, `DISTINCT ON`, `GROUP BY`, `HAVING`, and standard
+/// aggregates (`count`, `sum`, `min`, `max`, `avg`, and single-column `count(DISTINCT x)`).
 pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
-    // A HAVING is for pgcat to apply to whole groups, a plain DISTINCT is each
-    // shard grouping on all output columns for pgcat to deduplicate, and
-    // DISTINCT ON deduplicates per shard then keeps the winning row per key.
-    // WITH TIES is more rows than the LIMIT.
+    // Strip `HAVING` and `DISTINCT`/`DISTINCT ON` before calling `plain`, because this
+    // planner handles them directly; reject `WITH TIES` since its row count is unbounded.
     let having = node(&select.having_clause);
     let distinct = select.distinct_clause.len() == 1 && select.distinct_clause[0].node.is_none();
     let distinct_on_exprs: Option<Vec<&Statement>> = (!select.distinct_clause.is_empty()
@@ -81,14 +82,12 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
     let grouped = select.group_clause.iter();
     let grouped = grouped.map(|item| named(item.node.as_ref()?, targets, &column, false));
     let grouped = grouped.collect::<Option<Vec<_>>>()?;
-    // What pgcat sorts the groups by once they are whole, and the
-    // conditions of a HAVING: values that the shards' rows end with, after
-    // the SELECT's own columns.
+    // Hidden expressions appended right after the client's target list for post-group
+    // `ORDER BY` (`then`) and `HAVING` evaluation.
     let mut extras: Vec<&Statement> = vec![];
     let mut then = vec![];
     let mut condition = None;
     let mut distinct_on = 0;
-    // A call may be an aggregate, of all the rows.
     let (mut sorted, groups) = if distinct {
         if !grouped.is_empty() || having.is_some() || targets.is_empty() {
             return None;
@@ -174,9 +173,9 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         }
         (sorted, None)
     } else {
-        // Groups come in the order of all their columns: the shards' rows
-        // of a group follow each other. An injective `::text` cast of a
-        // grouped column keeps groups adjacent and distinct too.
+        // Order groups by all grouping columns so matching groups arrive adjacent
+        // across shards. An injective `::text` cast of a grouped column preserves
+        // group adjacency and distinctness.
         let same_group_key = |by: &Column, g: &Column| {
             by == g
                 || (by.cast == Some("text")
@@ -238,7 +237,8 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         }
         None => None,
     };
-    // A count(DISTINCT x): the shards group by x too.
+    // For `count(DISTINCT x)`, append `x` to each shard's `GROUP BY` and `ORDER BY`
+    // so pgcat receives one row per `(group, x)` and counts each distinct `x` once.
     let distinct_counts: Vec<usize> = (0..all.len())
         .filter(|at| {
             target(&all[*at])
@@ -250,13 +250,12 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
     if let Some(first) = distinct_counts.first() {
         let of = |at: &usize| column(counted(target(&all[*at])?.1)?);
         let x = of(first)?;
-        // Without a GROUP BY (and so a DISTINCT), the shards would send
-        // every x, which DataFusion counts sooner.
+        // Without a `GROUP BY`, shards would have to send every distinct `x`; leave that to DataFusion.
         if grouped.is_empty() || !distinct_counts.iter().all(|at| of(at) == Some(x)) {
             return None;
         }
         let (sql, type_oid) = col_key(x);
-        // Text by its bytes, as it is sorted, so that one sort is both.
+        // Collate text byte-by-byte so the grouping order matches pgcat's merge order.
         let by = if is_text_oid(type_oid) {
             format!("({sql}) COLLATE \"C\"")
         } else {
@@ -265,7 +264,7 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         sorted.push((sql, type_oid, false, false));
         counted_by = Some(by);
     }
-    // pgcat sorts by, and compares, aggregates of numbers and group keys.
+    // Returns whether an extra expression is a numeric aggregate or a group key matching `by`.
     let of = |at: usize, by: fn(i32) -> bool| {
         let value = extras[at - targets.len()];
         let key = column(value).is_some_and(|key| grouped.contains(&key) && by(key.type_oid));
@@ -282,7 +281,7 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         };
         key || number && groups.as_ref().is_some_and(|groups| groups[at].is_some())
     };
-    // A constant or a parameter, or one cast to a number.
+    // Returns whether an extra expression is a constant, parameter, or numeric cast of one.
     let given = |at: usize| {
         let value = match extras[at - targets.len()] {
             Statement::TypeCast(cast) => cast
@@ -300,7 +299,7 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
     if let Some(condition) = &condition {
         condition.values(&mut compared, &mut nulls);
     }
-    // Any aggregate or group key may be NULL.
+    // `IS [NOT] NULL` is allowed on any group key or combined aggregate.
     let nulls = nulls.iter().all(|at| {
         let value = extras[at - targets.len()];
         let key = column(value).is_some_and(|key| grouped.contains(&key));
@@ -316,7 +315,8 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
     let averages: Vec<usize> = (0..all.len())
         .filter(|at| average(&all[*at]).is_some())
         .collect();
-    // What the min and max are of, but for DISTINCT, which has none.
+    // Collect the input type OID for `min`/`max` targets so time and text aggregates
+    // can be rewritten to send byte-orderable values.
     let picked: Vec<_> = match &groups {
         Some(_) if !distinct => all.iter().map(|target| picked(target, &column)).collect(),
         _ => vec![],
@@ -330,16 +330,14 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         .collect();
     let groups = groups.map(|mut groups| {
         groups.extend(averages.iter().map(|_| Some(Aggregate::Count)));
-        // A time is the one of its group's least or greatest bytes.
+        // Hidden hex-byte columns for time `min`/`max` are updated by `combine`, not folded directly.
         groups.extend(times.iter().map(|_| None));
         groups
     });
-    // Until every group is whole, pgcat can't say which ones the client
-    // gets: each shard sends all of them.
+    // When post-group sorting or `HAVING` is present, shards must send all groups without a `LIMIT`.
     let whole = !then.is_empty() || condition.is_some();
 
-    // The end of what each shard runs: its rows' last columns, their order,
-    // and as many of them as the client may get of one shard.
+    // Build the hidden target columns, `ORDER BY`, and `LIMIT`/`OFFSET` clauses for each shard.
     let (mut keys, mut shown, mut order, mut distinct_on_by) = (vec![], vec![], vec![], vec![]);
     for (at, send) in &times {
         let value = expr_to_sql(target(&all[*at])?.1)?;
@@ -348,7 +346,7 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         ));
     }
     for (idx, (name, type_oid, descending, nulls_first)) in sorted.into_iter().enumerate() {
-        // A group of the shards has to be shown as it is grouped.
+        // Grouped text keys must match the `COLLATE "C"` grouping expression in the target list.
         let by_group = distinct || counted_by.is_some();
         let (by, value) = sort_key_sql(name, type_oid, by_group)?;
         if idx < distinct_on {
@@ -433,11 +431,12 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
     })
 }
 
-/// The LIMIT and OFFSET each shard runs: as many rows as the client may get
-/// of one shard, but all until the groups are `whole`, and none skipped.
-/// For a parameter or a negative number, the shards fail as Postgres does:
-/// `LIMIT CASE WHEN $1 >= 0 THEN $1 + $2 ELSE $1 END OFFSET CASE WHEN $2 >=
-/// 0 THEN 0 ELSE $2 END`, without going past the largest bigint.
+/// Builds the shard `LIMIT` and `OFFSET` SQL suffix.
+///
+/// Each shard receives `LIMIT (limit + offset)` with no `OFFSET` (or no `LIMIT` when
+/// `whole` is true because all groups must be materialized first). For parameterized or
+/// negative bounds, the generated `CASE` expressions preserve Postgres's negative
+/// `LIMIT`/`OFFSET` errors without overflowing `bigint`.
 fn ends(select: &ast::SelectStmt, whole: bool) -> Option<String> {
     use ast::a_const::Val;
 
@@ -451,7 +450,7 @@ fn ends(select: &ast::SelectStmt, whole: bool) -> Option<String> {
             String::new()
         });
     }
-    // Its SQL: `None` without one, or for NULL.
+    // Render a parameter or integer constant as SQL, returning `None` for omitted or `NULL` bounds.
     let said = |count: &Option<Box<ast::Node>>| match count.as_ref()?.node.as_ref()? {
         Statement::ParamRef(param) => Some(format!("${}::int8", param.number)),
         Statement::AConst(ast::AConst {
@@ -494,13 +493,13 @@ fn parse_sort_by(item: &ast::Node) -> Option<(&Statement, bool, bool)> {
     let descending = match by.sortby_dir() {
         SortbyDefault | SortbyAsc => false,
         SortbyDesc => true,
-        // USING an operator
+        // Reject custom `ORDER BY ... USING <op>` clauses.
         _ => return None,
     };
     let nulls_first = match by.sortby_nulls() {
         SortbyNullsFirst => true,
         SortbyNullsLast => false,
-        // NULLs are the greatest.
+        // Postgres defaults to `NULLS LAST` for `ASC` and `NULLS FIRST` for `DESC`.
         SortbyNullsDefault => descending,
         _ => return None,
     };
@@ -516,7 +515,7 @@ fn sort_key_sql(expr_sql: String, type_oid: i32, collate_value: bool) -> Option<
     if type_oid == DYNAMIC_OID || is_direct_key_oid(type_oid) {
         return Some((expr_sql.clone(), expr_sql));
     }
-    // Byte by byte, as pgcat compares, not as the database's collation has it.
+    // Sort text byte-by-byte (`COLLATE "C"`) so shard order matches pgcat's merge order.
     if is_text_oid(type_oid) {
         let collated = format!("({expr_sql}) COLLATE \"C\"");
         let value = if collate_value {
@@ -535,10 +534,8 @@ fn order_by_sql(by: &str, descending: bool, nulls_first: bool) -> String {
     format!("{by} {direction} NULLS {nulls}")
 }
 
-/// How every shard sorts the rows of a whole-pushed SELECT (grouped or
-/// distinct on the sharding key), for pgcat to merge without combining groups.
-/// Each shard computes its complete groups/distinct rows and sorts them by
-/// their ORDER BY expressions (columns, aggregates, or arithmetic).
+/// Builds a [`Sorted`] plan for a whole-pushed `SELECT` (grouped or distinct on the
+/// sharding key), where each shard computes complete groups and pgcat only merges their order.
 pub fn plan_whole(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
     if select.limit_option() == ast::LimitOption::WithTies || select.sort_clause.is_empty() {
         return None;
@@ -602,29 +599,27 @@ pub fn plan_whole(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
     })
 }
 
-/// How a column of a GROUP BY's rows is one value for a group whose rows
-/// several shards have: an aggregate of theirs, or `Some(None)` if they
-/// all have the same. `None` if it isn't one value pgcat can make. An avg
-/// is of the shards' sums.
+/// Determines how a `GROUP BY` output target combines across shards.
+/// Returns `Some(Some(agg))` for a mergeable aggregate (treating `avg` as `sum` here),
+/// `Some(None)` for a non-aggregate expression identical across shards, or `None` if unsupported.
 fn combined<'a>(
     target: &'a ast::Node,
     column: &impl Fn(&'a Statement) -> Option<Column<'a>>,
 ) -> Option<Option<Aggregate>> {
     let (_, value) = expr::target(target)?;
-    // Of a group of one x: 1, or 0 for NULL.
+    // Each `(group, x)` shard row reports 1 for a non-NULL `x` or 0 for NULL/filtered; combine with `Max`.
     if counted(value).is_some() {
         return Some(Some(Aggregate::Max));
     }
     let averaged = average(target).is_some();
     let Some(aggregate) = aggregate(target).or(averaged.then_some(Aggregate::Sum)) else {
-        // What calls nothing is made of the group's columns.
+        // Expressions without function calls or stars depend only on the group key columns.
         let same = !calls(std::slice::from_ref(target)) && !stars(value);
         return same.then_some(None);
     };
     let Statement::FuncCall(call) = value else {
         return None;
     };
-    // The sum, the min and the max that pgcat can make are of numbers.
     let type_of = |value: &'a ast::Node| Some(column(value.node.as_ref()?)?.type_oid);
     match (aggregate, call.args.as_slice()) {
         (Aggregate::Count, _) => Some(Some(aggregate)),
@@ -634,8 +629,8 @@ fn combined<'a>(
     }
 }
 
-/// What a `count(DISTINCT x)` counts, if it is one, of a column: x. It
-/// may have a FILTER.
+/// Extracts the column argument of a single-column `count(DISTINCT x)` call
+/// (with an optional `FILTER` clause), or returns `None` otherwise.
 fn counted(value: &Statement) -> Option<&Statement> {
     let Statement::FuncCall(call) = value else {
         return None;
@@ -652,7 +647,7 @@ fn counted(value: &Statement) -> Option<&Statement> {
     (call.agg_distinct && aggregated(&plain) == Some("count") && column).then_some(x)
 }
 
-/// The type of the column that a target that is a min or a max is of.
+/// Returns the input column's type OID if `target` is a single-argument `min` or `max` call.
 fn picked<'a>(
     target: &'a ast::Node,
     column: &impl Fn(&'a Statement) -> Option<Column<'a>>,
@@ -667,8 +662,8 @@ fn picked<'a>(
     Some(column(value.node.as_ref()?)?.type_oid)
 }
 
-/// A min or a max of text by its bytes, as pgcat merges it, not by the
-/// column's collation: `min((w) COLLATE "C")`.
+/// Rewrites a text `min(x)` or `max(x)` target to `min((x) COLLATE "C")` so each shard
+/// picks the extreme value in the same byte order that pgcat uses when merging.
 fn collated(target: &ast::Node) -> Option<ast::Node> {
     let mut target = target.clone();
     let Statement::ResTarget(res) = target.node.as_mut()? else {
@@ -691,7 +686,7 @@ fn collated(target: &ast::Node) -> Option<ast::Node> {
     Some(target)
 }
 
-/// The type of the column that a target that is an avg is of.
+/// Returns the input column's type OID if `target` is a single-argument `avg` call.
 fn averaged<'a>(
     target: &'a ast::Node,
     column: &impl Fn(&'a Statement) -> Option<Column<'a>>,
@@ -702,12 +697,12 @@ fn averaged<'a>(
     Some(column(value.node.as_ref()?)?.type_oid)
 }
 
-/// The function that says the bytes of a time (`Sorted::times`).
+/// Returns the `pg_catalog` binary-send function for date/time types (`date`, `timestamp`, `timestamptz`).
 fn time(type_oid: i32) -> Option<&'static str> {
     send(type_oid).filter(|_| matches!(type_oid, DATE_OID | TIMESTAMP_OID | TIMESTAMPTZ_OID))
 }
 
-/// The call of a target that is an `avg` of the rows one at a time.
+/// Returns the `FuncCall` if `target` is a plain `avg` aggregate call.
 fn average(target: &ast::Node) -> Option<&ast::FuncCall> {
     let (_, Statement::FuncCall(call)) = expr::target(target)? else {
         return None;
@@ -715,11 +710,10 @@ fn average(target: &ast::Node) -> Option<&ast::FuncCall> {
     (aggregated(call)? == "avg").then_some(call)
 }
 
-/// What a shard runs for a target that is an `avg`: the sum, under the
-/// name the client gets, and the count, of the values it averages.
+/// Rewrites an `avg(x)` target into `(sum(x) AS <name>, count(x))` for shard execution.
+/// When `real` is true (`float4`), `x` is cast to `float8` to match Postgres's `avg(float4)` precision.
 fn sum_and_count(target: &ast::Node, real: bool) -> Option<(ast::Node, ast::Node)> {
     let call = average(target)?;
-    // Postgres adds reals up as float8s for their avg.
     let mut sum = call.clone();
     if real {
         sum.args = vec![float8(sum.args.pop()?)];
@@ -749,7 +743,7 @@ fn sum_and_count(target: &ast::Node, real: bool) -> Option<(ast::Node, ast::Node
     Some((column("sum", name, &sum), column("count", "", call)))
 }
 
-/// `(value)::float8`.
+/// Wraps an AST expression node in a `::float8` type cast.
 fn float8(value: ast::Node) -> ast::Node {
     let part = |name: &str| ast::Node {
         node: Some(Statement::String(ast::String { sval: name.into() })),

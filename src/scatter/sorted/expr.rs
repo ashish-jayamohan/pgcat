@@ -1,3 +1,8 @@
+//! Resolves table columns, output aliases, collations, and expression types for sorted scatter planning.
+//!
+//! Functions in this module map `ORDER BY`, `GROUP BY`, and `DISTINCT` AST expressions to
+//! schema-verified column references or inferred Postgres type OIDs and render them back to SQL.
+
 use super::super::gather::is_number;
 use super::{is_text_oid, DATE_OID, DYNAMIC_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID};
 use crate::codec::{
@@ -8,19 +13,19 @@ use crate::query_router::node;
 use crate::schema::Schema;
 use crate::sql::{self, ast, Statement};
 
-/// A column of a table of a FROM, optionally cast to a type pgcat can merge.
+/// A resolved column from a `FROM` table, optionally wrapped in a mergeable type cast.
 #[derive(PartialEq, Clone, Copy)]
 pub(super) struct Column<'a> {
-    /// The table, by the name the statement calls it.
+    /// Table name or alias as referenced in the query.
     pub(super) table: &'a str,
     pub(super) name: &'a str,
     pub(super) type_oid: i32,
     pub(super) cast: Option<&'static str>,
 }
 
-/// The value an item of an ORDER BY sorts by: a column of the SELECT's
-/// own, by its number or its name, or else the item. `None` if the name
-/// is of columns with different values, or a `*` may hide the column.
+/// Resolves an `ORDER BY` item against the `SELECT` target list by ordinal position or
+/// output column name, or returns the item unchanged if it does not refer to a target.
+/// Returns `None` if the name is ambiguous or may be shadowed by a `*` target.
 pub(super) fn output<'a>(item: &'a Statement, targets: &'a [ast::Node]) -> Option<&'a Statement> {
     use ast::a_const::Val;
 
@@ -188,9 +193,9 @@ fn safe_predicate(
     }
 }
 
-/// The Postgres type OID of an ORDER BY or DISTINCT expression.
-/// Returns `0` for integer/numeric expressions whose exact width is read from
-/// the shards' RowDescription, and `NULL_OID` (-1) for a bare NULL literal.
+/// Infers the Postgres type OID of an `ORDER BY` or `DISTINCT` expression.
+/// Returns `DYNAMIC_OID` (`0`) for integer or numeric expressions whose exact type is read
+/// from the shards' `RowDescription`, and `NULL_OID` (`-1`) for a bare `NULL` literal.
 pub(super) fn expr_type(
     expr: &Statement,
     tables: &[&ast::RangeVar],
@@ -373,8 +378,8 @@ pub(super) fn expr_type(
     }
 }
 
-/// The OID and canonical SQL name of a Postgres type in a `::type` cast,
-/// if pgcat knows its order.
+/// Returns the Postgres OID and canonical SQL name for a type cast (`::type`)
+/// that pgcat knows how to order.
 fn cast_type(type_name: &ast::TypeName) -> Option<(i32, &'static str)> {
     if !type_name.array_bounds.is_empty() || !type_name.typmods.is_empty() {
         return None;
@@ -428,21 +433,20 @@ pub(super) fn expr_to_sql(expr: &Statement) -> Option<String> {
     Some(rendered.strip_prefix("SELECT ")?.to_owned())
 }
 
-/// Whether pgcat puts values of a type in order as Postgres does, once the
-/// groups are whole: numbers, and what it orders byte by byte.
+/// Returns whether pgcat can compare values of `type_oid` in Postgres order once groups
+/// are complete: numeric types plus types whose text representation sorts byte-by-byte.
 pub(super) fn sorts_by_value(type_oid: i32) -> bool {
     is_number(type_oid) || is_text_oid(type_oid) || matches!(type_oid, BOOL_OID | UUID_OID)
 }
 
-/// A name as an identifier that means it, whatever is in it.
+/// Quotes a SQL identifier, doubling any embedded double quotes.
 pub(super) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// The tables of a FROM, through its joins. `None` if it has anything
-/// whose columns the schema doesn't say: a subquery, a table the database
-/// didn't have when it was read, or one whose alias renames its columns,
-/// as `orders o (a, b)` does.
+/// Collects all base tables referenced by a `FROM` clause, recursing through joins.
+/// Returns `None` if the clause contains a subquery, an unknown table, or a column-renaming
+/// alias such as `orders o (a, b)`.
 pub(super) fn tables_of<'a>(
     from: &'a [ast::Node],
     schema: &Schema,
@@ -462,7 +466,7 @@ pub(super) fn tables_of<'a>(
                 }
                 tables.push(table);
             }
-            // `(a JOIN b) AS j` hides the names of its tables.
+            // A join alias such as `(a JOIN b) AS j` hides the inner table names.
             Statement::JoinExpr(join) if join.alias.is_none() => {
                 tables_of(std::slice::from_ref(join.larg.as_deref()?), schema, tables)?;
                 tables_of(std::slice::from_ref(join.rarg.as_deref()?), schema, tables)?;
@@ -473,7 +477,7 @@ pub(super) fn tables_of<'a>(
     Some(())
 }
 
-/// What a statement calls a table it reads.
+/// Returns the alias of a `FROM` table, or its relation name if unaliased.
 fn called(table: &ast::RangeVar) -> &str {
     match &table.alias {
         Some(alias) => &alias.aliasname,
@@ -481,9 +485,8 @@ fn called(table: &ast::RangeVar) -> &str {
     }
 }
 
-/// The column of one of the `tables` that a value is, optionally cast to a
-/// type pgcat can merge and/or with `COLLATE "C"` / `"POSIX"`, if the schema
-/// says its type.
+/// Resolves a column reference (with an optional mergeable cast and/or `COLLATE "C"`/`"POSIX"`)
+/// against `tables` and `schema`.
 pub(super) fn column<'a>(
     value: &'a Statement,
     tables: &[&'a ast::RangeVar],
@@ -510,7 +513,7 @@ pub(super) fn column<'a>(
     };
     let names = column.fields.iter().map(|field| match &field.node {
         Some(Statement::String(name)) => Some(name.sval.as_str()),
-        // A star
+        // Reject wildcard (`*`) segments.
         _ => None,
     });
     let names = names.collect::<Option<Vec<_>>>()?;
@@ -544,7 +547,7 @@ pub(super) fn column<'a>(
     })
 }
 
-/// Whether a COLLATE names `"C"` or `"POSIX"`, pgcat's byte-by-byte order.
+/// Returns whether a `COLLATE` clause specifies `"C"` or `"POSIX"`, which match byte order.
 fn is_c_collation(names: &[ast::Node]) -> bool {
     let parts: Option<Vec<&str>> = names
         .iter()
@@ -559,7 +562,7 @@ fn is_c_collation(names: &[ast::Node]) -> bool {
     )
 }
 
-/// The value of a column of a SELECT, and its alias: empty without one.
+/// Returns `(alias, expr)` for a `ResTarget` node, using an empty string when unaliased.
 pub(super) fn target(target: &ast::Node) -> Option<(&str, &Statement)> {
     let Statement::ResTarget(target) = target.node.as_ref()? else {
         return None;
@@ -567,8 +570,7 @@ pub(super) fn target(target: &ast::Node) -> Option<(&str, &Statement)> {
     Some((&target.name, node(&target.val)?))
 }
 
-/// The last of the names a column or a function is called by. A star is
-/// called nothing.
+/// Returns the final identifier segment of a qualified name, or `""` for a star or non-string node.
 pub(super) fn last(names: &[ast::Node]) -> &str {
     match names.last().and_then(|name| name.node.as_ref()) {
         Some(Statement::String(name)) => &name.sval,
@@ -576,10 +578,9 @@ pub(super) fn last(names: &[ast::Node]) -> &str {
     }
 }
 
-/// The column of a table that an item of an ORDER BY or a GROUP BY names:
-/// by its name, or as a column of the SELECT's own, one of its `targets`,
-/// by that one's number or name. To a name, a column of the SELECT's own
-/// comes before a table's if it's `own_first`, as it does in an ORDER BY.
+/// Resolves an `ORDER BY` or `GROUP BY` item to a table column, checking output target
+/// ordinals and aliases. When `own_first` is true (`ORDER BY`), output aliases take
+/// precedence over input table columns; when false (`GROUP BY`), input columns win first.
 pub(super) fn named<'a>(
     item: &'a Statement,
     targets: &'a [ast::Node],
@@ -594,7 +595,7 @@ pub(super) fn named<'a>(
             ..
         }) => {
             let index = usize::try_from(number.ival).ok()?.checked_sub(1)?;
-            // A star before it is more columns than one.
+            // Reject ordinals that follow a `*` because a star expands to an unknown column count.
             let starred = |target| self::target(target).is_none_or(|(_, value)| stars(value));
             if targets.get(..=index)?.iter().any(starred) {
                 return None;
@@ -602,9 +603,8 @@ pub(super) fn named<'a>(
             column(self::target(&targets[index])?.1)
         }
         Statement::ColumnRef(by) if by.fields.len() == 1 => {
-            // In GROUP BY (`!own_first`), an input table column takes precedence
-            // over an output alias; only fall back to output targets if no table
-            // has that column.
+            // In `GROUP BY` (`!own_first`), an input table column takes precedence over an
+            // output alias; only fall back to output targets if no table has that column.
             if !own_first {
                 if let Some(col) = column(item) {
                     return Some(col);
@@ -614,7 +614,7 @@ pub(super) fn named<'a>(
             let (mut own, mut starred) = (None, false);
             for target in targets {
                 let (alias, value) = self::target(target)?;
-                // What Postgres calls a column without an alias.
+                // Determine Postgres's implicit column name when no explicit alias is given.
                 let called = match alias {
                     "" => last_of(value)?,
                     alias => alias,
@@ -629,7 +629,7 @@ pub(super) fn named<'a>(
                 }
             }
             match own {
-                // One of the star's columns may have the name too.
+                // A `*` target could also expand to a column with the same name.
                 Some(_) if starred => None,
                 own => own.or_else(|| own_first.then(|| column(item)).flatten()),
             }
@@ -638,14 +638,13 @@ pub(super) fn named<'a>(
     }
 }
 
-/// Whether a column of a SELECT is a star: all the columns of a table.
+/// Returns whether a target expression is a wildcard (`*` or `table.*`).
 pub(super) fn stars(value: &Statement) -> bool {
     matches!(value, Statement::ColumnRef(column) if last(&column.fields).is_empty())
 }
 
-/// What Postgres calls a column of a SELECT that has this value and no
-/// alias, as far as pgcat knows. A star, which is columns under their
-/// tables' names for them, is called nothing.
+/// Returns Postgres's implicit output column name for an unaliased target expression,
+/// or `""` for wildcards and `None` for expressions whose implicit name is not tracked here.
 pub(super) fn last_of(value: &Statement) -> Option<&str> {
     match value {
         Statement::ColumnRef(column) => Some(last(&column.fields)),

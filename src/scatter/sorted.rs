@@ -1,11 +1,8 @@
-//! A SELECT whose rows every shard sorts, or groups, for pgcat to merge.
-//! The shards' replies are read together, and of each shard's rows pgcat
-//! holds no more than it has read and not yet sent.
+//! Plans and merges sorted, grouped, or deduplicated `SELECT` statements across shards.
 //!
-//! `plan` says what each shard runs: the client's SELECT, with the columns
-//! it sorts by once more at the end of every row, as values pgcat knows the
-//! order of. A `Merge` puts the shards' rows in one order by them, and
-//! makes one row of the rows of a group.
+//! Each shard runs a rewritten `SELECT` that appends sort-key columns at the end of every row
+//! in a representation whose order pgcat can compare directly. A [`Merge`] reads the shards'
+//! replies together, merges their rows in order, and combines partial groups when needed.
 
 mod expr;
 mod merge;
@@ -25,8 +22,8 @@ use crate::query_router::node;
 use crate::sql::{ast, Statement};
 use expr::last;
 
-/// Sentinel for an expression whose concrete numeric OID comes from the
-/// shards' RowDescription.
+/// Sentinel OID for an expression whose concrete numeric type is learned from
+/// the shards' `RowDescription`.
 const DYNAMIC_OID: i32 = 0;
 const DATE_OID: i32 = 1082;
 const TIMESTAMP_OID: i32 = 1114;
@@ -55,77 +52,71 @@ fn avg_result_oid(type_oid: i32) -> i32 {
     }
 }
 
-/// How the shards sort the rows of a SELECT, and pgcat merges them.
+/// Execution plan for a `SELECT` whose rows are sorted on each shard and merged by pgcat.
 #[derive(Debug, PartialEq, Clone)]
 pub struct Sorted {
-    /// What each shard runs: the SELECT, sorted by the `keys`, which are
-    /// the last columns of its rows, after the SELECT's own.
+    /// Rewritten `SELECT` executed on every shard, with hidden merge columns appended
+    /// after the client's own target list.
     pub statement: Statement,
-    /// What the shards' rows are sorted by, the first first.
+    /// Sort keys appended at the very end of each shard row, in priority order.
     keys: Vec<Key>,
-    /// For a GROUP BY, how the shards' rows of a group, which have the same
-    /// keys, become one row: each column of the SELECT as an aggregate of
-    /// the shards' values, or as it is, being the same in all of them.
+    /// Per-column combine rules for `GROUP BY`, `DISTINCT`, or `DISTINCT ON`.
+    /// Each entry is `Some(agg)` to fold values across shards or `None` when the
+    /// column is identical across shards (or kept from the winning row).
     groups: Option<Vec<Option<Aggregate>>>,
-    /// How many of the first rows the client doesn't get: the OFFSET.
+    /// Number of initial merged rows skipped before sending results to the client (`OFFSET`).
     offset: Count,
-    /// The most rows it gets after those: `u64::MAX` without a LIMIT.
+    /// Maximum number of merged rows sent to the client (`u64::MAX` when no `LIMIT` is present).
     pub limit: Count,
-    /// The columns of the SELECT that are an `avg`: the shards' sums, each
-    /// divided by a count of the shards' rows, which come after the
-    /// SELECT's own columns and the `extras`, in this order.
+    /// Output column indexes that compute `avg`: each shard sends `sum` in that column
+    /// and `count` in a hidden column placed after `extras`, in the same order.
     averages: Vec<usize>,
-    /// How many columns the shards' rows have after the SELECT's own for
-    /// pgcat to sort whole groups by, or to apply a HAVING to.
+    /// Number of hidden columns appended right after the client's target list to evaluate
+    /// post-group `ORDER BY` (`then`) or `HAVING` conditions.
     extras: usize,
-    /// The columns of the SELECT that are a min or a max of a time, each
-    /// with the one of the hex of its bytes, which come after the counts of
-    /// the `averages`.
+    /// Output column indexes for `min`/`max` over date/time types, paired with the column
+    /// index holding the hex-encoded binary representation appended after `averages` counts.
     times: Vec<(usize, usize)>,
-    /// The columns of the SELECT that are a min or a max of text, which
-    /// pgcat picks byte by byte.
+    /// Output column indexes for `min`/`max` over text types, compared byte-by-byte.
     texts: Vec<usize>,
-    /// What pgcat sorts the whole groups by, the first first: a column of
-    /// the shards' rows, whether descending, and whether NULLs come first.
+    /// Post-group sort keys evaluated by pgcat after all groups are combined:
+    /// `(column_index, descending, nulls_first)`.
     then: Vec<(usize, bool, bool)>,
-    /// What the HAVING says of the columns of the shards' rows.
+    /// `HAVING` predicate evaluated by pgcat on each combined group row.
     having: Option<Condition>,
-    /// For `DISTINCT ON (e1, ..., ek)`, the number of leading `keys` that
-    /// define group equality; 0 otherwise (all `keys` define group equality).
+    /// For `DISTINCT ON (e1, ..., ek)`, the number of leading `keys` that define group
+    /// equality; `0` otherwise so all `keys` define group equality.
     distinct_on: usize,
-    /// The columns that are a `count(DISTINCT x)`, of one x. Each shard's
-    /// groups are also of x, the last key: pgcat makes their rows one
-    /// group's, counting each x once.
+    /// Output column indexes that compute `count(DISTINCT x)` over a single column `x`.
+    /// Shards also group by `x` as the final sort key so pgcat counts each distinct `x` once.
     distinct_counts: Vec<usize>,
 }
 
 impl Sorted {
-    /// How many columns the shards' rows have after the SELECT's own.
+    /// Returns the total number of hidden columns appended after the client's target list.
     pub fn keys(&self) -> usize {
         self.extras + self.averages.len() + self.times.len() + self.keys.len()
     }
 
-    /// Whether pgcat combines groups or deduplicates rows across shards.
+    /// Returns whether pgcat combines groups or deduplicates rows across shards.
     pub fn merges_groups(&self) -> bool {
         self.groups.is_some()
     }
 
-    /// Whether a min or a max is of a time's bytes or of text's: what only
-    /// these shards send.
+    /// Returns whether any `min` or `max` aggregate relies on shard-supplied byte-order values.
     pub fn picks_by_bytes(&self) -> bool {
         !self.times.is_empty() || !self.texts.is_empty()
     }
 
-    /// Whether pgcat needs every group before it knows which ones the
-    /// client gets.
+    /// Returns whether pgcat must materialize all groups before deciding which rows to emit.
     fn whole(&self) -> bool {
         !self.then.is_empty() || self.having.is_some() || !self.distinct_counts.is_empty()
     }
 
-    /// How many of its rows a shard is to send when the client fetches
-    /// `rows` at most: as many, and those the client skips. 0 is all.
+    /// Returns the portal fetch limit to request from each shard when the client fetches
+    /// `rows` rows: `rows + offset` so enough rows arrive to cover skipped rows, or `0`
+    /// (fetch all) when `offset` is not yet bound or all groups are needed first.
     pub fn fetch(&self, rows: i32) -> i32 {
-        // Until the Bind says it, the OFFSET may be any.
         let Count::Rows(offset) = self.offset else {
             return 0;
         };
@@ -135,18 +126,17 @@ impl Sorted {
     }
 }
 
-/// A column that the shards sort their rows by.
+/// A sort key appended to each shard's `ORDER BY` and target list.
 #[derive(Debug, PartialEq, Clone, Copy)]
 struct Key {
-    /// The type of the column.
     type_oid: i32,
     descending: bool,
     nulls_first: bool,
 }
 
 impl Key {
-    /// The type of its values in the shards' rows: text, for the hex of
-    /// the bytes of a float or a time.
+    /// Returns the OID expected in the shards' `RowDescription` for this key column.
+    /// Float and date/time keys are sent as hex-encoded text (`TEXT_OID`).
     fn sent(&self) -> i32 {
         match send(self.type_oid) {
             Some(_) => TEXT_OID,
@@ -155,9 +145,9 @@ impl Key {
     }
 }
 
-/// The function that says the bytes of a float or of a time. A shard sends
-/// their hex, which is the same whatever the session's settings: the text
-/// of the value isn't, and may leave out its last digits.
+/// Returns the `pg_catalog` binary-send function for types whose text formatting
+/// depends on session settings or loses precision. Shards send these values as
+/// hex-encoded bytes so pgcat can decode and compare them reliably.
 fn send(type_oid: i32) -> Option<&'static str> {
     Some(match type_oid {
         FLOAT4_OID => "float4send",
@@ -169,23 +159,21 @@ fn send(type_oid: i32) -> Option<&'static str> {
     })
 }
 
-/// What a HAVING says of a group's row, in SQL's three values: true,
-/// false, or neither (`None`) for a comparison with a NULL.
+/// Three-valued SQL `HAVING` predicate (`Some(true)`, `Some(false)`, or `None` for unknown).
 #[derive(Debug, PartialEq, Clone)]
 enum Condition {
-    /// Of two of its columns: whether it holds when the first is less
-    /// than, equal to or greater than the second.
+    /// Compares two columns; the `[lt, eq, gt]` array indicates which orderings satisfy the operator.
     Compare(usize, [bool; 3], usize),
-    /// Whether a column is NULL.
+    /// Tests whether a column is `NULL`.
     Null(usize),
     Not(Box<Condition>),
-    /// All of them: an AND. An OR is NOT of the AND of their NOTs.
+    /// Logical conjunction (`AND`). Disjunction (`OR`) is represented using De Morgan's law.
     All(Vec<Condition>),
 }
 
 impl Condition {
-    /// The condition of a HAVING. It pushes the values it needs to
-    /// `extras`, which the shards' rows end with, from column `at` on.
+    /// Builds a `HAVING` condition from an AST expression, appending any referenced
+    /// operand expressions to `extras` starting at column index `at`.
     fn of<'a>(
         having: &'a Statement,
         at: usize,
@@ -237,7 +225,7 @@ impl Condition {
         })
     }
 
-    /// The columns it compares, and those it asks are NULL.
+    /// Collects all column index pairs compared by this condition and all columns tested for `NULL`.
     fn values(&self, compared: &mut Vec<(usize, usize)>, nulls: &mut Vec<usize>) {
         match self {
             Condition::Compare(a, _, b) => compared.push((*a, *b)),
