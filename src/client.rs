@@ -160,6 +160,10 @@ pub struct Client<S, T> {
     /// (`startup_settings::may_change`).
     prepared_changes_settings: bool,
 
+    /// The client's statements returned settings to the server connection's
+    /// defaults: its startup settings are set again at the next idle point.
+    restore_pending: bool,
+
     /// Used to notify clients about an impending shutdown
     shutdown: Receiver<()>,
 
@@ -235,6 +239,11 @@ pub struct Client<S, T> {
     /// Statements, by name, that end a transaction (COMMIT, ROLLBACK), or that
     /// pgcat couldn't parse, so might.
     transaction_enders: HashSet<String>,
+
+    /// Statements, by name, that set a setting to its default
+    /// (`startup_settings::says_default`), and whether the batch binds one.
+    default_statements: HashSet<String>,
+    binds_default: bool,
 
     /// Those, and statements that release a transaction's locks without
     /// ending it (ROLLBACK TO SAVEPOINT).
@@ -1397,6 +1406,7 @@ where
             server_parameters,
             startup_settings,
             prepared_changes_settings: false,
+            restore_pending: false,
             shutdown,
             drain_at: None,
             prepared_statements_enabled,
@@ -1417,6 +1427,8 @@ where
             response_rewriter: ResponseRewriter::default(),
             implicit_transaction: false,
             transaction_enders: HashSet::new(),
+            default_statements: HashSet::new(),
+            binds_default: false,
             lock_releasers: HashSet::new(),
             enders_journal: Vec::new(),
             ending_binds: Vec::new(),
@@ -1476,6 +1488,7 @@ where
             server_parameters: ServerParameters::new(),
             startup_settings: StartupSettings::default(),
             prepared_changes_settings: false,
+            restore_pending: false,
             shutdown,
             drain_at: None,
             prepared_statements_enabled: false,
@@ -1496,6 +1509,8 @@ where
             response_rewriter: ResponseRewriter::default(),
             implicit_transaction: false,
             transaction_enders: HashSet::new(),
+            default_statements: HashSet::new(),
+            binds_default: false,
             lock_releasers: HashSet::new(),
             enders_journal: Vec::new(),
             ending_binds: Vec::new(),
@@ -4450,6 +4465,11 @@ where
         // It may run in a batch that only binds it.
         self.prepared_changes_settings |=
             startup_settings::may_change(&message, &self.startup_settings.other);
+        let name = Parse::get_name(&message)?;
+        match startup_settings::says_default(&message) {
+            true => self.default_statements.insert(name),
+            false => self.default_statements.remove(&name),
+        };
 
         self.parse_meta = Snap::Unparsed;
 
@@ -6319,6 +6339,12 @@ where
             None => None,
         };
 
+        if !self.default_statements.is_empty()
+            && self.default_statements.contains(&Bind::get_name(&message)?)
+        {
+            self.binds_default = true;
+        }
+
         // Whether it ends the transaction is known now; a later Parse in the
         // batch may reuse the statement's name.
         if !self.transaction_enders.is_empty()
@@ -6787,6 +6813,7 @@ where
         debug!("Sending to server");
         self.sending_statements(server);
         server.take_settings_set();
+        server.take_settings_reset();
 
         self.send_server_message(server, message.unwrap_or(&self.buffer), address, pool)
             .await?;
@@ -6803,19 +6830,31 @@ where
             }
             let response = self.rewrite_response(response, server, pool).await?;
             let response = self.splice_held_replies(response, server)?;
-            let response = self.finish_batch(response, server).await?;
+            let mut response = self.finish_batch(response, server).await?;
 
-            // A SET that may have changed the client's startup settings: they're
-            // set again at the next checkout.
-            if !server.is_data_available()
-                && server.take_settings_set()
-                && (self.prepared_changes_settings
-                    || startup_settings::may_change(
-                        message.unwrap_or(&self.buffer),
-                        &self.startup_settings.other,
-                    ))
-            {
-                server.forget_startup_settings();
+            if !server.is_data_available() {
+                let sent = message.unwrap_or(&self.buffer);
+                let set = server.take_settings_set();
+                // A SET that may have changed the client's startup settings:
+                // they're set again at the next checkout.
+                if set
+                    && (self.prepared_changes_settings
+                        || startup_settings::may_change(sent, &self.startup_settings.other))
+                {
+                    server.forget_startup_settings();
+                }
+                // RESET, RESET ALL, DISCARD ALL and SET ... TO DEFAULT return
+                // the client's startup settings too, once it's out of any
+                // transaction.
+                let binds_default = std::mem::take(&mut self.binds_default);
+                let reset = server.take_settings_reset()
+                    || (set && (binds_default || startup_settings::says_default(sent)));
+                self.restore_pending |= reset;
+                if self.restore_pending {
+                    response = self
+                        .restore_startup_settings(response, server, pool)
+                        .await?;
+                }
             }
 
             match write_all_flush(&mut self.write, &response).await {
@@ -6844,6 +6883,65 @@ where
         }
 
         Ok(())
+    }
+
+    /// The client's statements returned settings to the server connection's
+    /// defaults (RESET, RESET ALL, DISCARD ALL, SET ... TO DEFAULT), where
+    /// Postgres returns to the client's startup values: those are set again
+    /// once the batch's `response` ends with the server idle, outside any
+    /// transaction, so nothing runs inside one. Their ParameterStatus
+    /// messages go before its ReadyForQuery. The server refusing (a cancel,
+    /// say) leaves the server's defaults, with a warning: the session goes
+    /// on.
+    async fn restore_startup_settings(
+        &mut self,
+        mut response: BytesMut,
+        server: &mut Server,
+        pool: &ConnectionPool,
+    ) -> Result<BytesMut, Error> {
+        let idle = response.len() >= 6 && response[response.len() - 6..] == *b"Z\0\0\0\x05I";
+        if !idle {
+            // In a transaction, the next idle point; in COPY or after a
+            // Flush, the batch's end.
+            return Ok(response);
+        }
+        self.restore_pending = false;
+        if server.in_copy_mode() || server.is_bad() || server.in_transaction() {
+            return Ok(response);
+        }
+        let defaults = self
+            .startup_settings
+            .defaults(pool.settings.sync_application_name, server.server_major());
+        let Some(query) = startup_settings::restore_query(&defaults) else {
+            return Ok(response);
+        };
+        let (mut statuses, error) = server
+            .run_for_client(&query, &mut self.server_parameters)
+            .await?;
+        if error.is_some() {
+            // The server refused one, a value it no longer accepts say: the
+            // others are set one at a time, and that one stays reset.
+            server.forget_startup_settings();
+            for setting in &defaults {
+                let one = startup_settings::restore_query(std::slice::from_ref(setting))
+                    .unwrap_or_default();
+                let (one_statuses, error) = server
+                    .run_for_client(&one, &mut self.server_parameters)
+                    .await?;
+                statuses.extend_from_slice(&one_statuses);
+                if let Some(error) = error {
+                    let error = PgErrorMsg::parse(&error[5..])?;
+                    warn!(
+                        "Client {:?}: startup setting \"{}\" not set again after a RESET ({}: {})",
+                        self.addr, setting.0, error.code, error.message
+                    );
+                }
+            }
+        }
+        let ready_for_query = response.split_off(response.len() - 6);
+        response.extend_from_slice(&statuses);
+        response.extend_from_slice(&ready_for_query);
+        Ok(response)
     }
 
     async fn send_server_message(

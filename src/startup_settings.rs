@@ -132,6 +132,26 @@ impl StartupSettings {
         self.other.retain(|(other, _)| other != name);
         self.lenient.retain(|other| other != name);
     }
+
+    /// The values RESET returns to, as on Postgres: all the client's startup
+    /// settings, but `application_name` when the server connection keeps
+    /// pgcat's.
+    pub fn defaults(
+        &self,
+        sync_application_name: bool,
+        server_major: Option<u32>,
+    ) -> Vec<(&str, &str)> {
+        self.tracked
+            .iter()
+            .filter(|(name, _)| sync_application_name || name != "application_name")
+            .chain(&self.other)
+            // Left out at checkout too.
+            .filter(|(name, value)| {
+                name != "extra_float_digits" || !same_float_output(value, server_major)
+            })
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect()
+    }
 }
 
 /// Postgres's switches that take an argument, and those that don't: what
@@ -299,6 +319,50 @@ pub fn reported(name: &str, value: &str) -> Option<(&'static str, String)> {
         },
         _ => None,
     }
+}
+
+/// Whether statements the client sent, whose reply had a SET tag, may have
+/// returned a setting to the server connection's default: a statement
+/// starting with SET that says `TO DEFAULT` (or `= DEFAULT`), or `SET TIME
+/// ZONE LOCAL`. Words, not parts of one, so `default_transaction_isolation`
+/// doesn't count; nor does `UPDATE t SET c = DEFAULT`.
+pub fn says_default(sent: &[u8]) -> bool {
+    let sent = sent.to_ascii_lowercase();
+    sent.split(|b| *b == b';' || *b == 0).any(|statement| {
+        let words: Vec<&[u8]> = statement
+            .split(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        words.first() == Some(&&b"set"[..])
+            && (words.contains(&&b"default"[..])
+                || words
+                    .windows(3)
+                    .any(|three| three == [&b"time"[..], &b"zone"[..], &b"local"[..]]))
+    })
+}
+
+/// The statement that returns the client's startup settings, `defaults`, to
+/// those the server connection's default replaced: those whose value isn't
+/// the session's own (`SET` and pgcat set them for the session). Not
+/// placeholders like `app.user_id`: `pg_settings` doesn't show them, so
+/// nothing tells a reset one from one the client set to ''. Run outside any
+/// transaction. Its operators are pg_catalog's, whatever the client's
+/// search_path.
+pub fn restore_query(defaults: &[(&str, &str)]) -> Option<String> {
+    if defaults.is_empty() {
+        return None;
+    }
+    let values: Vec<String> = defaults
+        .iter()
+        .map(|(name, value)| format!("({}, {})", literal(&name.to_lowercase()), literal(value)))
+        .collect();
+    Some(format!(
+        "SELECT pg_catalog.set_config(d.name, d.value, false) IS NULL \
+         FROM (VALUES {}) AS d(name, value) \
+         JOIN pg_catalog.pg_settings s ON pg_catalog.lower(s.name) OPERATOR(pg_catalog.=) d.name \
+         WHERE s.source OPERATOR(pg_catalog.<>) 'session'",
+        values.join(", ")
+    ))
 }
 
 /// Whether the server shows floats the same with the client's
@@ -609,5 +673,32 @@ mod tests {
         assert!(!same_float_output("-1", Some(14)));
         assert!(!same_float_output("3", Some(11)));
         assert!(!same_float_output("3", None));
+    }
+
+    #[test]
+    fn test_only_a_set_to_default_says_default() {
+        assert!(says_default(b"SET work_mem TO DEFAULT"));
+        assert!(says_default(b"set work_mem=default"));
+        assert!(says_default(b"SET TIME ZONE LOCAL"));
+        assert!(!says_default(
+            b"SET default_transaction_isolation = 'serializable'"
+        ));
+        assert!(!says_default(b"INSERT INTO t DEFAULT VALUES"));
+        assert!(!says_default(b"SELECT default_x FROM t"));
+        assert!(!says_default(b"UPDATE t SET c = DEFAULT"));
+        assert!(!says_default(
+            b"INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET c = DEFAULT"
+        ));
+        assert!(says_default(b"SELECT 1; SET work_mem TO DEFAULT"));
+        assert!(!says_default(b"SET work_mem = '1MB'"));
+    }
+
+    #[test]
+    fn test_restore_query_uses_pg_catalog_operators_and_hex_values() {
+        assert_eq!(restore_query(&[]), None);
+        let query = restore_query(&[("work_mem", "5MB")]).unwrap();
+        assert!(query.contains("OPERATOR(pg_catalog.=)"));
+        assert!(!query.contains("5MB"));
+        assert!(query.contains(&literal("5MB")));
     }
 }

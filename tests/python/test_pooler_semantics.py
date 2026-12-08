@@ -643,6 +643,172 @@ def test_other_startup_parameters_apply_as_on_postgres(pgcat, db):
     assert asyncio.run(startup_settings(pgcat.dsn(db))) == ("off", "3MB")
 
 
+# Each entry runs in turn; the settings, and the DateStyle the client was told,
+# are compared with Postgres's after each, once out of the transaction: in
+# one, a reset setting is the server's default until the transaction ends. A
+# SET of a setting pgcat doesn't track lasts only for its transaction in
+# transaction mode, so those are in transactions.
+RESETS = [
+    ["SET DateStyle = SQL"],
+    ["RESET DateStyle"],
+    ["SET DateStyle = Postgres"],
+    ["SET DateStyle TO DEFAULT"],
+    ["SET DateStyle = SQL"],
+    ["RESET ALL"],
+    ["SET DateStyle = SQL"],
+    ["DISCARD ALL"],
+    [
+        "BEGIN",
+        "SET geqo = on",
+        "SET statement_timeout = '1s'",
+        "RESET geqo",
+        "SET statement_timeout TO DEFAULT",
+        "COMMIT",
+    ],
+    ["BEGIN", "SET work_mem = '1MB'", "SET DateStyle = SQL", "RESET ALL", "COMMIT"],
+    ["SET DateStyle = SQL"],
+    ["BEGIN", "RESET DateStyle", "ROLLBACK"],
+    ["RESET work_mem"],
+    ["SET work_mem = '1MB'; RESET work_mem"],
+]
+
+
+def replay_resets(conn, prepare):
+    seen = []
+    for statements in RESETS:
+        for statement in statements:
+            conn.execute(statement, prepare=prepare and ";" not in statement)
+        seen.append((statements[-1], conn.info.parameter_status("DateStyle"), settings(conn, prepare)))
+    return seen
+
+
+@pytest.mark.parametrize("prepare", [False, True])
+@pytest.mark.parametrize("db", MODES)
+def test_reset_returns_to_the_startup_value(pgcat, db, prepare):
+    with psycopg.connect(DIRECT, options=OPTIONS, autocommit=True) as direct:
+        expected = replay_resets(direct, prepare)
+    with connect(pgcat, db, options=OPTIONS) as conn:
+        assert replay_resets(conn, prepare) == expected
+
+
+# A startup parameter pgcat always passed on: RESET returns to it too, in the
+# simple protocol (execute) and the extended one (fetchval).
+@pytest.mark.parametrize("db", MODES)
+def test_reset_returns_to_a_startup_parameter(pgcat, db):
+    async def resets(dsn):
+        conn = await asyncpg.connect(dsn, server_settings={"DateStyle": "German"})
+        try:
+            seen = []
+            for statement in ["RESET DateStyle", "SET DateStyle TO DEFAULT", "RESET ALL"]:
+                for run in (conn.execute, conn.fetchval):
+                    await conn.execute("SET DateStyle = SQL")
+                    await run(statement)
+                    seen.append(await conn.fetchval("SELECT current_setting('DateStyle')"))
+            return seen
+        finally:
+            await conn.close()
+
+    expected = asyncio.run(resets(DIRECT))
+    assert expected == ["German, DMY"] * 6
+    assert asyncio.run(resets(pgcat.dsn(db))) == expected
+
+
+# pgcat sets a reset startup setting again once the transaction is over,
+# not in it: the transaction's own statements, SET TRANSACTION say, still
+# come first.
+@pytest.mark.parametrize("db", MODES)
+def test_reset_in_a_transaction_leaves_the_transaction_to_the_client(pgcat, db):
+    with psycopg.connect(DIRECT, autocommit=True) as direct:
+        default = direct.execute("SHOW work_mem").fetchone()
+    with connect(pgcat, db, options="-c work_mem=5MB") as conn:
+        conn.execute("BEGIN")
+        conn.execute("RESET work_mem")
+        assert conn.execute("SHOW work_mem").fetchone() == default
+        conn.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        assert conn.execute("SHOW transaction_isolation").fetchone() == ("serializable",)
+        conn.execute("COMMIT")
+        assert conn.execute("SHOW work_mem").fetchone() == ("5MB",)
+
+
+# A custom setting the client set to '' stays '', as on Postgres, whatever
+# pgcat sets again after a RESET of another setting, in a later batch or the
+# same one.
+@pytest.mark.parametrize("db", MODES)
+def test_a_custom_setting_the_client_emptied_stays_empty_after_a_reset(pgcat, db):
+    probe = "SELECT current_setting('app.user_id', true)"
+    for statements in [["SET app.user_id = ''", "RESET ROLE"], ["RESET ALL; SET app.user_id = ''"]]:
+        with psycopg.connect(DIRECT, options="-c app.user_id=42", autocommit=True) as direct:
+            for statement in statements:
+                direct.execute(statement)
+            expected = direct.execute(probe).fetchone()
+        assert expected == ("",)
+        with connect(pgcat, db, options="-c app.user_id=42") as conn:
+            conn.execute("BEGIN")
+            for statement in statements:
+                conn.execute(statement)
+            assert conn.execute(probe).fetchone() == expected
+            conn.execute("COMMIT")
+            if db == "sem_session":
+                assert conn.execute(probe).fetchone() == expected
+
+
+# A notification that comes while pgcat sets a reset startup setting again,
+# one sent while the client was in its transaction, reaches the client.
+def test_a_notification_during_the_restore_reaches_the_client(pgcat):
+    got = []
+    with connect(pgcat, "sem_session", options="-c work_mem=5MB") as conn:
+        conn.add_notify_handler(lambda notify: got.append(notify.payload))
+        conn.execute("LISTEN pgcat_restore")
+        conn.execute("BEGIN")
+        conn.execute("RESET work_mem")
+        with psycopg.connect(DIRECT, autocommit=True) as other:
+            other.execute("NOTIFY pgcat_restore, 'during'")
+        conn.execute("COMMIT")
+        assert conn.execute("SHOW work_mem").fetchone() == ("5MB",)
+        conn.execute("SELECT 1")
+    assert got == ["during"]
+
+
+# SET TIME ZONE LOCAL is SET TimeZone TO DEFAULT.
+@pytest.mark.parametrize("db", MODES)
+def test_set_time_zone_local_returns_to_the_startup_value(pgcat, db):
+    options = "-c TimeZone=Asia/Tokyo"
+    probe = "SELECT current_setting('TimeZone')"
+    with psycopg.connect(DIRECT, options=options, autocommit=True) as direct:
+        direct.execute("SET TIME ZONE 'UTC'")
+        direct.execute("SET TIME ZONE LOCAL")
+        expected = direct.execute(probe).fetchone()
+    assert expected == ("Asia/Tokyo",)
+    with connect(pgcat, db, options=options) as conn:
+        conn.execute("SET TIME ZONE 'UTC'")
+        conn.execute("SET TIME ZONE LOCAL")
+        assert conn.execute(probe).fetchone() == expected
+        assert conn.info.parameter_status("TimeZone") == "Asia/Tokyo"
+
+
+# A startup setting the server no longer accepts, here a text search
+# configuration dropped since, can't be set again after a RESET: that one
+# stays reset, with a warning in the log, the others are set again, and the
+# session goes on.
+def test_a_startup_setting_that_cannot_be_set_again_leaves_the_session_open(pgcat):
+    with psycopg.connect(PG, autocommit=True) as su:
+        su.execute("DROP TEXT SEARCH CONFIGURATION IF EXISTS public.tsc_x")
+        su.execute("CREATE TEXT SEARCH CONFIGURATION public.tsc_x (COPY = english)")
+    try:
+        options = "-c default_text_search_config=public.tsc_x -c work_mem=5MB"
+        with connect(pgcat, "sem_session", options=options) as conn:
+            assert conn.execute("SHOW work_mem").fetchone() == ("5MB",)
+            with psycopg.connect(PG, autocommit=True) as su:
+                su.execute("DROP TEXT SEARCH CONFIGURATION public.tsc_x")
+            conn.execute("RESET ALL")
+            assert conn.execute("SELECT 1").fetchone() == (1,)
+            assert conn.execute("SHOW work_mem").fetchone() == ("5MB",)
+        assert '"default_text_search_config" not set again after a RESET' in pgcat.logs()
+    finally:
+        with psycopg.connect(PG, autocommit=True) as su:
+            su.execute("DROP TEXT SEARCH CONFIGURATION IF EXISTS public.tsc_x")
+
+
 @pytest.mark.parametrize(
     "options, error",
     [
@@ -792,6 +958,8 @@ def test_session_pool_clients_take_turns_on_one_server_connection(pgcat):
             pids.add(conn.execute("SELECT pg_backend_pid()").fetchone())
             assert settings(conn) == expected
             conn.execute("SET work_mem = '1MB'")
+            conn.execute("RESET ALL")
+            assert settings(conn) == expected
     assert len(pids) == 1
 
 
@@ -817,24 +985,6 @@ def test_startup_settings_are_set_again_after_the_check_in_cleanup(pgcat, db):
         pids.add(c.execute("SELECT pg_backend_pid()").fetchone())
         assert c.execute(probe).fetchone() == defaults
     assert len(pids) == 1
-
-
-# What README.md says RESET does to a startup setting given in options: on
-# Postgres it returns to it; through pgcat it returns to the server's
-# default, until the next checkout sets it again, which in a transaction
-# pool is the next transaction.
-@pytest.mark.parametrize("db", MODES)
-def test_reset_returns_to_the_servers_default_until_the_next_checkout(pgcat, db):
-    probe = "SELECT current_setting('work_mem')"
-    with psycopg.connect(DIRECT, autocommit=True) as direct:
-        default = direct.execute(probe).fetchone()
-    with connect(pgcat, db, options="-c work_mem=5MB") as conn:
-        conn.execute("BEGIN")
-        conn.execute("RESET work_mem")
-        assert conn.execute(probe).fetchone() == default
-        conn.execute("COMMIT")
-        later = ("5MB",) if db == "sem_one" else default
-        assert conn.execute(probe).fetchone() == later
 
 
 # Postgres reports IntervalStyle and default_transaction_read_only: a client
@@ -897,6 +1047,23 @@ def test_startup_settings_cost_no_statement_they_do_not_need(pgcat, counted):
             conn.execute("COMMIT")
     assert statements_seen("%set_config%") == 1
     assert statements_seen("RESET%") == 0
+    # And none setting them again: no statement here resets one.
+    assert statements_seen("%pg_settings%") == 0
+
+
+# Only a SET says DEFAULT of a setting: a prepared UPDATE ... SET c = DEFAULT
+# costs a client with startup settings no statement setting them again.
+def test_an_update_to_a_columns_default_costs_no_statement(pgcat, counted):
+    with connect(pgcat, "sem_session", options="-c geqo=off") as conn:
+        conn.execute("CREATE TEMP TABLE defaults_seen (c int DEFAULT 1)")
+        for _ in range(3):
+            conn.execute("BEGIN")
+            conn.execute("UPDATE defaults_seen SET c = DEFAULT", prepare=True)
+            conn.execute("SET LOCAL work_mem = '2MB'")
+            conn.execute("COMMIT")
+            conn.execute("SET statement_timeout = '1min'")
+        assert conn.execute("SELECT current_setting('geqo')").fetchone() == ("off",)
+    assert statements_seen("%pg_settings%") == 0
 
 
 # A value is the client's bytes, as Postgres reads it: not text pgcat wrote

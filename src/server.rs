@@ -474,6 +474,9 @@ pub struct Server {
     /// A reply since `take_settings_set` had a SET tag.
     settings_set: bool,
 
+    /// A reply since `take_settings_reset` had a RESET or DISCARD ALL tag.
+    settings_reset: bool,
+
     /// Prepared statement being currently registered on the server.
     registering_prepared_statement: VecDeque<String>,
 }
@@ -966,6 +969,7 @@ impl Server {
                         startup_settings: Vec::new(),
                         startup_settings_known: true,
                         settings_set: false,
+                        settings_reset: false,
                         transaction_failed: false,
                         tenant: TenantParameter::Unknown,
                         tenant_set_in_transaction: false,
@@ -1299,7 +1303,10 @@ impl Server {
                             // client's startup settings, the client can tell.
                             match command.as_str() {
                                 "SET" => self.settings_set = true,
-                                "RESET" | "DISCARD ALL" => self.startup_settings_known = false,
+                                "RESET" | "DISCARD ALL" => {
+                                    self.startup_settings_known = false;
+                                    self.settings_reset = true;
+                                }
                                 _ => (),
                             }
 
@@ -1641,10 +1648,18 @@ impl Server {
         // The SETs are pgcat's, not the client's: what was pending before
         // them still is.
         let pending = self.cleanup_state;
-        let view = (self.startup_settings_known, self.settings_set);
+        let view = (
+            self.startup_settings_known,
+            self.settings_set,
+            self.settings_reset,
+        );
         let res = self.query(&query).await;
         self.cleanup_state = pending;
-        (self.startup_settings_known, self.settings_set) = view;
+        (
+            self.startup_settings_known,
+            self.settings_set,
+            self.settings_reset,
+        ) = view;
 
         res
     }
@@ -1660,13 +1675,7 @@ impl Server {
         wanted: &[(String, String)],
         lenient: &[String],
     ) -> Result<StartupSync, Error> {
-        let major = self
-            .server_parameters
-            .get("server_version")
-            .and_then(|version| {
-                let major = version.split(|c: char| !c.is_ascii_digit()).next()?;
-                major.parse::<u32>().ok()
-            });
+        let major = self.server_major();
         let wanted: Vec<(String, String)> = wanted
             .iter()
             .filter(|(name, value)| {
@@ -1684,7 +1693,7 @@ impl Server {
             return Ok(sync);
         };
 
-        let view = (self.cleanup_state, self.settings_set);
+        let view = (self.cleanup_state, self.settings_set, self.settings_reset);
         let known = self.startup_settings_known;
         sync.error = self.run_statement(&query).await?;
         // A failed statement changed nothing; its RESETs were rolled back.
@@ -1725,7 +1734,7 @@ impl Server {
             self.startup_settings = applied;
             self.startup_settings_known = sync.error.is_none();
         }
-        (self.cleanup_state, self.settings_set) = view;
+        (self.cleanup_state, self.settings_set, self.settings_reset) = view;
         Ok(sync)
     }
 
@@ -1750,9 +1759,55 @@ impl Server {
         Ok(())
     }
 
+    /// The server's major version, from its server_version.
+    pub fn server_major(&self) -> Option<u32> {
+        self.server_parameters
+            .get("server_version")
+            .and_then(|version| {
+                let major = version.split(|c: char| !c.is_ascii_digit()).next()?;
+                major.parse::<u32>().ok()
+            })
+    }
+
     /// Whether a reply since the last call had a SET tag.
     pub fn take_settings_set(&mut self) -> bool {
         std::mem::take(&mut self.settings_set)
+    }
+
+    /// Whether a reply since the last call had a RESET or DISCARD ALL tag.
+    pub fn take_settings_reset(&mut self) -> bool {
+        std::mem::take(&mut self.settings_reset)
+    }
+
+    /// Run `query` for the client, between its statements: the
+    /// ParameterStatus messages it got, which `parameters` follows, with the
+    /// notifications and notices that came meanwhile, and the server's
+    /// error, if it failed.
+    pub async fn run_for_client(
+        &mut self,
+        query: &str,
+        parameters: &mut ServerParameters,
+    ) -> Result<(BytesMut, Option<BytesMut>), Error> {
+        let view = (self.cleanup_state, self.settings_set, self.settings_reset);
+        self.send(&simple_query(query)).await?;
+        let mut statuses = BytesMut::new();
+        let mut error = None;
+        loop {
+            let response = self.recv(Some(&mut *parameters)).await?;
+            for message in split_messages(&response)? {
+                match message.first() {
+                    // The client's too: what the server says while it runs.
+                    Some(b'S' | b'A' | b'N') => statuses.put(&message[..]),
+                    Some(b'E') if error.is_none() => error = Some(message),
+                    _ => (),
+                }
+            }
+            if !self.data_available {
+                break;
+            }
+        }
+        (self.cleanup_state, self.settings_set, self.settings_reset) = view;
+        Ok((statuses, error))
     }
 
     /// The client's statements may have changed its startup settings: they're
@@ -1794,10 +1849,18 @@ impl Server {
 
         // This isn't the client changing the session: keep the cleanup state.
         let cleanup_state = self.cleanup_state;
-        let view = (self.startup_settings_known, self.settings_set);
+        let view = (
+            self.startup_settings_known,
+            self.settings_set,
+            self.settings_reset,
+        );
         let result = self.query_checked(&query).await;
         self.cleanup_state = cleanup_state;
-        (self.startup_settings_known, self.settings_set) = view;
+        (
+            self.startup_settings_known,
+            self.settings_set,
+            self.settings_reset,
+        ) = view;
 
         match result {
             Ok(()) => {
@@ -1952,14 +2015,22 @@ impl Server {
             // RESET ALL and DISCARD ALL leave none of the client's settings.
             let resets_settings =
                 self.cleanup_state.needs_cleanup_set || self.cleanup_state.needs_discard_all;
-            let view = (self.startup_settings_known, self.settings_set);
+            let view = (
+                self.startup_settings_known,
+                self.settings_set,
+                self.settings_reset,
+            );
             // A reset that failed (a statement_timeout the client set, a
             // cancel) is rolled back: what it had to reset is still there.
             if self.run_statement(&reset_string).await?.is_some() || self.in_transaction() {
                 self.mark_bad("its session state couldn't be reset");
                 return Ok(());
             }
-            (self.startup_settings_known, self.settings_set) = view;
+            (
+                self.startup_settings_known,
+                self.settings_set,
+                self.settings_reset,
+            ) = view;
             self.cleanup_state.reset();
             self.tenant = TenantParameter::Unknown;
             if resets_settings {
