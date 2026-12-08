@@ -1122,9 +1122,16 @@ impl QueryRouter {
     pub fn route_of(&self, ast: &[Statement]) -> Route {
         let mut route = Route::default();
         let schema = self.pool_settings.schema.load();
-        route.refused = ast
-            .iter()
-            .find_map(|q| scatter::refused_anywhere(q, &schema));
+        // Only a pool with two-phase commit makes pgcat's decisions, and
+        // only one whose shards have them can lose them. The shards of
+        // another pool's may get them after the schema was read, so only a
+        // pool of one shard goes by that.
+        if self.pool_settings.two_phase_commit || self.pool_settings.shards > 1 || schema.decisions
+        {
+            route.refused = ast
+                .iter()
+                .find_map(|q| scatter::refused_anywhere(q, &schema));
+        }
         // As `infer`, which reads no key without it.
         if !self.pool_settings.query_parser_read_write_splitting {
             return route;
@@ -3982,6 +3989,53 @@ mod test {
         ] {
             let err = scatter_of(&mut qr, sql).unwrap().unwrap_err();
             assert!(err.contains("schema isn't loaded"), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn pgcats_decisions_are_guarded_where_a_pool_may_have_them() {
+        let decisions = Some(Err("pgcat_decisions is pgcat's own table"));
+        let administration = [
+            "DROP OWNED BY sharding_user",
+            "REASSIGN OWNED BY sharding_user TO postgres",
+            "GRANT SELECT ON ALL TABLES IN SCHEMA public TO PUBLIC",
+            "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM sharding_user",
+            "DROP SCHEMA public CASCADE",
+            "ALTER SCHEMA public RENAME TO old",
+        ];
+        let without_2pc = |shards| {
+            let mut qr = scattering();
+            qr.pool_settings.two_phase_commit = false;
+            qr.pool_settings.shards = shards;
+            qr
+        };
+
+        // A shard of its own, without two-phase commit, has no decisions.
+        let mut qr = splitting();
+        qr.pool_settings.shards = 1;
+        for sql in administration {
+            assert_eq!(scatter_of(&mut qr, sql), None, "{sql}");
+        }
+        let mut qr = without_2pc(1);
+        for sql in administration.iter().chain(&["DROP TABLE pgcat_decisions"]) {
+            assert_eq!(scatter_of(&mut qr, sql), None, "{sql}");
+        }
+
+        // With it; with shards another pool's two-phase commits may use;
+        // or with decisions left on the shard by an earlier one.
+        let left = without_2pc(1);
+        left.pool_settings
+            .schema
+            .store(Arc::new(crate::schema::Schema {
+                loaded: true,
+                sharded: [("public.data".to_string(), true)].into(),
+                decisions: true,
+                ..Default::default()
+            }));
+        for mut qr in [scattering(), without_2pc(3), left] {
+            for sql in administration.iter().chain(&["DROP TABLE pgcat_decisions"]) {
+                assert_eq!(scatter_of(&mut qr, sql), decisions, "{sql}");
+            }
         }
     }
 

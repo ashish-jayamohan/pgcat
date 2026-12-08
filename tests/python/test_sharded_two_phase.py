@@ -221,6 +221,8 @@ def decisions_restored(cluster):
         "REASSIGN OWNED BY no_such_role TO postgres",
         "REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM PUBLIC",
         "DROP SCHEMA public CASCADE",
+        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO no_such_role",
+        "ALTER SCHEMA public RENAME TO public_renamed",
     ],
 )
 def test_no_route_reaches_the_decisions(cluster, decisions_restored, protocol, route, sql):
@@ -236,6 +238,100 @@ def test_no_route_reaches_the_decisions(cluster, decisions_restored, protocol, r
             else:
                 conn.execute(sql, prepare=protocol == "prepared")
         assert error.value.sqlstate == "0A000"
+
+
+PORT_ONE_SHARD = 6693
+PORT_ONE_SHARD_2PC = 6695
+PORT_ONE_SHARD_SHARED = 6696
+PORT_LATE_DECISIONS = 6697
+OWNER = "twophase_owner"
+
+
+def _run(conn, protocol, sql):
+    if protocol == PIPELINED:
+        with conn.pipeline():
+            conn.execute(sql)
+    else:
+        conn.execute(sql, prepare=protocol == "prepared")
+
+
+@pytest.fixture(params=[False, True], ids=["without_2pc", "with_2pc"])
+def one_shard(request):
+    """A pool of one shard, of databases of its own, with `two_phase_commit`
+    or not, and a role whose objects its user may give away or drop."""
+    two_phase = request.param
+    name = f"{NAME}_one{'_2pc' if two_phase else ''}"
+    port = PORT_ONE_SHARD_2PC if two_phase else PORT_ONE_SHARD
+    sharded = Sharded(name, port=port, two_phase_commit=two_phase).create(SCHEMA)
+    sharded.pgcat.write_config(sharded.config.split(f"\n[pools.{name}.shards.1]")[0])
+    with sharded.shard(0, user="postgres", password="postgres") as conn:
+        conn.execute(f"DROP ROLE IF EXISTS {OWNER}")
+        conn.execute(f"CREATE ROLE {OWNER}")
+        conn.execute(f"GRANT {OWNER} TO sharding_user")
+        conn.execute("ALTER SCHEMA public OWNER TO sharding_user")
+    try:
+        with running(sharded) as cluster:
+            yield cluster, two_phase
+    finally:
+        with sharded.shard(0, user="postgres", password="postgres") as conn:
+            conn.execute(f"DROP OWNED BY {OWNER}")
+            conn.execute(f"DROP ROLE {OWNER}")
+
+
+ADMINISTRATION = [
+    f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {OWNER}",
+    f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {OWNER}",
+    f"REASSIGN OWNED BY {OWNER} TO sharding_user",
+    f"DROP OWNED BY {OWNER}",
+    "ALTER SCHEMA public RENAME TO public_renamed",
+    "ALTER SCHEMA public_renamed RENAME TO public",
+]
+
+
+def test_administration_of_every_table_is_refused_only_where_decisions_are_made(one_shard):
+    """Only a two-phase pool makes decisions: a pool without it has none to
+    lose, and its user may grant, reassign or drop as on Postgres."""
+    cluster, two_phase = one_shard
+    for protocol in PROTOCOLS:
+        for sql in ADMINISTRATION + (["DROP SCHEMA public CASCADE"] if protocol == PROTOCOLS[-1] else []):
+            if two_phase and "public_renamed RENAME" in sql:
+                # Its schema was never renamed, and it has no decisions.
+                continue
+            with cluster.connect(protocol) as conn:
+                conn.autocommit = True
+                if two_phase:
+                    with pytest.raises(psycopg.Error) as error:
+                        _run(conn, protocol, sql)
+                    assert error.value.sqlstate == "0A000", sql
+                else:
+                    _run(conn, protocol, sql)
+    with cluster.shard(0) as conn:
+        public = conn.execute("SELECT to_regnamespace('public') IS NOT NULL").fetchone()
+    assert public == (two_phase,)
+
+
+def test_a_pool_without_two_phase_commit_keeps_decisions_it_may_share(cluster):
+    """Another pool's, or its own from before the setting was turned off:
+    dropped, recovery would roll back what was decided to commit. Shards
+    may get them after pgcat starts; a pool of one shard that has them when
+    it starts keeps them too."""
+    late = Sharded(f"{NAME}_late", port=PORT_LATE_DECISIONS, two_phase_commit=False).create(SCHEMA)
+    one = Sharded(NAME, port=PORT_ONE_SHARD_SHARED, two_phase_commit=False)
+    one.pgcat.write_config(one.config.split(f"\n[pools.{NAME}.shards.1]")[0])
+    with cluster.shard(0) as conn:
+        wait_for(lambda: conn.execute(f"SELECT to_regclass('{DECISIONS}')").fetchone() != (None,))
+    with running(late), running(one):
+        for shard in range(SHARDS):
+            with late.shard(shard) as conn:
+                conn.execute(f"CREATE TABLE {DECISIONS} (id uuid PRIMARY KEY, pool text NOT NULL)")
+        for through in [late, one]:
+            for protocol in PROTOCOLS:
+                for sql in ["DROP OWNED BY no_such_role", "DROP TABLE pgcat_decisions", "DROP SCHEMA public CASCADE"]:
+                    with through.connect(protocol) as conn:
+                        conn.autocommit = True
+                        with pytest.raises(psycopg.Error) as error:
+                            _run(conn, protocol, sql)
+                        assert error.value.sqlstate == "0A000", sql
 
 
 def test_recovery_leaves_alone_a_name_of_a_transaction_id(cluster):

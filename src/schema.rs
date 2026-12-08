@@ -23,6 +23,9 @@ pub struct Schema {
     pub types: HashMap<String, i32>,
     /// Columns whose collation is nondeterministic, as `schema.table.column`.
     pub nondeterministic: HashSet<String>,
+    /// Whether pgcat's decisions are there (`two_phase::DECISIONS`): two-phase
+    /// commits of this or another pool may have left some to recover.
+    pub decisions: bool,
 }
 
 /// The rows in the values of `Schema::query`'s reply, one row after another:
@@ -98,6 +101,7 @@ impl Schema {
         };
         for (table, column, type_oid, kind) in rows(values) {
             if table == DECISIONS {
+                schema.decisions = true;
                 continue;
             }
             let kind: u8 = kind.parse().unwrap_or(0);
@@ -342,6 +346,9 @@ mod tests {
         ]));
         assert!(!schema.is_omnisharded("", "pgcat_decisions"));
         assert_eq!(schema.sharded.len(), 1);
+        // But they are there, and may have to be recovered.
+        assert!(schema.decisions);
+        assert!(!Schema::new(&values(&[("public.orders", "20")])).decisions);
     }
 
     #[test]

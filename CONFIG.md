@@ -697,7 +697,10 @@ What to know:
   client's statement that names it, on whatever shard it would run (after `SET SHARD` too), also
   a `DROP` or `TRUNCATE` of it, and one that reaches every table of a role or of the schema
   `public`: `DROP OWNED`, `REASSIGN OWNED`, `GRANT` or `REVOKE` `ON ALL TABLES IN SCHEMA public`,
-  and a `DROP` or rename of the schema `public`. That is a guard against mistakes, not a permission: a function
+  and a `DROP` or rename of the schema `public`. A pool of one shard without `two_phase_commit`
+  makes no decisions and has none of them to lose: it refuses none of these, unless its shard had
+  the table when pgcat started or last reloaded (a two-phase pool on the same database, or this
+  one before the setting was turned off). That is a guard against mistakes, not a permission: a function
   that names it in its body, or `query_to_xml`, can still reach it.
 - Once the decision is made, a cancel the client sends doesn't stop the other shards' `COMMIT
   PREPARED` (or `ROLLBACK PREPARED`): pgcat runs it again.
@@ -1194,6 +1197,10 @@ key still goes to that key's shard, and so does every statement of a client that
   DataFusion because of SQL `NULL` semantics). A `GROUP BY`, `DISTINCT` or `DISTINCT ON` that
   includes the sharding key (without window functions or `ROLLUP`/`CUBE`/`GROUPING SETS`) also runs
   whole on each shard, including `HAVING`, `avg`, `count(DISTINCT ...)` and `ORDER BY` expressions.
+  A `DISTINCT` of groups has to include the key too, not just the `GROUP BY`. A bare name in
+  `DISTINCT ON` is an output column's first, as in `ORDER BY`: `DISTINCT ON (customer_id)` of
+  `region AS customer_id` is of regions, and isn't run whole. `INTERSECT ALL` and `EXCEPT ALL`
+  across shards are refused (`0A000`): their rows can't be merged.
   A table without the sharding key's column is whole on every shard, and joins with anything.
 - A `SELECT` like that with an `ORDER BY` or a `GROUP BY` is sorted, or grouped, by every shard,
   and pgcat merges their rows as they come: it holds no more of them than it has read and not

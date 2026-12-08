@@ -174,6 +174,7 @@ const SHARDED_VIEW: &str = "views of sharded tables aren't supported";
 const NONDETERMINISTIC_COLLATION: &str =
     "columns with a nondeterministic collation can't be merged across shards";
 const DECISIONS: &str = "pgcat_decisions is pgcat's own table";
+const SET_ALL: &str = "INTERSECT ALL and EXCEPT ALL can't be merged across shards";
 const SCHEMA_NOT_LOADED: &str = "the pool's schema isn't loaded";
 const NOT_FOR_SEVERAL: &str = "only a SELECT that writes nothing, an INSERT of rows, a COPY of rows from the client, or an UPDATE or a DELETE of one sharded table and tables joined to it on the sharding key, can run on several shards";
 
@@ -252,6 +253,11 @@ pub fn plan(
                 false => None,
             };
             let plan = merged.unwrap_or(Plan::DataFusion);
+            // DataFusion answers them as if they were without ALL, keeping
+            // every row or none of each value.
+            if plan == Plan::DataFusion && intersects_or_excepts_all(statement) {
+                return Err(SET_ALL);
+            }
             if uses_nondeterministic(&plan, statement, select, schema) {
                 return Err(NONDETERMINISTIC_COLLATION);
             }
@@ -334,6 +340,35 @@ fn reaches_every_table(statement: &Statement) -> bool {
         Statement::RenameStmt(rename) => rename.rename_type == schema && rename.subname == "public",
         _ => false,
     }
+}
+
+/// Whether a statement has an INTERSECT ALL or an EXCEPT ALL, anywhere in it.
+fn intersects_or_excepts_all(statement: &Statement) -> bool {
+    struct Found {
+        op: i64,
+        found: bool,
+    }
+    impl sql::Visitor for Found {
+        fn number(&mut self, node: &'static str, field: &'static str, value: i64) {
+            use ast::SetOperation::{SetopExcept, SetopIntersect};
+
+            match (node, field) {
+                // A SELECT's `all` comes right after its `op`.
+                ("SelectStmt", "op") => self.op = value,
+                ("SelectStmt", "all") => {
+                    self.found |=
+                        value == 1 && [SetopIntersect as i64, SetopExcept as i64].contains(&self.op)
+                }
+                _ => (),
+            }
+        }
+    }
+    let mut found = Found {
+        op: 0,
+        found: false,
+    };
+    sql::walk(statement, &mut found);
+    found.found
 }
 
 /// Whether a statement is a COPY of a table TO somewhere, which only reads
@@ -928,7 +963,7 @@ fn partitioned_by_key(select: &ast::SelectStmt, schema: &Schema, key: &str) -> b
         {
             return false;
         }
-        return select.group_clause.iter().any(|item| {
+        let grouped = select.group_clause.iter().any(|item| {
             group_item_is_key(
                 item.node.as_ref(),
                 &select.target_list,
@@ -937,6 +972,11 @@ fn partitioned_by_key(select: &ast::SelectStmt, schema: &Schema, key: &str) -> b
                 key,
             )
         });
+        // A DISTINCT of the groups drops rows across shards unless it
+        // has the key too.
+        if !grouped || select.distinct_clause.is_empty() {
+            return grouped;
+        }
     }
 
     if !select.distinct_clause.is_empty() {
@@ -949,10 +989,15 @@ fn partitioned_by_key(select: &ast::SelectStmt, schema: &Schema, key: &str) -> b
                 expr_is_key_or_sharded_star(node(&res.val), &from_tables, schema, key)
             });
         }
-        return select
-            .distinct_clause
-            .iter()
-            .any(|item| expr_is_sharded_key(item.node.as_ref(), &from_tables, schema, key));
+        return select.distinct_clause.iter().any(|item| {
+            distinct_on_is_key(
+                item.node.as_ref(),
+                &select.target_list,
+                &from_tables,
+                schema,
+                key,
+            )
+        });
     }
 
     false
@@ -1061,6 +1106,127 @@ fn group_item_is_key(
             matched.is_some_and(|val| expr_is_sharded_key(val, tables, schema, key))
         }
         _ => expr_is_sharded_key(item, tables, schema, key),
+    }
+}
+
+/// Whether a `DISTINCT ON` item is the sharding key of a sharded table in
+/// `tables`. As in ORDER BY, a bare name there is an output column's first:
+/// `DISTINCT ON (customer_id)` of `region AS customer_id` is of regions.
+fn distinct_on_is_key(
+    item: Option<&Statement>,
+    targets: &[ast::Node],
+    tables: &[&ast::RangeVar],
+    schema: &Schema,
+    key: &str,
+) -> bool {
+    if let Some(Statement::ColumnRef(col)) = item {
+        if let [ast::Node {
+            node: Some(Statement::String(name)),
+        }] = col.fields.as_slice()
+        {
+            let mut named = targets
+                .iter()
+                .filter(|target| may_be_named(target, &name.sval, tables, schema, key))
+                .peekable();
+            if named.peek().is_some() {
+                return named.all(|target| {
+                    matches!(&target.node, Some(Statement::ResTarget(res))
+                        if expr_is_sharded_key(node(&res.val), tables, schema, key))
+                });
+            }
+        }
+    }
+    expr_is_sharded_key(item, tables, schema, key)
+}
+
+/// Whether Postgres may name an output column `name`: by its alias, or
+/// else as it names one of an expression (a column's name, a function's).
+/// A star of the sharded tables in `tables` names only their columns,
+/// which a bare name finds anyway; another star may name any.
+fn may_be_named(
+    target: &ast::Node,
+    name: &str,
+    tables: &[&ast::RangeVar],
+    schema: &Schema,
+    key: &str,
+) -> bool {
+    fn named(expr: Option<&Statement>, name: &str) -> bool {
+        let last = |names: &[ast::Node]| match names.last().and_then(|n| n.node.as_ref()) {
+            Some(Statement::String(last)) => last.sval == name,
+            _ => false,
+        };
+        match expr {
+            Some(Statement::ColumnRef(col)) => last(&col.fields),
+            Some(Statement::FuncCall(call)) => last(&call.funcname),
+            Some(Statement::TypeCast(cast)) => {
+                named(node(&cast.arg), name)
+                    || cast
+                        .type_name
+                        .as_ref()
+                        .is_some_and(|type_name| last(&type_name.names))
+            }
+            Some(Statement::CollateClause(collate)) => named(node(&collate.arg), name),
+            Some(Statement::AIndirection(indirection)) => {
+                let field = indirection
+                    .indirection
+                    .iter()
+                    .rev()
+                    .find_map(|n| match &n.node {
+                        Some(Statement::String(field)) => Some(field.sval.as_str()),
+                        _ => None,
+                    });
+                match field {
+                    Some(field) => field == name,
+                    None => named(node(&indirection.arg), name),
+                }
+            }
+            // NULLIF is the one operator with a name.
+            Some(Statement::AExpr(_)) => name == "nullif",
+            Some(Statement::CaseExpr(_)) => name == "case",
+            Some(Statement::CoalesceExpr(_)) => name == "coalesce",
+            Some(Statement::MinMaxExpr(_)) => name == "greatest" || name == "least",
+            Some(Statement::AArrayExpr(_)) => name == "array",
+            Some(Statement::RowExpr(_)) => name == "row",
+            Some(Statement::GroupingFunc(_)) => name == "grouping",
+            Some(Statement::SqlvalueFunction(_)) => [
+                "current_date",
+                "current_time",
+                "current_timestamp",
+                "localtime",
+                "localtimestamp",
+                "current_role",
+                "current_user",
+                "user",
+                "session_user",
+                "current_catalog",
+                "current_schema",
+            ]
+            .contains(&name),
+            // A scalar subquery's is its column's.
+            Some(Statement::SubLink(sublink)) => match sublink.sub_link_type {
+                t if t == ast::SubLinkType::ExistsSublink as i32 => name == "exists",
+                t if t == ast::SubLinkType::ArraySublink as i32 => name == "array",
+                t if t == ast::SubLinkType::ExprSublink as i32 => true,
+                _ => false,
+            },
+            Some(
+                Statement::AConst(_)
+                | Statement::BoolExpr(_)
+                | Statement::BooleanTest(_)
+                | Statement::NullTest(_)
+                | Statement::ParamRef(_),
+            ) => false,
+            // Others, such as XML and JSON ones, have names of their own.
+            _ => true,
+        }
+    }
+    match &target.node {
+        Some(Statement::ResTarget(res)) if !res.name.is_empty() => res.name == name,
+        Some(Statement::ResTarget(res)) if target_is_star(target) => {
+            !expr_is_key_or_sharded_star(node(&res.val), tables, schema, key)
+        }
+        Some(Statement::ResTarget(res)) => named(node(&res.val), name),
+        _ => true,
     }
 }
 
@@ -1332,6 +1498,7 @@ mod tests {
             sharded_views: ["public.v_orders".to_string()].into(),
             types: columns.map(|(column, of)| (column.to_string(), of)).into(),
             nondeterministic: HashSet::new(),
+            decisions: false,
         }
     }
 
@@ -1805,6 +1972,35 @@ mod tests {
     }
 
     #[test]
+    fn an_intersect_all_or_an_except_all_across_shards_is_refused() {
+        for sql in [
+            "SELECT id FROM orders INTERSECT ALL SELECT id FROM orders WHERE total > 5",
+            "SELECT id FROM orders EXCEPT ALL SELECT id FROM orders WHERE total > 5",
+            "SELECT id FROM countries EXCEPT ALL SELECT country FROM orders",
+            "SELECT id FROM orders UNION SELECT id FROM orders EXCEPT ALL SELECT 1",
+            "SELECT count(*) FROM (SELECT id FROM orders INTERSECT ALL SELECT 1) o",
+            "WITH e AS (SELECT id FROM orders EXCEPT ALL SELECT 1) SELECT * FROM e",
+            "SELECT * FROM orders WHERE id IN (SELECT 1 INTERSECT ALL SELECT order_id FROM order_items)",
+        ] {
+            assert_eq!(plan_of(sql), Err(SET_ALL), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM orders UNION ALL SELECT id FROM orders",
+            "SELECT id FROM orders INTERSECT SELECT id FROM orders WHERE total > 5",
+            "SELECT id FROM orders EXCEPT SELECT id FROM orders WHERE total > 5",
+        ] {
+            assert_eq!(plan_of(sql), Ok(Some(Plan::DataFusion)), "{sql}");
+        }
+        // Each shard has all of a table every shard holds.
+        let only_countries = "SELECT * FROM orders WHERE country IN \
+            (SELECT id FROM countries INTERSECT ALL SELECT id FROM countries)";
+        assert!(matches!(
+            plan_of(only_countries),
+            Ok(Some(Plan::Append { .. }))
+        ));
+    }
+
+    #[test]
     fn rows_the_shards_sort_or_group_merge() {
         for sql in [
             "SELECT * FROM orders ORDER BY id",
@@ -1974,6 +2170,23 @@ mod tests {
                 u64::MAX,
             ),
             ("SELECT DISTINCT customer_id, note FROM orders", u64::MAX),
+            (
+                "SELECT DISTINCT customer_id, note FROM orders GROUP BY customer_id, note",
+                u64::MAX,
+            ),
+            (
+                "SELECT DISTINCT ON (customer_id) customer_id AS customer_id, total FROM orders",
+                u64::MAX,
+            ),
+            (
+                "SELECT DISTINCT ON (customer_id) note, total * 2, * FROM orders",
+                u64::MAX,
+            ),
+            (
+                "SELECT DISTINCT ON (customer_id) customer_id, COALESCE(note, ''), CASE WHEN total > 1 THEN 'big' END, \
+                 GREATEST(total, 0), ARRAY[total], ROW(note), current_date, note IS NOT TRUE, EXISTS (SELECT 1), o.* FROM orders o",
+                u64::MAX,
+            ),
             ("SELECT DISTINCT * FROM orders", u64::MAX),
             (
                 "SELECT DISTINCT ON (customer_id) customer_id, total FROM orders",
@@ -2028,6 +2241,20 @@ mod tests {
             "SELECT customer_id, count(*), row_number() OVER (ORDER BY count(*) DESC) FROM orders GROUP BY customer_id",
             // DISTINCT without sharding key.
             "SELECT DISTINCT note FROM orders",
+            // A DISTINCT of groups that have the key, without it.
+            "SELECT DISTINCT note FROM orders GROUP BY customer_id, note",
+            "SELECT DISTINCT count(*) FROM orders GROUP BY customer_id",
+            "SELECT DISTINCT ON (note) note, customer_id FROM orders GROUP BY customer_id, note",
+            // A bare name in DISTINCT ON is an output column's first.
+            "SELECT DISTINCT ON (customer_id) note AS customer_id, total FROM orders",
+            "SELECT DISTINCT ON (customer_id) total::bigint AS customer_id FROM orders",
+            "SELECT DISTINCT ON (customer_id) note AS customer_id, count(*) FROM orders GROUP BY customer_id",
+            "SELECT DISTINCT ON (customer_id) customer_id(note) FROM orders",
+            "SELECT DISTINCT ON (customer_id) (SELECT r.customer_id FROM ref_with_key r) FROM orders",
+            // As does a star of what isn't a sharded table of the FROM.
+            "SELECT DISTINCT ON (customer_id) s.* FROM orders o, LATERAL (SELECT o.note AS customer_id) s",
+            "SELECT DISTINCT ON (customer_id) r.* FROM orders o LEFT JOIN ref_with_key r ON o.country = r.customer_id",
+            "SELECT DISTINCT ON (customer_id) r.* FROM orders o JOIN ref_with_key r ON o.country = r.customer_id",
             // GROUP BY without sharding key.
             "SELECT country, avg(total) FROM orders GROUP BY country",
         ] {

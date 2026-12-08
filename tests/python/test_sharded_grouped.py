@@ -561,3 +561,74 @@ ASYNCPG_GROUPED_CASES = [
 @pytest.mark.parametrize("sql,args,ordered", ASYNCPG_GROUPED_CASES)
 def test_grouped_asyncpg(cluster, sql, args, ordered):
     _check_asyncpg(cluster, sql, *args, ordered=ordered)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Each shard's groups are distinct, but not of each other's.
+        "SELECT DISTINCT region FROM customers GROUP BY customer_id, region",
+        "SELECT DISTINCT count(*) FROM orders GROUP BY customer_id",
+        "SELECT DISTINCT ON (region) region, customer_id FROM customers "
+        "GROUP BY customer_id, region ORDER BY region, customer_id",
+        "SELECT DISTINCT customer_id, region FROM customers GROUP BY customer_id, region",
+    ],
+)
+def test_a_distinct_of_groups_of_the_key_is_the_references(cluster, sql):
+    cluster.check(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # As in ORDER BY, the name is the output column's: not the key's.
+        "SELECT DISTINCT ON (customer_id) region AS customer_id FROM customers",
+        "SELECT DISTINCT ON (customer_id) score AS customer_id FROM customers",
+        "SELECT DISTINCT ON (customer_id) status AS customer_id FROM orders",
+        "SELECT DISTINCT ON (customer_id) region AS customer_id FROM customers ORDER BY customer_id",
+        "SELECT DISTINCT ON (customer_id) customer_id AS customer_id, region FROM customers",
+        # A star of what isn't a sharded table names columns of its own.
+        "SELECT DISTINCT ON (customer_id) r.* FROM orders o "
+        "LEFT JOIN (SELECT region AS customer_id FROM regions) r ON true",
+    ],
+)
+def test_distinct_on_an_output_columns_name_is_the_references(cluster, sql):
+    cluster.check(sql)
+
+
+def test_distinct_on_a_lateral_columns_name_is_refused(cluster):
+    """Not run whole: DataFusion can't run it either."""
+    sql = "SELECT DISTINCT ON (customer_id) s.* FROM orders o, LATERAL (SELECT o.status AS customer_id) s"
+    with cluster.connect() as conn:
+        with pytest.raises(psycopg.errors.FeatureNotSupported):
+            conn.execute(sql).fetchall()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT region FROM customers INTERSECT ALL SELECT region FROM customers WHERE score > 50",
+        "SELECT region FROM customers EXCEPT ALL SELECT region FROM customers WHERE score > 50",
+        "SELECT region FROM customers EXCEPT ALL SELECT region FROM regions",
+        "SELECT count(*) FROM (SELECT status FROM orders INTERSECT ALL SELECT status FROM orders) s",
+    ],
+)
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_an_intersect_all_or_except_all_across_shards_is_refused(cluster, sql, protocol):
+    """Merged, they kept every row of a value or none of it."""
+    with cluster.connect(protocol) as conn:
+        with pytest.raises(psycopg.errors.FeatureNotSupported) as error:
+            _answer(conn, sql, None, protocol == "extended")
+        assert "INTERSECT ALL and EXCEPT ALL can't be merged across shards" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT region FROM customers INTERSECT SELECT region FROM customers WHERE score > 50",
+        "SELECT region FROM customers EXCEPT SELECT region FROM customers WHERE score > 50",
+        "SELECT region FROM customers UNION ALL SELECT region FROM customers WHERE score > 50",
+    ],
+)
+def test_other_set_operations_across_shards_are_the_references(cluster, sql):
+    cluster.check(sql)
