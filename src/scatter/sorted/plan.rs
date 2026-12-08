@@ -4,11 +4,11 @@ use super::expr::{
     self, cast_type_oid, column, expr_key, expr_to_sql, expr_type, named, output, quoted,
     sorts_by_value, stars, tables_of, target, unwrap_c_collate, Column,
 };
-use super::{send, Condition, Key, Sorted, DATE_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID};
-use crate::codec::{
-    BOOL_OID, FLOAT4_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID, TEXT_OID, UUID_OID,
-    VARCHAR_OID,
+use super::{
+    is_direct_key_oid, is_text_oid, send, Condition, Key, Sorted, DATE_OID, DYNAMIC_OID,
+    TIMESTAMPTZ_OID, TIMESTAMP_OID,
 };
+use crate::codec::{BOOL_OID, FLOAT4_OID, INT2_OID, INT4_OID, INT8_OID, UUID_OID};
 use crate::query_router::node;
 use crate::schema::Schema;
 use crate::sql::{self, ast, Statement};
@@ -23,9 +23,6 @@ use crate::sql::{self, ast, Statement};
 /// column of its own is one of them, or a count, a sum, a min, a max or an
 /// avg. Without a GROUP BY, such aggregates are of one group: all the rows.
 pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
-    use ast::SortByDir::{SortbyAsc, SortbyDefault, SortbyDesc};
-    use ast::SortByNulls::{SortbyNullsDefault, SortbyNullsFirst, SortbyNullsLast};
-
     // A HAVING is for pgcat to apply to whole groups, a plain DISTINCT is each
     // shard grouping on all output columns for pgcat to deduplicate, and
     // DISTINCT ON deduplicates per shard then keeps the winning row per key.
@@ -62,23 +59,7 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
 
     let mut by = vec![];
     for item in &select.sort_clause {
-        let Statement::SortBy(item) = item.node.as_ref()? else {
-            return None;
-        };
-        let descending = match item.sortby_dir() {
-            SortbyDefault | SortbyAsc => false,
-            SortbyDesc => true,
-            // USING an operator
-            _ => return None,
-        };
-        let nulls_first = match item.sortby_nulls() {
-            SortbyNullsFirst => true,
-            SortbyNullsLast => false,
-            // NULLs are the greatest.
-            SortbyNullsDefault => descending,
-            _ => return None,
-        };
-        by.push((node(&item.node)?, descending, nulls_first));
+        by.push(parse_sort_by(item)?);
     }
     let named_by = by.iter().map(|(item, descending, nulls_first)| {
         Some((
@@ -276,9 +257,10 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         }
         let (sql, type_oid) = col_key(x);
         // Text by its bytes, as it is sorted, so that one sort is both.
-        let by = match type_oid {
-            TEXT_OID | VARCHAR_OID => format!("({sql}) COLLATE \"C\""),
-            _ => sql.clone(),
+        let by = if is_text_oid(type_oid) {
+            format!("({sql}) COLLATE \"C\"")
+        } else {
+            sql.clone()
         };
         sorted.push((sql, type_oid, false, false));
         counted_by = Some(by);
@@ -343,7 +325,7 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         .filter_map(|(at, type_oid)| Some((at, time((*type_oid)?)?)))
         .collect();
     let texts: Vec<usize> = (picked.iter().enumerate())
-        .filter(|(_, type_oid)| matches!(type_oid, Some(TEXT_OID | VARCHAR_OID)))
+        .filter(|(_, type_oid)| type_oid.is_some_and(is_text_oid))
         .map(|(at, _)| at)
         .collect();
     let groups = groups.map(|mut groups| {
@@ -366,31 +348,13 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         ));
     }
     for (idx, (name, type_oid, descending, nulls_first)) in sorted.into_iter().enumerate() {
-        let (by, value) = match (type_oid, send(type_oid)) {
-            (_, Some(send)) => {
-                let bytes = format!("pg_catalog.encode(pg_catalog.{send}({name}), 'hex')");
-                (name, bytes)
-            }
-            (0 | INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID | UUID_OID | BOOL_OID, _) => {
-                (name.clone(), name)
-            }
-            // Byte by byte, as pgcat compares, not as the database's
-            // collation has it.
-            (TEXT_OID | VARCHAR_OID, _) => {
-                let collated = format!("({name}) COLLATE \"C\"");
-                // A group of the shards has to be shown as it is grouped.
-                let by_group = distinct || counted_by.is_some();
-                let value = if by_group { collated.clone() } else { name };
-                (collated, value)
-            }
-            _ => return None,
-        };
+        // A group of the shards has to be shown as it is grouped.
+        let by_group = distinct || counted_by.is_some();
+        let (by, value) = sort_key_sql(name, type_oid, by_group)?;
         if idx < distinct_on {
             distinct_on_by.push(by.clone());
         }
-        let direction = if descending { "DESC" } else { "ASC" };
-        let nulls = if nulls_first { "FIRST" } else { "LAST" };
-        order.push(format!("{by} {direction} NULLS {nulls}"));
+        order.push(order_by_sql(&by, descending, nulls_first));
         shown.push(value);
         keys.push(Key {
             type_oid,
@@ -519,14 +483,63 @@ fn ends(select: &ast::SelectStmt, whole: bool) -> Option<String> {
     Some(end)
 }
 
+/// Parses one `ORDER BY` item into its expression, direction, and NULL order.
+fn parse_sort_by(item: &ast::Node) -> Option<(&Statement, bool, bool)> {
+    use ast::SortByDir::{SortbyAsc, SortbyDefault, SortbyDesc};
+    use ast::SortByNulls::{SortbyNullsDefault, SortbyNullsFirst, SortbyNullsLast};
+
+    let Statement::SortBy(by) = item.node.as_ref()? else {
+        return None;
+    };
+    let descending = match by.sortby_dir() {
+        SortbyDefault | SortbyAsc => false,
+        SortbyDesc => true,
+        // USING an operator
+        _ => return None,
+    };
+    let nulls_first = match by.sortby_nulls() {
+        SortbyNullsFirst => true,
+        SortbyNullsLast => false,
+        // NULLs are the greatest.
+        SortbyNullsDefault => descending,
+        _ => return None,
+    };
+    Some((node(&by.node)?, descending, nulls_first))
+}
+
+/// Builds the `(order_by_expr, select_expr)` SQL pair for a shard sort key.
+fn sort_key_sql(expr_sql: String, type_oid: i32, collate_value: bool) -> Option<(String, String)> {
+    if let Some(send_fn) = send(type_oid) {
+        let bytes = format!("pg_catalog.encode(pg_catalog.{send_fn}({expr_sql}), 'hex')");
+        return Some((expr_sql, bytes));
+    }
+    if type_oid == DYNAMIC_OID || is_direct_key_oid(type_oid) {
+        return Some((expr_sql.clone(), expr_sql));
+    }
+    // Byte by byte, as pgcat compares, not as the database's collation has it.
+    if is_text_oid(type_oid) {
+        let collated = format!("({expr_sql}) COLLATE \"C\"");
+        let value = if collate_value {
+            collated.clone()
+        } else {
+            expr_sql
+        };
+        return Some((collated, value));
+    }
+    None
+}
+
+fn order_by_sql(by: &str, descending: bool, nulls_first: bool) -> String {
+    let direction = if descending { "DESC" } else { "ASC" };
+    let nulls = if nulls_first { "FIRST" } else { "LAST" };
+    format!("{by} {direction} NULLS {nulls}")
+}
+
 /// How every shard sorts the rows of a whole-pushed SELECT (grouped or
 /// distinct on the sharding key), for pgcat to merge without combining groups.
 /// Each shard computes its complete groups/distinct rows and sorts them by
 /// their ORDER BY expressions (columns, aggregates, or arithmetic).
 pub fn plan_whole(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
-    use ast::SortByDir::{SortbyAsc, SortbyDefault, SortbyDesc};
-    use ast::SortByNulls::{SortbyNullsDefault, SortbyNullsFirst, SortbyNullsLast};
-
     if select.limit_option() == ast::LimitOption::WithTies || select.sort_clause.is_empty() {
         return None;
     }
@@ -539,51 +552,18 @@ pub fn plan_whole(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
 
     let (mut keys, mut shown, mut order) = (vec![], vec![], vec![]);
     for item in &select.sort_clause {
-        let Statement::SortBy(by) = item.node.as_ref()? else {
-            return None;
-        };
-        let descending = match by.sortby_dir() {
-            SortbyDefault | SortbyAsc => false,
-            SortbyDesc => true,
-            _ => return None,
-        };
-        let nulls_first = match by.sortby_nulls() {
-            SortbyNullsFirst => true,
-            SortbyNullsLast => false,
-            SortbyNullsDefault => descending,
-            _ => return None,
-        };
+        let (sort_node, descending, nulls_first) = parse_sort_by(item)?;
 
-        let (expr, collated) = unwrap_c_collate(output(node(&by.node)?, targets)?)?;
+        let (expr, collated) = unwrap_c_collate(output(sort_node, targets)?)?;
 
         let type_oid = expr_type(expr, &tables, schema, true)?;
-        if type_oid < 0 || (collated && !matches!(type_oid, TEXT_OID | VARCHAR_OID)) {
+        if type_oid < 0 || (collated && !is_text_oid(type_oid)) {
             return None;
         }
         let expr_sql = expr_to_sql(expr)?;
-        let (by_sql, shown_sql) = match (type_oid, send(type_oid)) {
-            (_, Some(send_fn)) => {
-                let bytes = format!("pg_catalog.encode(pg_catalog.{send_fn}({expr_sql}), 'hex')");
-                (expr_sql, bytes)
-            }
-            (0 | INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID | UUID_OID | BOOL_OID, _) => {
-                (expr_sql.clone(), expr_sql)
-            }
-            (TEXT_OID | VARCHAR_OID, _) => {
-                let collated_sql = format!("({expr_sql}) COLLATE \"C\"");
-                let value_sql = if is_plain_distinct {
-                    collated_sql.clone()
-                } else {
-                    expr_sql
-                };
-                (collated_sql, value_sql)
-            }
-            _ => return None,
-        };
+        let (by_sql, shown_sql) = sort_key_sql(expr_sql, type_oid, is_plain_distinct)?;
 
-        let direction = if descending { "DESC" } else { "ASC" };
-        let nulls = if nulls_first { "FIRST" } else { "LAST" };
-        order.push(format!("{by_sql} {direction} NULLS {nulls}"));
+        order.push(order_by_sql(&by_sql, descending, nulls_first));
         shown.push(shown_sql);
         keys.push(Key {
             type_oid,

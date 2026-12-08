@@ -8,12 +8,10 @@ use bytes::BytesMut;
 
 use super::super::Count;
 use super::*;
-use crate::codec::{FLOAT4_OID, FLOAT8_OID, INT4_OID, INT8_OID, NUMERIC_OID, TEXT_OID};
+use crate::codec::{FLOAT4_OID, FLOAT8_OID, INT4_OID, INT8_OID, JSONB_OID, NUMERIC_OID, TEXT_OID};
 use crate::messages::{BindParams, DataRow, FieldDescription, RowDescription};
 use crate::schema::Schema;
 use crate::sql::{self, Statement};
-
-const JSONB_OID: i32 = 3802;
 
 /// `orders` and `order_items` are sharded, and `countries` isn't.
 fn schema() -> Schema {

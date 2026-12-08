@@ -6,11 +6,11 @@ use bytes::{Bytes, BytesMut};
 
 use super::super::gather::{is_number, quotient};
 use super::super::Aggregate;
-use super::{Condition, Key, Sorted, DATE_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID};
-use crate::codec::{
-    convert, BOOL_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID, TEXT_OID,
-    UUID_OID, VARCHAR_OID,
+use super::{
+    avg_result_oid, is_direct_key_oid, is_float_oid, is_text_oid, Condition, Key, Sorted, DATE_OID,
+    DYNAMIC_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID,
 };
+use crate::codec::{convert, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID};
 use crate::messages::{with_sqlstate, BindParams, DataRow, FieldDescription, RowDescription};
 use crate::plugins::{LIMIT_EXCEEDED, OUT_OF_RANGE, PROTOCOL_VIOLATION, UNSUPPORTED};
 
@@ -102,10 +102,7 @@ impl Merge {
                 let (own, sorted_by) = description.fields.split_at(own.ok_or_else(unreadable)?);
 
                 let sorted = |(key, field): (&Key, &FieldDescription)| match key.type_oid {
-                    0 => matches!(
-                        field.type_oid,
-                        INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID | UUID_OID | BOOL_OID
-                    ),
+                    DYNAMIC_OID => is_direct_key_oid(field.type_oid),
                     _ => key.sent() == field.type_oid,
                 };
                 let sorted = keys.iter().zip(sorted_by).all(sorted);
@@ -117,7 +114,7 @@ impl Merge {
                     groups.len() == own.len()
                         && combined.all(|(at, (of, field))| {
                             let time = plan.times.iter().any(|(time, _)| *time == at);
-                            let text = matches!(field.type_oid, TEXT_OID | VARCHAR_OID);
+                            let text = is_text_oid(field.type_oid);
                             of.is_none()
                                 || is_number(field.type_oid)
                                 || time
@@ -137,8 +134,9 @@ impl Merge {
                 // The avg of integers is a numeric, as their sum may not be.
                 for at in &self.plan.averages {
                     if let Some(field) = description.fields.get_mut(*at) {
-                        if field.type_oid != FLOAT8_OID {
-                            (field.type_oid, field.type_size) = (NUMERIC_OID, -1);
+                        let oid = avg_result_oid(field.type_oid);
+                        if field.type_oid != oid {
+                            (field.type_oid, field.type_size) = (oid, -1);
                         }
                     }
                 }
@@ -292,22 +290,14 @@ impl Merge {
 
     /// The order of two whole groups' rows, by what pgcat sorts them by.
     fn then(&self, a: &DataRow, b: &DataRow) -> Result<Ordering, String> {
-        for (at, descending, nulls_first) in &self.plan.then {
-            let order = match (self.value(a, *at)?, self.value(b, *at)?) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) if *nulls_first => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(_), None) if *nulls_first => Ordering::Greater,
-                (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => {
-                    let order = values(a, b).ok_or_else(not_a_number)?;
-                    if *descending {
-                        order.reverse()
-                    } else {
-                        order
-                    }
-                }
-            };
+        for &(at, descending, nulls_first) in &self.plan.then {
+            let order = order_option(
+                self.value(a, at)?,
+                self.value(b, at)?,
+                descending,
+                nulls_first,
+                |a, b| values(a, b).ok_or_else(not_a_number),
+            )?;
             if order.is_ne() {
                 return Ok(order);
             }
@@ -318,8 +308,8 @@ impl Merge {
     /// A column of a row, once its avg is made, as its type and its text.
     fn value(&self, row: &DataRow, at: usize) -> Result<Option<(i32, String)>, String> {
         let (mut type_oid, format) = self.columns[at];
-        if self.plan.averages.contains(&at) && type_oid != FLOAT8_OID {
-            type_oid = NUMERIC_OID;
+        if self.plan.averages.contains(&at) {
+            type_oid = avg_result_oid(type_oid);
         }
         let Some(value) = &row.values[at] else {
             return Ok(None);
@@ -342,11 +332,7 @@ impl Merge {
             return Ok(None);
         };
         // The avg of integers is a numeric.
-        let type_oid = if type_oid == FLOAT8_OID {
-            FLOAT8_OID
-        } else {
-            NUMERIC_OID
-        };
+        let type_oid = avg_result_oid(type_oid);
         let average = quotient(type_oid, &sum, &count)
             .ok_or_else(|| with_sqlstate(OUT_OF_RANGE, "can't make the avg: out of range"))?;
         let average = convert(type_oid, average.as_bytes(), 0, format);
@@ -458,25 +444,18 @@ impl Merge {
         let first = self.columns.len() - keys.len();
         for (key, column) in keys[..count].iter().zip(first..) {
             let (col_oid, format) = self.columns[column];
-            let type_oid = if key.type_oid == 0 {
+            let type_oid = if key.type_oid == DYNAMIC_OID {
                 col_oid
             } else {
                 key.type_oid
             };
-            let order = match (&a.values[column], &b.values[column]) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) if key.nulls_first => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(_), None) if key.nulls_first => Ordering::Greater,
-                (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => {
-                    let order = order(type_oid, format, a, b).ok_or_else(unreadable)?;
-                    match key.descending {
-                        true => order.reverse(),
-                        false => order,
-                    }
-                }
-            };
+            let order = order_option(
+                a.values[column].as_deref(),
+                b.values[column].as_deref(),
+                key.descending,
+                key.nulls_first,
+                |a, b| order(type_oid, format, a, b).ok_or_else(unreadable),
+            )?;
             if order.is_ne() {
                 return Ok(order);
             }
@@ -539,17 +518,45 @@ fn not_a_number() -> String {
     with_sqlstate("22P02", "invalid input syntax for a number")
 }
 
+/// Orders two nullable values with Postgres `NULLS FIRST`/`LAST` and `DESC`.
+fn order_option<T>(
+    a: Option<T>,
+    b: Option<T>,
+    descending: bool,
+    nulls_first: bool,
+    cmp: impl FnOnce(T, T) -> Result<Ordering, String>,
+) -> Result<Ordering, String> {
+    Ok(match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) if nulls_first => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) if nulls_first => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            let ord = cmp(a, b)?;
+            if descending {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+    })
+}
+
+/// Orders two floats as Postgres does: NaN is greatest and equals itself.
+fn cmp_floats(a: f64, b: f64) -> Ordering {
+    a.partial_cmp(&b).unwrap_or(a.is_nan().cmp(&b.is_nan()))
+}
+
 /// The order of two values in text, of types: as numbers if either is one,
 /// or else byte by byte. `None` if one isn't a number that it has to be.
 fn values((a_type, a): (i32, String), (b_type, b): (i32, String)) -> Option<Ordering> {
-    let float = |type_oid| matches!(type_oid, FLOAT4_OID | FLOAT8_OID);
     if !is_number(a_type) && !is_number(b_type) {
         return Some(a.as_bytes().cmp(b.as_bytes()));
     }
-    if float(a_type) || float(b_type) {
+    if is_float_oid(a_type) || is_float_oid(b_type) {
         let (a, b) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
-        // NaN is the greatest float, and equal to itself.
-        return Some(a.partial_cmp(&b).unwrap_or(a.is_nan().cmp(&b.is_nan())));
+        return Some(cmp_floats(a, b));
     }
     // Text, as a $1 of no type is, has to be written as the numbers are.
     let decimal = |type_oid, number: &str| {
@@ -573,16 +580,14 @@ fn order(type_oid: i32, format: i16, a: &[u8], b: &[u8]) -> Option<Ordering> {
     let text = |value: &[u8]| String::from_utf8(convert(type_oid, value, format, 0).ok()?).ok();
     // The bytes that a shard sent the hex of (`send`), as one number.
     let bytes = |hex: &[u8]| u64::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok();
-    // NaN is the greatest float, and equal to itself.
-    let floats = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or(a.is_nan().cmp(&b.is_nan()));
 
     Some(match type_oid {
         INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID => decimals(&text(a)?, &text(b)?),
         FLOAT4_OID => {
             let float = |hex| Some(f32::from_bits(bytes(hex)? as u32).into());
-            floats(float(a)?, float(b)?)
+            cmp_floats(float(a)?, float(b)?)
         }
-        FLOAT8_OID => floats(f64::from_bits(bytes(a)?), f64::from_bits(bytes(b)?)),
+        FLOAT8_OID => cmp_floats(f64::from_bits(bytes(a)?), f64::from_bits(bytes(b)?)),
         // Its days, or its microseconds, since 2000: before it, negative.
         DATE_OID => (bytes(a)? as i32).cmp(&(bytes(b)? as i32)),
         TIMESTAMP_OID | TIMESTAMPTZ_OID => (bytes(a)? as i64).cmp(&(bytes(b)? as i64)),

@@ -1,5 +1,5 @@
 use super::super::gather::is_number;
-use super::{DATE_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID};
+use super::{is_text_oid, DATE_OID, DYNAMIC_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID};
 use crate::codec::{
     BOOL_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID, TEXT_OID,
     UUID_OID, VARCHAR_OID,
@@ -89,7 +89,7 @@ pub(super) fn expr_key<'a>(
         return None;
     }
     let type_oid = expr_type(expr, tables, schema, false)?;
-    if type_oid < 0 || (collated && !matches!(type_oid, TEXT_OID | VARCHAR_OID)) {
+    if type_oid < 0 || (collated && !is_text_oid(type_oid)) {
         return None;
     }
     Some((expr, expr_to_sql(expr)?, type_oid))
@@ -98,10 +98,18 @@ pub(super) fn expr_key<'a>(
 const NULL_OID: i32 = -1;
 
 fn is_numeric_oid(oid: i32) -> bool {
-    matches!(
-        oid,
-        0 | INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID | FLOAT4_OID | FLOAT8_OID
-    )
+    oid == DYNAMIC_OID || is_number(oid)
+}
+
+fn promote_numeric(a: Option<i32>, b: Option<i32>) -> i32 {
+    match (a, b) {
+        (Some(FLOAT8_OID), _) | (_, Some(FLOAT8_OID)) => FLOAT8_OID,
+        (Some(FLOAT4_OID), Some(FLOAT4_OID))
+        | (Some(FLOAT4_OID), None)
+        | (None, Some(FLOAT4_OID)) => FLOAT4_OID,
+        (Some(FLOAT4_OID), _) | (_, Some(FLOAT4_OID)) => FLOAT8_OID,
+        _ => DYNAMIC_OID,
+    }
 }
 
 /// Unifies result types across COALESCE / CASE branches.
@@ -114,13 +122,10 @@ fn unify_types(oids: impl IntoIterator<Item = i32>) -> Option<i32> {
         acc = Some(match acc {
             None => oid,
             Some(prev) if prev == oid => prev,
-            Some(TEXT_OID | VARCHAR_OID) if matches!(oid, TEXT_OID | VARCHAR_OID) => TEXT_OID,
-            Some(prev) if is_numeric_oid(prev) && is_numeric_oid(oid) => match (prev, oid) {
-                (FLOAT8_OID, _) | (_, FLOAT8_OID) => FLOAT8_OID,
-                (FLOAT4_OID, FLOAT4_OID) => FLOAT4_OID,
-                (FLOAT4_OID, _) | (_, FLOAT4_OID) => FLOAT8_OID,
-                _ => 0,
-            },
+            Some(prev) if is_text_oid(prev) && is_text_oid(oid) => TEXT_OID,
+            Some(prev) if is_numeric_oid(prev) && is_numeric_oid(oid) => {
+                promote_numeric(Some(prev), Some(oid))
+            }
             _ => return None,
         });
     }
@@ -198,7 +203,7 @@ pub(super) fn expr_type(
         Statement::ColumnRef(_) => column(expr, tables, schema).map(|c| c.type_oid),
         Statement::CollateClause(collate) if is_c_collation(&collate.collname) => {
             let oid = expr_type(node(&collate.arg)?, tables, schema, allow_agg)?;
-            matches!(oid, TEXT_OID | VARCHAR_OID).then_some(oid)
+            is_text_oid(oid).then_some(oid)
         }
         Statement::CollateClause(_) => None,
         Statement::FuncCall(call) => {
@@ -314,21 +319,13 @@ pub(super) fn expr_type(
                     {
                         return None;
                     }
-                    match (left, right) {
-                        (Some(FLOAT8_OID), _) | (_, Some(FLOAT8_OID)) => Some(FLOAT8_OID),
-                        (Some(FLOAT4_OID), Some(FLOAT4_OID))
-                        | (Some(FLOAT4_OID), None)
-                        | (None, Some(FLOAT4_OID)) => Some(FLOAT4_OID),
-                        (Some(FLOAT4_OID), _) | (_, Some(FLOAT4_OID)) => Some(FLOAT8_OID),
-                        _ => Some(0),
-                    }
+                    Some(promote_numeric(left, right))
                 }
-                "||" => match (left?, right?) {
-                    (TEXT_OID | VARCHAR_OID | NULL_OID, TEXT_OID | VARCHAR_OID | NULL_OID) => {
-                        Some(TEXT_OID)
-                    }
-                    _ => None,
-                },
+                "||" => {
+                    let (left, right) = (left?, right?);
+                    let text_or_null = |oid| oid == NULL_OID || is_text_oid(oid);
+                    (text_or_null(left) && text_or_null(right)).then_some(TEXT_OID)
+                }
                 _ => None,
             }
         }
@@ -434,7 +431,7 @@ pub(super) fn expr_to_sql(expr: &Statement) -> Option<String> {
 /// Whether pgcat puts values of a type in order as Postgres does, once the
 /// groups are whole: numbers, and what it orders byte by byte.
 pub(super) fn sorts_by_value(type_oid: i32) -> bool {
-    is_number(type_oid) || matches!(type_oid, TEXT_OID | VARCHAR_OID | BOOL_OID | UUID_OID)
+    is_number(type_oid) || is_text_oid(type_oid) || matches!(type_oid, BOOL_OID | UUID_OID)
 }
 
 /// A name as an identifier that means it, whatever is in it.
@@ -536,7 +533,7 @@ pub(super) fn column<'a>(
         Some((oid, sql)) => (oid, Some(sql)),
         None => (base_oid, None),
     };
-    if collated && !matches!(type_oid, TEXT_OID | VARCHAR_OID) {
+    if collated && !is_text_oid(type_oid) {
         return None;
     }
     Some(Column {
