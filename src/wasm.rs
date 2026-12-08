@@ -275,6 +275,8 @@ impl<W> Module<W> {
             stacker::maybe_grow(2 * STACK, 4 * STACK, || call(world, &mut store))
         });
         called.map_err(|err| {
+            // This interrupted error is only produced after the caller dropped
+            // the future, so nothing reads it.
             if cancelled
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -481,21 +483,28 @@ mod tests {
             (bytes, sha256)
         };
         let (other_bytes, other_sha) = make_variant(&[0, 7, 6, b'r', b'a', b'c', b'e', b'_', b'0']);
-        let (bytes, sha256) = make_variant(&[0, 7, 6, b'r', b'a', b'c', b'e', b'_', b'1']);
+        let (probe_bytes, probe_sha) = make_variant(&[0, 7, 6, b'r', b'a', b'c', b'e', b'_', b'1']);
+        let (race_bytes, race_sha) = make_variant(&[0, 7, 6, b'r', b'a', b'c', b'e', b'_', b'2']);
         let other = compiled(other_sha.clone(), &other_bytes).unwrap();
-        let barrier = std::sync::Barrier::new(2);
 
+        // COMPILED is not held while compiling: a lookup of another module
+        // from inside the compile step would otherwise deadlock, as the lock
+        // is not reentrant.
+        let _probe = compiled_with(probe_sha, || {
+            let looked_up = compiled(other_sha.clone(), &other_bytes).unwrap();
+            assert!(Arc::ptr_eq(&other, &looked_up));
+            Component::new(&ENGINE, &probe_bytes).map_err(|err| format!("{err:#}"))
+        })
+        .unwrap();
+
+        // Two-thread dedup check: both threads enter compile concurrently
+        // without assertions before the barrier, then share one Arc<Component>.
+        let barrier = std::sync::Barrier::new(2);
         let (first, second) = std::thread::scope(|scope| {
             let run = || {
-                compiled_with(sha256.clone(), || {
-                    assert!(
-                        COMPILED.try_lock().is_some(),
-                        "COMPILED must not be held while compiling"
-                    );
-                    let looked_up = compiled(other_sha.clone(), &other_bytes).unwrap();
-                    assert!(Arc::ptr_eq(&other, &looked_up));
+                compiled_with(race_sha.clone(), || {
                     barrier.wait();
-                    Component::new(&ENGINE, &bytes).map_err(|err| format!("{err:#}"))
+                    Component::new(&ENGINE, &race_bytes).map_err(|err| format!("{err:#}"))
                 })
                 .unwrap()
             };
