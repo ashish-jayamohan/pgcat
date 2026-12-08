@@ -67,8 +67,8 @@ jobs:
           cargo build
           cargo test --lib
 
-      # Check the allocator build contract first so its --features test-plugins
-      # build does not overwrite target/debug/pgcat without datafusion and wasm.
+      # Check the allocator build contract before the feature-enabled build so its
+      # --features test-plugins build does not overwrite target/debug/pgcat without datafusion and wasm.
       - name: Build
         run: |
           bash tests/check_allocator_build.sh
@@ -177,7 +177,7 @@ jobs:
           key: clippy-${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: clippy-${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN }}-
 
-      # The build's features, then the test job's, which add wasm.
+      # Lint without wasm first, then with the full test feature set including wasm.
       - name: Clippy
         run: |
           cargo clippy --features test-plugins,datafusion --all-targets -- -Dwarnings
