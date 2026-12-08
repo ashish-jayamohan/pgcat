@@ -350,8 +350,8 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         ));
     }
     for (idx, (name, type_oid, descending, nulls_first)) in sorted.into_iter().enumerate() {
-        // For plain `DISTINCT` or `count(DISTINCT x)`, apply `COLLATE "C"` to the text target
-        // expression too so it matches `GROUP BY`.
+        // For plain `DISTINCT` or `count(DISTINCT x)`, the shown value of a text key is the
+        // `COLLATE "C"` expression the shard sorts by, not the bare expression.
         let by_group = distinct || counted_by.is_some();
         let (by, value) = sort_key_sql(name, type_oid, by_group)?;
         if idx < distinct_on {

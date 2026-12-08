@@ -1,4 +1,5 @@
-//! Streaming k-way merge and group combiner for sorted shard replies.
+//! K-way merge and group combiner for sorted shard replies. Rows are streamed, except that
+//! whole groups are buffered when pgcat sorts the groups again itself.
 //!
 //! Each shard's rows are buffered in a per-shard queue. A row may be emitted once every
 //! unfinished shard has at least one buffered row: the merge compares the front rows across
