@@ -15,7 +15,7 @@ import utils
 from utils import free_port
 
 PORT = free_port()
-PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
+PG_PORT = utils.PG_PORT
 SPREAD = 5.0
 TIMEOUT = 10.0
 CLIENTS = 50

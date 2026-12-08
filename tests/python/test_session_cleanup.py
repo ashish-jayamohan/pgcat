@@ -11,10 +11,10 @@ import psycopg
 import pytest
 
 import utils
-from utils import free_port
+from utils import PG_HOST, PG_PORT, PG_SUPERUSER, PG_SUPERUSER_PASSWORD, free_port
 
 PORT = free_port()
-SUPERUSER = ("postgres", "postgres")
+SUPERUSER = (PG_SUPERUSER, PG_SUPERUSER_PASSWORD)
 
 
 def pool(name, mode, user="sharding_user", password="sharding_user"):
@@ -29,7 +29,7 @@ pool_size = 1
 statement_timeout = 0
 
 [pools.{name}.shards.0]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{PG_HOST}", {PG_PORT}, "primary"]]
 database = "shard0"
 """
 
@@ -62,7 +62,7 @@ statement_timeout = 0
     + "".join(
         f"""
 [pools.cleanup_sharded_session.shards.{shard}]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{PG_HOST}", {PG_PORT}, "primary"]]
 database = "shard{shard}"
 """
         for shard in range(3)

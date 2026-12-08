@@ -15,7 +15,7 @@ from utils import free_port
 PORT = free_port()
 METRICS_PORT = free_port(max_port=32767)
 # The Postgres the pools connect to (the repo fixtures use 5432).
-PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
+PG_PORT = utils.PG_PORT
 USER = "sharding_user"
 # Nothing listens here, so a server on it never opens a connection.
 DEAD_PORT = 1

@@ -30,7 +30,7 @@ from otlp import (  # noqa: F401
 )
 
 PORT = free_port()
-PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
+PG_PORT = utils.PG_PORT
 
 
 def config(ratio, endpoint, statement_timeout=0, pool="", sections="", general="", pool_size=5):

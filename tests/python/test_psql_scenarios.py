@@ -42,7 +42,7 @@ from utils import free_port
 
 PORT = free_port()
 PG_HOST = "127.0.0.1"
-PG_PORT = 5432
+PG_PORT = utils.PG_PORT
 DIRECT_DB = "shard0"
 SCENARIOS = pathlib.Path(__file__).resolve().parent.parent / "psql"
 REPO = SCENARIOS.parent.parent

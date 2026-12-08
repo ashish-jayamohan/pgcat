@@ -26,7 +26,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 PORT = free_port()
-PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
+PG_PORT = utils.PG_PORT
 DB = "copy_db"
 ROWS = "copy_rows"
 FORBIDDEN = "copy_forbidden"

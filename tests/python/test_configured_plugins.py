@@ -30,12 +30,13 @@ from otlp import (  # noqa: F401
 PORT = free_port()
 RELOAD_PORT = free_port()
 BINARY = os.environ.get(
-    "PGCAT_CONFIGURED_PLUGIN_BINARY", "./target/debug/examples/configured_plugin"
+    "PGCAT_CONFIGURED_PLUGIN_BINARY",
+    str(utils.REPO_ROOT / "target/debug/examples/configured_plugin"),
 )
-STANDALONE = os.environ.get("PGCAT_BINARY", "./target/debug/pgcat")
+STANDALONE = utils.PGCAT_BINARY
 # Core's own build, whichever binary PGCAT_BINARY runs the other tests
 # against: a build that adds its own plugins can run this file with its own.
-CORE = os.environ.get("PGCAT_CORE_BINARY", "./target/debug/pgcat")
+CORE = os.environ.get("PGCAT_CORE_BINARY", utils.PGCAT_BINARY)
 SENTINEL = "configured-plugin-sentinel-5f0c"
 pytestmark = pytest.mark.skipif(
     os.environ.get("PGCAT_TEST_PLUGINS") != "1",
@@ -57,7 +58,7 @@ password = "sharding_user"
 pool_size = 1
 
 [pools.{name}.shards.0]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{utils.PG_HOST}", {utils.PG_PORT}, "primary"]]
 database = "shard0"
 """
     if section is not None:

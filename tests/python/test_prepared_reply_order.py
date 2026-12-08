@@ -14,7 +14,7 @@ import utils
 from utils import free_port, frontend
 
 PORT = free_port()
-PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
+PG_PORT = utils.PG_PORT
 DB = "reply_order_db"
 
 CONFIG = f"""

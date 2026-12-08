@@ -61,7 +61,7 @@ pool_size = 1
 statement_timeout = 0
 
 [pools.{DB}.shards.0]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{utils.PG_HOST}", {utils.PG_PORT}, "primary"]]
 database = "shard0"
 
 [pools.{SESSION_DB}]
@@ -82,7 +82,7 @@ pool_size = 1
 statement_timeout = 0
 
 [pools.{SESSION_DB}.shards.0]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{utils.PG_HOST}", {utils.PG_PORT}, "primary"]]
 database = "shard0"
 
 [pools.{PLAIN_DB}]
@@ -95,7 +95,7 @@ pool_size = 1
 statement_timeout = 0
 
 [pools.{PLAIN_DB}.shards.0]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{utils.PG_HOST}", {utils.PG_PORT}, "primary"]]
 database = "shard0"
 """
 
@@ -125,7 +125,9 @@ def shows(rows, value):
 
 
 def superuser():
-    conn = psycopg2.connect("postgres://postgres:postgres@127.0.0.1:5432/shard0")
+    conn = psycopg2.connect(
+        f"postgres://{utils.PG_SUPERUSER}:{utils.PG_SUPERUSER_PASSWORD}@{utils.PG_HOST}:{utils.PG_PORT}/shard0"
+    )
     conn.autocommit = True
     return conn
 
@@ -959,7 +961,9 @@ def test_set_config_of_the_identity_is_refused(pgcat):
     # The server logs a statement it fails, as it would these: once it has
     # logged one sent straight to it after them, it would have logged them.
     canary = f"canary-{uuid.uuid4()}"
-    direct = psycopg2.connect("postgres://sharding_user:sharding_user@127.0.0.1:5432/shard0")
+    direct = psycopg2.connect(
+        f"postgres://sharding_user:sharding_user@{utils.PG_HOST}:{utils.PG_PORT}/shard0"
+    )
     with pytest.raises(psycopg2.Error) as unknown:
         direct.cursor().execute(f"SELECT set_config('pgcat_identity', '{canary}', false)")
     assert unknown.value.pgcode == "42704"

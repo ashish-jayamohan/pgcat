@@ -33,7 +33,7 @@ pytestmark = pytest.mark.skipif(
 PORT = free_port()
 METRICS_PORT = free_port(max_port=32767)
 # The Postgres the pools connect to (the repo fixtures use 5432).
-PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
+PG_PORT = utils.PG_PORT
 DB = "observed_db"
 # Observing, without the query parser.
 UNPARSED_DB = "observed_unparsed_db"

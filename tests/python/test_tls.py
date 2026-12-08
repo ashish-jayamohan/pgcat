@@ -7,8 +7,8 @@ import pytest
 
 import utils
 
-CERTIFICATE = os.path.abspath(".circleci/server.cert")
-KEY = os.path.abspath(".circleci/server.key")
+CERTIFICATE = str(utils.REPO_ROOT / ".circleci/server.cert")
+KEY = str(utils.REPO_ROOT / ".circleci/server.key")
 
 
 def config(port, certificate=CERTIFICATE, key=KEY):
@@ -27,7 +27,7 @@ password = "sharding_user"
 pool_size = 2
 
 [pools.sharded_db.shards.0]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{utils.PG_HOST}", {utils.PG_PORT}, "primary"]]
 database = "shard0"
 """
 

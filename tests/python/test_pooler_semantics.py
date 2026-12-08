@@ -27,7 +27,7 @@ from utils import free_port
 PSQL = utils.find_psql()
 
 PORT = free_port()
-PG = "postgres://postgres:postgres@127.0.0.1:5432/shard0"
+PG = f"postgres://{utils.PG_SUPERUSER}:{utils.PG_SUPERUSER_PASSWORD}@{utils.PG_HOST}:{utils.PG_PORT}/shard0"
 CONNECT_TIMEOUT_MS = 500
 IDLE_IN_TRANSACTION_MS = 1500
 SERVER_LIFETIME_MS = 300
@@ -48,7 +48,7 @@ pool_size = {pool_size}
 statement_timeout = {statement_timeout}
 
 [pools.{name}.shards.0]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{utils.PG_HOST}", {utils.PG_PORT}, "primary"]]
 database = "shard0"
 """
 
@@ -582,7 +582,7 @@ def test_a_lost_server_reply_is_fatal_connection_failure(pgcat):
 # are the other startup parameters pgcat doesn't track. As on Postgres, each
 # client gets its own startup settings, on any server connection, in either
 # pool mode.
-DIRECT = "postgres://sharding_user:sharding_user@127.0.0.1:5432/shard0"
+DIRECT = f"postgres://sharding_user:sharding_user@{utils.PG_HOST}:{utils.PG_PORT}/shard0"
 OPTIONS = (
     r"-c geqo=off -c statement_timeout=5min --work-mem=7MB -c DateStyle=German"
     r" -c search_path=public,\ pg_catalog"

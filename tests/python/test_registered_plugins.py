@@ -14,7 +14,8 @@ from utils import free_port
 
 PORT = free_port()
 BINARY = os.environ.get(
-    "PGCAT_REGISTERED_PLUGIN_BINARY", "./target/debug/examples/registered_plugin"
+    "PGCAT_REGISTERED_PLUGIN_BINARY",
+    str(utils.REPO_ROOT / "target/debug/examples/registered_plugin"),
 )
 pytestmark = pytest.mark.skipif(
     os.environ.get("PGCAT_TEST_PLUGINS") != "1",
@@ -40,7 +41,7 @@ password = "sharding_user"
 pool_size = 1
 
 [pools.registration.shards.0]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{utils.PG_HOST}", {utils.PG_PORT}, "primary"]]
 database = "shard0"
 """
 
@@ -284,7 +285,9 @@ SYNC = utils.frontend(b"S", b"")
 @pytest.fixture(scope="module")
 def policy_pgcat():
     # Created directly on the server: table_access refuses the blocked table.
-    connection = psycopg2.connect("postgres://sharding_user:sharding_user@127.0.0.1:5432/shard0")
+    connection = psycopg2.connect(
+        f"postgres://sharding_user:sharding_user@{utils.PG_HOST}:{utils.PG_PORT}/shard0"
+    )
     try:
         connection.autocommit = True
         with connection.cursor() as cursor:

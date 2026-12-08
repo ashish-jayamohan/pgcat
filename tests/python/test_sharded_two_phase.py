@@ -8,7 +8,19 @@ import time
 import psycopg
 import pytest
 
-from sharded import PG_HOST, PG_PORT, PIPELINED, PROTOCOLS, SCHEMA, SHARDS, Sharded, rows, running
+from sharded import (
+    PG_HOST,
+    PG_PORT,
+    PIPELINED,
+    PROTOCOLS,
+    SCHEMA,
+    SHARDS,
+    SUPERUSER,
+    SUPERUSER_PASSWORD,
+    Sharded,
+    rows,
+    running,
+)
 from utils import admin_reload
 
 NAME = "twophase"
@@ -105,11 +117,11 @@ def unusable_decisions(cluster):
     """The decisions' table is there on the deciding shard, but the pool's
     user may not write it."""
     shard = SHARDS - 1
-    with cluster.shard(shard, user="postgres", password="postgres") as conn:
+    with cluster.shard(shard, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
         conn.execute(f"DROP TABLE IF EXISTS {DECISIONS}")
         conn.execute(f"CREATE TABLE {DECISIONS} (id uuid PRIMARY KEY, pool text NOT NULL)")
     yield
-    with cluster.shard(shard, user="postgres", password="postgres") as conn:
+    with cluster.shard(shard, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
         conn.execute(f"DROP TABLE {DECISIONS}")
         conn.execute(f"CREATE TABLE {DECISIONS} (id uuid PRIMARY KEY, pool text NOT NULL)")
         conn.execute(f"ALTER TABLE {DECISIONS} OWNER TO sharding_user")
@@ -145,7 +157,7 @@ def test_first_transactions_at_once_all_make_the_decisions_table(cluster):
             customers.append([key for (key,) in found])
     for round in range(5):
         for shard in range(SHARDS):
-            with cluster.shard(shard, user="postgres", password="postgres") as conn:
+            with cluster.shard(shard, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
                 conn.execute(f"DROP TABLE IF EXISTS {DECISIONS}")
         ready = threading.Barrier(clients)
         errors = []
@@ -185,7 +197,7 @@ def test_another_object_by_the_decisions_table_name_fails_the_commit_with_its_ow
             customers.append(conn.execute("SELECT customer_id FROM customers ORDER BY 1 LIMIT 1").fetchone()[0])
     try:
         for shard in range(SHARDS):
-            with cluster.shard(shard, user="postgres", password="postgres") as conn:
+            with cluster.shard(shard, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
                 conn.execute(f"DROP TABLE IF EXISTS {DECISIONS}")
                 conn.execute(f"CREATE DOMAIN {DECISIONS} AS integer")
         with cluster.connect() as conn:
@@ -198,7 +210,7 @@ def test_another_object_by_the_decisions_table_name_fails_the_commit_with_its_ow
         assert error.value.sqlstate == "42710"
     finally:
         for shard in range(SHARDS):
-            with cluster.shard(shard, user="postgres", password="postgres") as conn:
+            with cluster.shard(shard, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
                 conn.execute(f"DROP DOMAIN IF EXISTS {DECISIONS}")
     assert cluster.prepared_transactions() == []
     cluster.check_data()
@@ -221,7 +233,7 @@ def decisions_restored(cluster):
     let it run."""
     yield
     for shard in range(SHARDS):
-        with cluster.shard(shard, user="postgres", password="postgres") as conn:
+        with cluster.shard(shard, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
             if conn.execute(f"SELECT to_regclass('{DECISIONS}')").fetchone() == (None,):
                 conn.execute(f"CREATE TABLE {DECISIONS} (id uuid PRIMARY KEY, pool text NOT NULL)")
                 conn.execute(f"ALTER TABLE {DECISIONS} OWNER TO sharding_user")
@@ -284,7 +296,7 @@ def one_shard(request):
     name = f"{NAME}_one{'_2pc' if two_phase else ''}"
     sharded = Sharded(name, two_phase_commit=two_phase).create(SCHEMA)
     sharded.pgcat.write_config(sharded.config.split(f"\n[pools.{name}.shards.1]")[0])
-    with sharded.shard(0, user="postgres", password="postgres") as conn:
+    with sharded.shard(0, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
         conn.execute(f"DROP ROLE IF EXISTS {OWNER}")
         conn.execute(f"CREATE ROLE {OWNER}")
         conn.execute(f"GRANT {OWNER} TO sharding_user")
@@ -293,7 +305,7 @@ def one_shard(request):
         with running(sharded) as cluster:
             yield cluster, two_phase
     finally:
-        with sharded.shard(0, user="postgres", password="postgres") as conn:
+        with sharded.shard(0, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
             conn.execute(f"DROP OWNED BY {OWNER}")
             conn.execute(f"DROP ROLE {OWNER}")
 
@@ -424,7 +436,7 @@ def test_a_commit_that_times_out_ends_as_the_decision_says(cluster, cluster_with
     to commit, rolled back if its connection was ended first."""
     decider = SHARDS - 1
     score = -40003
-    with cluster.shard(decider, user="postgres", password="postgres") as conn:
+    with cluster.shard(decider, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
         conn.execute(
             "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql "
             "AS 'BEGIN PERFORM pg_sleep(3); RETURN NULL; END'"
@@ -444,7 +456,7 @@ def test_a_commit_that_times_out_ends_as_the_decision_says(cluster, cluster_with
                 conn.execute("COMMIT")
             assert error.value.sqlstate == "40003"
         if not decider_commits:
-            with cluster.shard(decider, user="postgres", password="postgres") as conn:
+            with cluster.shard(decider, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
                 ended = conn.execute(
                     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                     "WHERE datname = current_database() AND query = 'COMMIT'"
@@ -452,7 +464,7 @@ def test_a_commit_that_times_out_ends_as_the_decision_says(cluster, cluster_with
             assert ended == [(True,)]
         wait_for(lambda: cluster.prepared_transactions() == [], seconds=40)
     finally:
-        with cluster.shard(decider, user="postgres", password="postgres") as conn:
+        with cluster.shard(decider, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
             conn.execute("DROP TRIGGER slow_commit ON customers")
             conn.execute("DROP FUNCTION slow_commit()")
     if decider_commits:
@@ -484,7 +496,7 @@ def left_committed(cluster, cluster_with_timeout):
     decider = SHARDS - 1
     score = -40004
     cluster.stop()
-    with cluster.shard(decider, user="postgres", password="postgres") as conn:
+    with cluster.shard(decider, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
         conn.execute(
             "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql "
             "AS 'BEGIN PERFORM pg_sleep(3); RETURN NULL; END'"
@@ -513,7 +525,7 @@ def left_committed(cluster, cluster_with_timeout):
             conn.execute("UPDATE customers SET score = %s WHERE customer_id = ANY(%s)", (score, customers))
         yield
     finally:
-        with cluster.shard(decider, user="postgres", password="postgres") as conn:
+        with cluster.shard(decider, user=SUPERUSER, password=SUPERUSER_PASSWORD) as conn:
             conn.execute("DROP TRIGGER slow_commit ON customers")
             conn.execute("DROP FUNCTION slow_commit()")
         cluster_with_timeout.start()

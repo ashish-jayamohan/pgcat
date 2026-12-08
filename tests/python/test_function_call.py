@@ -16,10 +16,10 @@ import psycopg
 import pytest
 
 import utils
-from utils import free_port
+from utils import PG_HOST, PG_PORT, PG_SUPERUSER, PG_SUPERUSER_PASSWORD, free_port
 
 PORT = free_port()
-PSQL = os.path.join(os.environ.get("PG_BIN", "/usr/lib/postgresql/14/bin"), "psql")
+PSQL = utils.find_psql() or "psql"
 # int4pl(int4, int4), the function behind +, at the same OID on every Postgres.
 INT4PL = 177
 
@@ -41,7 +41,7 @@ statement_timeout = 0
     for i, database in enumerate(shards):
         config += f"""
 [pools.{name}.shards.{i}]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{PG_HOST}", {PG_PORT}, "primary"]]
 database = "{database}"
 """
     return config
@@ -75,7 +75,11 @@ POOLS = ["call_session", "call_tx"]
 
 def postgres():
     return psycopg.connect(
-        "host=127.0.0.1 port=5432 dbname=shard0 user=postgres password=postgres",
+        host=PG_HOST,
+        port=PG_PORT,
+        dbname="shard0",
+        user=PG_SUPERUSER,
+        password=PG_SUPERUSER_PASSWORD,
         autocommit=True,
     )
 
@@ -83,7 +87,7 @@ def postgres():
 # A pool whose reads go to a replica: the same Postgres a second time. Each
 # server has its own connection (pool_size = 1), so the backend pid says which
 # of the two ran a statement.
-REPLICA_POOL = """
+REPLICA_POOL = f"""
 [pools.call_replica]
 pool_mode = "transaction"
 query_parser_enabled = false
@@ -96,7 +100,7 @@ pool_size = 1
 statement_timeout = 0
 
 [pools.call_replica.shards.0]
-servers = [["127.0.0.1", 5432, "primary"], ["127.0.0.1", 5432, "replica"]]
+servers = [["{PG_HOST}", {PG_PORT}, "primary"], ["{PG_HOST}", {PG_PORT}, "replica"]]
 database = "shard0"
 """
 

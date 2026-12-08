@@ -70,13 +70,15 @@ pool_size = 1
 statement_timeout = 0
 
 [pools.{DB}.shards.0]
-servers = [["127.0.0.1", 5432, "primary"]]
+servers = [["{utils.PG_HOST}", {utils.PG_PORT}, "primary"]]
 database = "shard0"
 """
 
 
 def superuser():
-    conn = psycopg2.connect("postgres://postgres:postgres@127.0.0.1:5432/shard0")
+    conn = psycopg2.connect(
+        f"postgres://{utils.PG_SUPERUSER}:{utils.PG_SUPERUSER_PASSWORD}@{utils.PG_HOST}:{utils.PG_PORT}/shard0"
+    )
     conn.autocommit = True
     return conn
 
@@ -92,7 +94,9 @@ def pgcat():
     conn.close()
 
     # Created directly on the server, so the plugin doesn't see it.
-    conn = psycopg2.connect("postgres://sharding_user:sharding_user@127.0.0.1:5432/shard0")
+    conn = psycopg2.connect(
+        f"postgres://sharding_user:sharding_user@{utils.PG_HOST}:{utils.PG_PORT}/shard0"
+    )
     conn.autocommit = True
     conn.cursor().execute(
         """

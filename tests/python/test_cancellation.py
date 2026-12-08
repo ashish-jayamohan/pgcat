@@ -18,8 +18,9 @@ import utils
 @pytest.fixture(params=[False, True], ids=["ssl_declined_prefer", "tls_verify_full"])
 def cancel_listener(request, tmp_path):
     binary = utils.PGCAT_BINARY
-    backend_port = int(os.environ.get("PGCAT_TEST_POSTGRES_PORT", "5432"))
-    backend_password = os.environ.get("PGCAT_TEST_POSTGRES_PASSWORD", "postgres")
+    backend_port = utils.PG_PORT
+    backend_user = utils.PG_SUPERUSER
+    backend_password = utils.PG_SUPERUSER_PASSWORD
     port = utils.free_port()
 
     tls_config = ""
@@ -68,13 +69,13 @@ admin_password = "fixture"
 pool_mode = "transaction"
 default_role = "primary"
 [pools.postgres.users.0]
-username = "postgres"
+username = {json.dumps(backend_user)}
 password = {json.dumps(backend_password)}
 pool_size = 2
 min_pool_size = 0
 [pools.postgres.shards.0]
 database = "postgres"
-servers = [["127.0.0.1", {backend_port}, "primary"]]
+servers = [["{utils.PG_HOST}", {backend_port}, "primary"]]
 """
     )
     with (tmp_path / "pgcat.log").open("w") as log:
@@ -89,7 +90,7 @@ servers = [["127.0.0.1", {backend_port}, "primary"]]
                 except OSError:
                     assert time.monotonic() < deadline, "fixture PgCat did not start"
                     time.sleep(0.01)
-            yield port, context, backend_port, backend_password
+            yield port, context, backend_port, backend_user, backend_password
         finally:
             if process.poll() is None:
                 process.send_signal(signal.SIGINT)
@@ -101,13 +102,13 @@ servers = [["127.0.0.1", {backend_port}, "primary"]]
 
 
 def test_asyncpg_cancel_stops_backend_after_ssl_request(cancel_listener):
-    port, ssl_context, backend_port, password = cancel_listener
+    port, ssl_context, backend_port, user, password = cancel_listener
 
     async def run():
         observer = await asyncpg.connect(
-            host="127.0.0.1",
+            host=utils.PG_HOST,
             port=backend_port,
-            user="postgres",
+            user=user,
             password=password,
             database="postgres",
             ssl=False,
@@ -119,7 +120,7 @@ def test_asyncpg_cancel_stops_backend_after_ssl_request(cancel_listener):
             conn = await asyncpg.connect(
                 host="localhost",
                 port=port,
-                user="postgres",
+                user=user,
                 password=password,
                 database="postgres",
                 ssl=ssl_context or "prefer",

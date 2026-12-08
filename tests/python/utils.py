@@ -28,12 +28,12 @@ PG_SUPERUSER_PASSWORD = os.environ.get("PGCAT_TEST_PG_SUPERUSER_PASSWORD", "post
 
 def _pgcat_start(config_path: str):
     pg_cat_send_signal(signal.SIGTERM)
-    os.system(f"./target/debug/pgcat {config_path} &")
+    os.system(f"{PGCAT_BINARY} {config_path} &")
     time.sleep(2)
 
 
 def pgcat_start():
-    _pgcat_start(config_path='.circleci/pgcat.toml')
+    _pgcat_start(config_path=str(REPO_ROOT / ".circleci/pgcat.toml"))
 
 
 def pgcat_generic_start(config: str):
@@ -128,7 +128,7 @@ def cleanup_conn(conn: psycopg2.extensions.connection, cur: psycopg2.extensions.
 # PGCAT_BINARY runs PgcatProcess tests against another build of the server,
 # such as an embedding executable, as test_cancellation.py already allows. The
 # shared pgcat helpers on 6432 above always run ./target/debug/pgcat.
-PGCAT_BINARY = os.environ.get("PGCAT_BINARY", "./target/debug/pgcat")
+PGCAT_BINARY = os.environ.get("PGCAT_BINARY", str(REPO_ROOT / "target/debug/pgcat"))
 
 # Freshly linked debug binaries (~430 MB with DWARF) can take 15-40s on their
 # first execve on macOS while the OS verifies the binary before main() runs;
