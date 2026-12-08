@@ -206,3 +206,43 @@ def test_pipelined_reset_followed_by_parse(pgcat, reset_sql):
     with psycopg.connect(dsn(), autocommit=True, prepare_threshold=0) as c2:
         assert c2.execute(after_sql).fetchone() == (expected_val,)
 
+
+
+def server_cache_stats():
+    """The pool's only server connection's prepared-statement eviction count
+    and cache size, as SHOW SERVERS reports them."""
+    admin = f"host=127.0.0.1 port={PORT} dbname=pgcat user=admin_user password=admin_pass"
+    with psycopg.connect(admin, autocommit=True) as conn:
+        cursor = conn.execute("SHOW SERVERS")
+        columns = [column.name for column in cursor.description]
+        (row,) = [row for row in cursor.fetchall() if row[columns.index("database_name")] == DB]
+    return (
+        int(row[columns.index("prepare_cache_eviction")]),
+        int(row[columns.index("prepare_cache_size")]),
+    )
+
+
+def test_a_new_parse_after_a_pipelined_reset_evicts_nothing(pgcat):
+    """A Parse after DEALLOCATE ALL in the same batch, of a statement the server
+    connection doesn't have, is no eviction: the server keeps just that one."""
+    sock, message = raw_connect()
+    try:
+        sock.sendall(parse("s_old", "SELECT 'parsed before'::text") + SYNC)
+        assert answer(message)[0] == []
+        evictions, _ = server_cache_stats()
+
+        sock.sendall(
+            parse("s_drop", "DEALLOCATE ALL")
+            + bind("s_drop")
+            + execute()
+            + parse("s_new", "SELECT 'never parsed before'::text")
+            + bind("s_new")
+            + execute()
+            + SYNC
+        )
+        errors, rows = answer(message)
+        assert errors == []
+        assert rows == ["never parsed before"]
+        assert server_cache_stats() == (evictions, 1)
+    finally:
+        sock.close()

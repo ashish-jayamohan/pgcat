@@ -6620,7 +6620,9 @@ where
                         }
                     };
 
-                    if dropped {
+                    // Only a statement the server connection has is removed:
+                    // removing counts as an eviction in its stats.
+                    if dropped && server.has_prepared_statement(&parse.name) {
                         server.remove_prepared_statement_from_cache(&parse.name);
                     }
                     dropped |= drops_statements(parse.query());
