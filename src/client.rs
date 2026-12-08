@@ -6677,6 +6677,9 @@ where
                     }
 
                     if let Some(statement) = metadata {
+                        // A Bind of a DEALLOCATE ALL parsed in an earlier batch
+                        // drops the statements as a Parse of it would.
+                        dropped |= drops_statements(statement.1.query());
                         self.ensure_prepared_statement_is_on_server(
                             statement, pool, server, address,
                         )

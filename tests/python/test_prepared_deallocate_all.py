@@ -246,3 +246,36 @@ def test_a_new_parse_after_a_pipelined_reset_evicts_nothing(pgcat):
         assert server_cache_stats() == (evictions, 1)
     finally:
         sock.close()
+
+
+def test_a_bind_of_a_reset_parsed_earlier_sends_a_later_parse_again(pgcat):
+    """DEALLOCATE ALL run by a Bind of a statement parsed in an earlier batch
+    drops the server's statements: a Parse after it in the same batch, of SQL
+    the server connection had, must reach the server before its Bind does."""
+    sql = "SELECT 'parsed again'::text"
+    sock, message = raw_connect()
+    try:
+        sock.sendall(
+            parse("s_reset_earlier", "DEALLOCATE ALL")
+            + parse("s_had", sql)
+            + bind("s_had")
+            + execute()
+            + SYNC
+        )
+        errors, rows = answer(message)
+        assert errors == []
+        assert rows == ["parsed again"]
+
+        sock.sendall(
+            bind("s_reset_earlier")
+            + execute()
+            + parse("s_again", sql)
+            + bind("s_again")
+            + execute()
+            + SYNC
+        )
+        errors, rows = answer(message)
+        assert errors == []
+        assert rows == ["parsed again"]
+    finally:
+        sock.close()
