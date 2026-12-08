@@ -32,6 +32,13 @@ const GROUP: usize = 1024 * 1024;
 const PORTABLE: &str =
     "SET datestyle = ISO; SET intervalstyle = postgres; SET extra_float_digits = 3";
 
+/// Starts each transaction that writes moved rows on a new shard, when the
+/// resharding's user may set it: the rows are written as a subscription
+/// writes them, so only `ENABLE REPLICA` and `ENABLE ALWAYS` triggers fire,
+/// and foreign keys aren't checked again. It's local to the transaction: a
+/// connection the pool gives a client next has the role it had.
+pub const REPLICA: &str = "SET LOCAL session_replication_role = replica";
+
 /// The columns of each table, in order, that aren't dropped or generated:
 /// the table's oid, schema and name, the column's name, and whether it's
 /// one of those that identify a row, which are those of the table's replica
@@ -49,7 +56,8 @@ const COLUMNS: &str = "SELECT c.oid, n.nspname, c.relname, a.attname, \
 
 /// Moves the rows of `source`'s shard `shard` to `target`, the pool of the
 /// new shards, and keeps them in step, saying how far it is in `progress`.
-/// It returns only when it can't go on, with why.
+/// The rows are written there in `replica` role: see `REPLICA`. It returns
+/// only when it can't go on, with why.
 ///
 /// Dropped at any point, it leaves nothing that holds the source's WAL: its
 /// replication slot is temporary, and goes with its connection. It leaves
@@ -59,8 +67,9 @@ pub async fn replicate(
     target: &ConnectionPool,
     shard: usize,
     progress: &Progress,
+    replica: bool,
 ) -> Error {
-    let Err(err) = follow(source, target, shard, progress).await;
+    let Err(err) = follow(source, target, shard, progress, replica).await;
     err
 }
 
@@ -69,6 +78,7 @@ async fn follow(
     target: &ConnectionPool,
     shard: usize,
     progress: &Progress,
+    replica: bool,
 ) -> Result<Infallible, Error> {
     let settings = &source.settings;
     let key = settings.automatic_sharding_key.as_ref();
@@ -118,7 +128,7 @@ async fn follow(
     let create = format!("CREATE_REPLICATION_SLOT {slot} TEMPORARY LOGICAL pgoutput USE_SNAPSHOT");
     run(&mut source, &create).await?;
     for table in &tables {
-        copy(&mut source, target, &shards, table, progress).await?;
+        copy(&mut source, target, &shards, table, progress, replica).await?;
     }
     run(&mut source, "COMMIT").await?;
 
@@ -146,7 +156,7 @@ async fn follow(
         };
         let Some(message) = message else {
             if whole {
-                commit(target, changes.take()).await?;
+                commit(target, changes.take(), replica).await?;
                 applied = read;
                 progress.applied.store(applied, Relaxed);
             }
@@ -185,11 +195,17 @@ async fn copy(
     shards: &NewShards,
     table: &Relation,
     progress: &Progress,
+    replica: bool,
 ) -> Result<(), Error> {
     let copy = format!("COPY {} ({})", name(table), columns(table));
     let mut servers = Vec::new();
     for shard in 0..target.shards() {
         let mut server = target.primary(shard).await?;
+        // A connection dropped before the COMMIT is in a transaction: the
+        // pool closes it, and the role goes with it.
+        if replica {
+            run(&mut server, &format!("BEGIN; {REPLICA}")).await?;
+        }
         run(&mut server, &format!("{copy} FROM STDIN")).await?;
         servers.push(server);
     }
@@ -228,17 +244,28 @@ async fn copy(
         if let Some(error) = server.reply().await? {
             return Err(refusal(&error));
         }
+        if replica {
+            run(server, "COMMIT").await?;
+        }
     }
     Ok(())
 }
 
 /// Makes the changes of the source's transactions: each new shard runs its
-/// statements as one transaction.
-async fn commit(target: &ConnectionPool, statements: Vec<String>) -> Result<(), Error> {
+/// statements as one transaction, in `replica` role first if `replica`.
+async fn commit(
+    target: &ConnectionPool,
+    statements: Vec<String>,
+    replica: bool,
+) -> Result<(), Error> {
     let changed = statements.iter().enumerate();
     let changed = changed.filter(|(_, statements)| !statements.is_empty());
     let committed = changed.map(|(shard, statements)| async move {
-        run(&mut *target.primary(shard).await?, statements).await
+        let statements = match replica {
+            true => format!("{REPLICA};\n{statements}"),
+            false => statements.clone(),
+        };
+        run(&mut *target.primary(shard).await?, &statements).await
     });
     try_join_all(committed).await?;
     Ok(())
