@@ -139,7 +139,9 @@ path = "tests/fixtures/wasm_guest_build.rs"
 
 [features]
 # Compiles in `plugins::testing`, a plugin used by the integration tests to
-# exercise the plugin hooks. Never enable it in production builds.
+# exercise the plugin hooks. Never enable it in production builds; even when
+# compiled in, `[plugins.testing]` refuses to load unless `PGCAT_TEST_PLUGINS=1`
+# is set in the environment.
 test-plugins = []
 # Compiles in DataFusion, which answers the statements for every shard that
 # the shards' replies don't add up to: joins, GROUP BY, ORDER BY, windows.

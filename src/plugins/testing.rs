@@ -7,6 +7,42 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
+use log::{error, warn};
+
+/// Environment variable that must be set to `"1"` before `[plugins.testing]` is
+/// allowed to load. This prevents a binary built with `--features test-plugins`
+/// or `--all-features` from activating the test-only plugin in production.
+pub const ENABLE_ENV: &str = "PGCAT_TEST_PLUGINS";
+
+/// Whether the process environment explicitly allows the test-only plugin.
+pub fn allowed_by_env() -> bool {
+    std::env::var(ENABLE_ENV).as_deref() == Ok("1")
+}
+
+/// Refuse `[plugins.testing]` unless `PGCAT_TEST_PLUGINS=1` is set, and log a
+/// prominent warning when the plugin is enabled.
+pub fn validate_config(enabled: bool) -> Result<(), Error> {
+    validate_config_with(enabled, allowed_by_env())
+}
+
+fn validate_config_with(enabled: bool, allowed: bool) -> Result<(), Error> {
+    if !allowed {
+        error!(
+            "plugins.testing is compiled in for tests only and refuses to load unless {}=1 is set in the environment",
+            ENABLE_ENV
+        );
+        return Err(Error::BadConfig);
+    }
+
+    if enabled {
+        warn!(
+            "plugins.testing is enabled via {}=1; this plugin is for tests only and must never be used in production",
+            ENABLE_ENV
+        );
+    }
+
+    Ok(())
+}
 
 use crate::{
     config::{Testing as TestingConfig, TestingCopyParam},
@@ -359,5 +395,18 @@ impl StatementHooks for DropLastColumn {
         }
 
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn testing_plugin_refuses_to_load_without_env_opt_in() {
+        assert_eq!(validate_config_with(true, false), Err(Error::BadConfig));
+        assert_eq!(validate_config_with(false, false), Err(Error::BadConfig));
+        assert_eq!(validate_config_with(true, true), Ok(()));
+        assert_eq!(validate_config_with(false, true), Ok(()));
     }
 }

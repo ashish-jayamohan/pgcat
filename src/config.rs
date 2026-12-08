@@ -2094,9 +2094,21 @@ impl Config {
             if let Some(ref access) = global.table_access {
                 access.validate()?;
             }
+            #[cfg(any(test, feature = "test-plugins"))]
+            if let Some(ref testing) = global.testing {
+                crate::plugins::testing::validate_config(testing.enabled)?;
+            }
         }
 
         for (name, pool) in self.pools.iter_mut() {
+            #[cfg(any(test, feature = "test-plugins"))]
+            if let Some(testing) = pool.plugins.as_ref().and_then(|own| own.testing.as_ref()) {
+                if let Err(err) = crate::plugins::testing::validate_config(testing.enabled) {
+                    error!("Error in pool {{ {} }}", name);
+                    return Err(err);
+                }
+            }
+
             if let Err(err) = pool.validate_with_plugins(self.plugins.as_ref(), plugins) {
                 error!("Error in pool {{ {} }}", name);
                 return Err(err);
@@ -3005,6 +3017,59 @@ mod test {
             pool.validate(None).is_err(),
             "expected empty reshard.shards to be rejected"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_testing_plugin_requires_env_opt_in() {
+        let env_var = crate::plugins::testing::ENABLE_ENV;
+        let previous = std::env::var_os(env_var);
+
+        let mut config = Config {
+            plugins: Some(Plugins {
+                testing: Some(Testing {
+                    enabled: true,
+                    ..Testing::default()
+                }),
+                ..Plugins::default()
+            }),
+            ..Config::default()
+        };
+
+        let mut pool_config = Config {
+            pools: HashMap::from([(
+                "db".to_string(),
+                Pool {
+                    query_parser_enabled: true,
+                    plugins: Some(Plugins {
+                        testing: Some(Testing {
+                            enabled: true,
+                            ..Testing::default()
+                        }),
+                        ..Plugins::default()
+                    }),
+                    ..Pool::default()
+                },
+            )]),
+            ..Config::default()
+        };
+
+        std::env::remove_var(env_var);
+        assert!(config.validate().is_err());
+        assert!(pool_config.validate().is_err());
+
+        std::env::set_var(env_var, "0");
+        assert!(config.validate().is_err());
+        assert!(pool_config.validate().is_err());
+
+        std::env::set_var(env_var, "1");
+        assert!(config.validate().is_ok());
+        assert!(pool_config.validate().is_ok());
+
+        match previous {
+            Some(value) => std::env::set_var(env_var, value),
+            None => std::env::remove_var(env_var),
+        }
     }
 
     #[test]
