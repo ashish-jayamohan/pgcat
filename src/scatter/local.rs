@@ -1372,13 +1372,6 @@ fn strip_c_collation(statement: &mut datafusion::sql::parser::Statement) {
     });
 }
 
-/// Rewrites `RIGHT JOIN ... USING (c)` and `FULL JOIN ... USING (c)` into
-/// explicit `ON l.c = r.c` joins and replaces unqualified references to `c` with
-/// `r.c` (RIGHT) or `COALESCE(l.c, r.c)` (FULL). DataFusion's planner otherwise
-/// projects only the left side's column for outer `USING` joins.
-///
-/// `SELECT *` over such a join is refused: its columns would have to be
-/// listed to merge them, and DataFusion's would be wrong.
 /// Refuses a RIGHT or FULL join with USING or NATURAL that is still one
 /// after `rewrite_outer_using`, as in parentheses, in a set operation inside
 /// another, or in a subquery of an expression. DataFusion's answer would
@@ -1442,6 +1435,13 @@ fn refuse_outer_using(statement: &datafusion::sql::parser::Statement) -> Result<
     Ok(())
 }
 
+/// Rewrites `RIGHT JOIN ... USING (c)` and `FULL JOIN ... USING (c)` into
+/// explicit `ON l.c = r.c` joins and replaces unqualified references to `c` with
+/// `r.c` (RIGHT) or `COALESCE(l.c, r.c)` (FULL). DataFusion's planner otherwise
+/// projects only the left side's column for outer `USING` joins.
+///
+/// `SELECT *` over such a join is refused: its columns would have to be
+/// listed to merge them, and DataFusion's would be wrong.
 fn rewrite_outer_using(statement: &mut datafusion::sql::parser::Statement) -> Result<()> {
     use datafusion::sql::sqlparser::ast as sqla;
 
@@ -1554,11 +1554,31 @@ fn rewrite_select_outer_using(
     let mut replaced: BTreeMap<String, sqla::Expr> = BTreeMap::new();
     for twj in &mut select.from {
         let left_alias = factor_alias(&twj.relation);
+        let mut rewritten = false;
         for join in &mut twj.joins {
             let right_alias = factor_alias(&join.relation);
             let (is_full, constraint) = match &mut join.join_operator {
                 sqla::JoinOperator::RightOuter(c) | sqla::JoinOperator::Right(c) => (false, c),
                 sqla::JoinOperator::FullOuter(c) => (true, c),
+                // After a rewritten join, the left side has the column of
+                // both its sides, and DataFusion can't tell which one a
+                // USING or NATURAL join means: Postgres means the merged
+                // one, which only an outer join rewritten here has.
+                sqla::JoinOperator::Join(c)
+                | sqla::JoinOperator::Inner(c)
+                | sqla::JoinOperator::Left(c)
+                | sqla::JoinOperator::LeftOuter(c)
+                    if rewritten
+                        && matches!(
+                            c,
+                            sqla::JoinConstraint::Using(_) | sqla::JoinConstraint::Natural
+                        ) =>
+                {
+                    return plan_err!(
+                        "a JOIN with USING or NATURAL after a RIGHT or FULL JOIN ... USING is \
+                         not supported across shards: join with ON"
+                    );
+                }
                 _ => continue,
             };
             let sqla::JoinConstraint::Using(cols) = constraint else {
@@ -1626,6 +1646,7 @@ fn rewrite_select_outer_using(
             }
             if let Some(on) = on_expr {
                 *constraint = sqla::JoinConstraint::On(on);
+                rewritten = true;
             }
         }
     }
@@ -3535,6 +3556,45 @@ mod tests {
             assert!(why.starts_with(&with_sqlstate(UNSUPPORTED, "")), "{why}");
             assert!(why.contains("join with ON"), "{sql}: {why}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_join_using_after_an_outer_join_using_is_refused() {
+        // The answers of a statement over a, b and c, each with a column x.
+        async fn xs(sql: &str) -> Result<Vec<String>, String> {
+            let cols = [("x", TEXT_OID, -1)];
+            let mut local = described(local(sql, MEMORY), &[("x", TEXT_OID, -1)]);
+            local.ask().await;
+            reply(&mut local, [columns(&cols), columns(&cols), columns(&cols)]).unwrap();
+            for (_, read) in local.ask().await {
+                let rows: &[&str] = if read.contains("\"a\"") {
+                    &["left_only", "both"]
+                } else if read.contains("\"b\"") {
+                    &["both", "right_only"]
+                } else {
+                    &["both", "right_only", "c_only"]
+                };
+                reply(&mut local, rows.iter().map(|x| row(x)))?;
+            }
+            local.ask().await;
+            answer(&mut local).await.map(|(_, rows)| rows)
+        }
+        // These failed with DataFusion's "Ambiguous reference to unqualified
+        // field x", where Postgres joins c on the merged x.
+        for sql in [
+            "SELECT x FROM a RIGHT JOIN b USING (x) JOIN c USING (x) ORDER BY 1",
+            "SELECT x FROM a RIGHT JOIN b USING (x) LEFT JOIN c USING (x) ORDER BY 1",
+            "SELECT x FROM a FULL JOIN b USING (x) JOIN c USING (x) ORDER BY 1",
+            "SELECT x FROM a RIGHT JOIN b USING (x) NATURAL JOIN c ORDER BY 1",
+        ] {
+            let why = xs(sql).await.unwrap_err();
+            assert!(why.starts_with(&with_sqlstate(UNSUPPORTED, "")), "{why}");
+            assert!(why.contains("join with ON"), "{sql}: {why}");
+        }
+        // An outer join after one is rewritten on the merged column too.
+        let sql = "SELECT x FROM a FULL JOIN b USING (x) FULL JOIN c USING (x) ORDER BY 1";
+        let all = ["both", "c_only", "left_only", "right_only"];
+        assert_eq!(xs(sql).await, Ok(all.map(String::from).to_vec()));
     }
 
     /// A function that takes a while, and keeps the names of the threads
