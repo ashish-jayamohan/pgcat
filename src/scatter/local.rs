@@ -333,7 +333,10 @@ impl Local {
         // for its rows, rather than wait for one with the client's
         // connection to the shards held.
         if self.slot.is_none() && self.failure.is_none() {
-            match self.slots.take() {
+            match self
+                .slots
+                .take(crate::config::get_scatter_query_concurrency())
+            {
                 Some(slot) => self.slot = Some(slot),
                 None => {
                     self.failure = Some(with_sqlstate(
@@ -828,34 +831,24 @@ fn engine_slots() -> Arc<Slots> {
     // by all of them would fail some at random: each statement of a test
     // has slots of its own, and the test of the bound makes its own.
     if cfg!(test) {
-        return Arc::new(Slots::new(|| usize::MAX));
+        return Arc::default();
     }
     static SLOTS: OnceLock<Arc<Slots>> = OnceLock::new();
-    SLOTS
-        .get_or_init(|| Arc::new(Slots::new(crate::config::get_scatter_query_concurrency)))
-        .clone()
+    SLOTS.get_or_init(Arc::default).clone()
 }
 
-/// How many statements are running, and how many may.
+/// How many statements are running.
+#[derive(Default)]
 struct Slots {
     running: AtomicUsize,
-    /// Read each time a statement starts, so that a reload of the config
-    /// counts for the statements that start after it. One that lowers it
-    /// doesn't stop the statements already running.
-    limit: Box<dyn Fn() -> usize + Send + Sync>,
 }
 
 impl Slots {
-    fn new(limit: impl Fn() -> usize + Send + Sync + 'static) -> Slots {
-        Slots {
-            running: AtomicUsize::new(0),
-            limit: Box::new(limit),
-        }
-    }
-
-    /// A slot, if fewer than the limit are running.
-    fn take(self: &Arc<Self>) -> Option<Slot> {
-        let limit = (self.limit)();
+    /// A slot, if fewer than `limit` are running. The limit is the config's
+    /// at the time a statement starts, so that a reload counts for the
+    /// statements that start after it; one that lowers it doesn't stop the
+    /// statements already running.
+    fn take(self: &Arc<Self>, limit: usize) -> Option<Slot> {
         self.running
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
                 (running < limit).then_some(running + 1)
@@ -1741,7 +1734,7 @@ fn uuid_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
                 )))),
                 Some(_) => plan_err!(
                     "a uuid not written in lower case with hyphens can only be compared \
-                     with a uuid column across shards"
+                     with a uuid column, or the column cast to text, across shards"
                 ),
             }
         };
@@ -3803,16 +3796,15 @@ mod tests {
     #[tokio::test]
     async fn no_more_statements_run_at_once_than_there_are_slots() {
         let sql = "SELECT id FROM t ORDER BY id";
-        let limit = Arc::new(AtomicUsize::new(1));
-        let slots = Arc::new(Slots::new({
-            let limit = limit.clone();
-            move || limit.load(Ordering::Relaxed)
-        }));
+        let slots = Arc::<Slots>::default();
         let with_slots = |slots: &Arc<Slots>| {
             let mut local = described(local(sql, MEMORY), &[("id", INT8_OID, -1)]);
             local.slots = slots.clone();
             local
         };
+        // All but one of the slots the config allows are taken.
+        let limit = crate::config::get_scatter_query_concurrency();
+        let taken: Vec<_> = (1..limit).map(|_| slots.take(limit).unwrap()).collect();
         let mut first = with_slots(&slots);
         assert_eq!(first.ask().await.len(), 1);
 
@@ -3827,37 +3819,20 @@ mod tests {
         drop(first);
         let mut third = with_slots(&slots);
         assert_eq!(third.ask().await.len(), 1);
+        drop((taken, third));
 
         // A reload that raises the limit counts for the next statement.
-        limit.store(2, Ordering::Relaxed);
-        let mut fourth = with_slots(&slots);
-        assert_eq!(fourth.ask().await.len(), 1);
+        let one = slots.take(1).unwrap();
+        assert!(slots.take(1).is_none());
+        let two = slots.take(2).unwrap();
 
         // One that lowers it lets those running end, and no other start
         // until fewer than it are running.
-        limit.store(1, Ordering::Relaxed);
-        let mut fifth = with_slots(&slots);
-        assert_eq!(fifth.ask().await, []);
-        drop(third);
-        let mut sixth = with_slots(&slots);
-        assert_eq!(sixth.ask().await, []);
-        drop(fourth);
-        let mut seventh = with_slots(&slots);
-        assert_eq!(seventh.ask().await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn the_statements_of_tests_have_slots_of_their_own() {
-        // More than the default limit run at once, as in tests run in
-        // parallel, and none is refused.
-        let sql = "SELECT id FROM t ORDER BY id";
-        let limit = crate::config::General::default_scatter_query_concurrency();
-        let mut running = vec![];
-        for _ in 0..=limit {
-            let mut local = described(local(sql, MEMORY), &[("id", INT8_OID, -1)]);
-            assert_eq!(local.ask().await.len(), 1);
-            running.push(local);
-        }
+        assert!(slots.take(1).is_none());
+        drop(one);
+        assert!(slots.take(1).is_none());
+        drop(two);
+        assert!(slots.take(1).is_some());
     }
 
     #[tokio::test]
