@@ -48,11 +48,11 @@ use bytes::{Bytes, BytesMut};
 
 use super::super::gather::{is_number, quotient};
 use super::super::Aggregate;
-use super::{
-    avg_result_oid, is_direct_key_oid, is_float_oid, is_text_oid, Condition, Key, Sorted, DATE_OID,
-    DYNAMIC_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID,
+use super::{avg_result_oid, is_direct_key_oid, is_text_oid, Condition, Key, Sorted, DYNAMIC_OID};
+use crate::codec::{
+    convert, DATE_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID,
+    TIMESTAMPTZ_OID, TIMESTAMP_OID,
 };
-use crate::codec::{convert, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID};
 use crate::messages::{with_sqlstate, BindParams, DataRow, FieldDescription, RowDescription};
 use crate::plugins::{LIMIT_EXCEEDED, OUT_OF_RANGE, PROTOCOL_VIOLATION, UNSUPPORTED};
 
@@ -171,9 +171,8 @@ impl Merge {
                 // Postgres returns `numeric` for `avg` over integer columns even when `sum` is `bigint`.
                 for at in &self.plan.averages {
                     if let Some(field) = description.fields.get_mut(*at) {
-                        let oid = avg_result_oid(field.type_oid);
-                        if field.type_oid != oid {
-                            (field.type_oid, field.type_size) = (oid, -1);
+                        if field.type_oid != FLOAT8_OID {
+                            (field.type_oid, field.type_size) = (NUMERIC_OID, -1);
                         }
                     }
                 }
@@ -587,7 +586,7 @@ fn values((a_type, a): (i32, String), (b_type, b): (i32, String)) -> Option<Orde
     if !is_number(a_type) && !is_number(b_type) {
         return Some(a.as_bytes().cmp(b.as_bytes()));
     }
-    if is_float_oid(a_type) || is_float_oid(b_type) {
+    if matches!(a_type, FLOAT4_OID | FLOAT8_OID) || matches!(b_type, FLOAT4_OID | FLOAT8_OID) {
         let (a, b) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
         return Some(cmp_floats(a, b));
     }

@@ -10,11 +10,11 @@ use super::expr::{
     self, cast_type_oid, column, expr_key, expr_to_sql, expr_type, named, output, quoted,
     sorts_by_value, stars, tables_of, target, unwrap_c_collate, Column,
 };
-use super::{
-    is_direct_key_oid, is_text_oid, send, Condition, Key, Sorted, DATE_OID, DYNAMIC_OID,
-    TIMESTAMPTZ_OID, TIMESTAMP_OID,
+use super::{is_direct_key_oid, is_text_oid, send, Condition, Key, Sorted, DYNAMIC_OID};
+use crate::codec::{
+    BOOL_OID, DATE_OID, FLOAT4_OID, INT2_OID, INT4_OID, INT8_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID,
+    UUID_OID,
 };
-use crate::codec::{BOOL_OID, FLOAT4_OID, INT2_OID, INT4_OID, INT8_OID, UUID_OID};
 use crate::query_router::node;
 use crate::schema::Schema;
 use crate::sql::{self, ast, Statement};

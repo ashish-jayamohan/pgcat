@@ -633,7 +633,7 @@ pub(super) mod tests {
     use super::*;
     use crate::messages::{bind_complete, parse_complete, ready_for_query, FieldDescription};
 
-    const TIMESTAMP_OID: i32 = 1114;
+    use crate::codec::TIMESTAMP_OID;
 
     fn description(types: &[i32]) -> BytesMut {
         let field = |type_oid: &i32| FieldDescription {

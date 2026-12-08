@@ -15,8 +15,8 @@ pub use plan::{plan, plan_whole};
 
 use super::{Aggregate, Count};
 use crate::codec::{
-    BOOL_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID, TEXT_OID,
-    UUID_OID, VARCHAR_OID,
+    BOOL_OID, DATE_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID,
+    TEXT_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID, UUID_OID, VARCHAR_OID,
 };
 use crate::query_router::node;
 use crate::sql::{ast, Statement};
@@ -25,9 +25,6 @@ use expr::last;
 /// Sentinel OID for an expression whose concrete numeric type is learned from
 /// the shards' `RowDescription`.
 const DYNAMIC_OID: i32 = 0;
-const DATE_OID: i32 = 1082;
-const TIMESTAMP_OID: i32 = 1114;
-const TIMESTAMPTZ_OID: i32 = 1184;
 
 fn is_text_oid(type_oid: i32) -> bool {
     matches!(type_oid, TEXT_OID | VARCHAR_OID)
@@ -38,10 +35,6 @@ fn is_direct_key_oid(type_oid: i32) -> bool {
         type_oid,
         INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID | UUID_OID | BOOL_OID
     )
-}
-
-fn is_float_oid(type_oid: i32) -> bool {
-    matches!(type_oid, FLOAT4_OID | FLOAT8_OID)
 }
 
 fn avg_result_oid(type_oid: i32) -> i32 {

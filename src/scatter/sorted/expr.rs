@@ -4,10 +4,10 @@
 //! schema-verified column references or inferred Postgres type OIDs and render them back to SQL.
 
 use super::super::gather::is_number;
-use super::{is_text_oid, DATE_OID, DYNAMIC_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID};
+use super::{is_text_oid, DYNAMIC_OID};
 use crate::codec::{
-    BOOL_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID, TEXT_OID,
-    UUID_OID, VARCHAR_OID,
+    BOOL_OID, DATE_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, NUMERIC_OID,
+    TEXT_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID, UUID_OID, VARCHAR_OID,
 };
 use crate::query_router::node;
 use crate::schema::Schema;
@@ -103,7 +103,10 @@ pub(super) fn expr_key<'a>(
 const NULL_OID: i32 = -1;
 
 fn is_numeric_oid(oid: i32) -> bool {
-    oid == DYNAMIC_OID || is_number(oid)
+    matches!(
+        oid,
+        DYNAMIC_OID | INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID | FLOAT4_OID | FLOAT8_OID
+    )
 }
 
 fn promote_numeric(a: Option<i32>, b: Option<i32>) -> i32 {
@@ -237,7 +240,7 @@ pub(super) fn expr_type(
                                 INT8_OID | NUMERIC_OID => Some(NUMERIC_OID),
                                 FLOAT4_OID => Some(FLOAT4_OID),
                                 FLOAT8_OID => Some(FLOAT8_OID),
-                                0 => Some(0),
+                                DYNAMIC_OID => Some(DYNAMIC_OID),
                                 _ => None,
                             },
                             _ => None,
@@ -248,7 +251,7 @@ pub(super) fn expr_type(
                             [arg] => match expr_type(arg.node.as_ref()?, tables, schema, true)? {
                                 INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID => Some(NUMERIC_OID),
                                 FLOAT4_OID | FLOAT8_OID => Some(FLOAT8_OID),
-                                0 => Some(0),
+                                DYNAMIC_OID => Some(DYNAMIC_OID),
                                 _ => None,
                             },
                             _ => None,
@@ -291,7 +294,7 @@ pub(super) fn expr_type(
                     match arg_types[0] {
                         FLOAT4_OID => Some(FLOAT4_OID),
                         FLOAT8_OID => Some(FLOAT8_OID),
-                        _ => Some(0),
+                        _ => Some(DYNAMIC_OID),
                     }
                 }
                 "nullif" if arg_types.len() == 2 => unify_types(arg_types),
@@ -326,11 +329,12 @@ pub(super) fn expr_type(
                     }
                     Some(promote_numeric(left, right))
                 }
-                "||" => {
-                    let (left, right) = (left?, right?);
-                    let text_or_null = |oid| oid == NULL_OID || is_text_oid(oid);
-                    (text_or_null(left) && text_or_null(right)).then_some(TEXT_OID)
-                }
+                "||" => match (left?, right?) {
+                    (TEXT_OID | VARCHAR_OID | NULL_OID, TEXT_OID | VARCHAR_OID | NULL_OID) => {
+                        Some(TEXT_OID)
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         }
@@ -373,7 +377,7 @@ pub(super) fn expr_type(
             Val::Boolval(_) => Some(BOOL_OID),
             _ => None,
         },
-        Statement::ParamRef(_) => Some(0),
+        Statement::ParamRef(_) => Some(DYNAMIC_OID),
         _ => None,
     }
 }
@@ -645,7 +649,7 @@ pub(super) fn stars(value: &Statement) -> bool {
 
 /// Returns Postgres's implicit output column name for an unaliased target expression,
 /// or `""` for wildcards and `None` for expressions whose implicit name is not tracked here.
-pub(super) fn last_of(value: &Statement) -> Option<&str> {
+fn last_of(value: &Statement) -> Option<&str> {
     match value {
         Statement::ColumnRef(column) => Some(last(&column.fields)),
         Statement::CollateClause(collate) => last_of(node(&collate.arg)?),
