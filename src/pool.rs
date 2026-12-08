@@ -930,12 +930,30 @@ impl ConnectionPool {
         role: Option<Role>,         // primary or replica
         client_stats: &ClientStats, // client id
     ) -> Result<(PooledConnection, Address), Error> {
+        self.get_beside(shard, role, client_stats, false).await
+    }
+
+    /// `get`, for a client that `holds` a server of this pool, and keeps it
+    /// until it has this one too: a transaction on several shards, say. A
+    /// pause doesn't make it wait, as the pause waits for the server it
+    /// holds. That's safe as long as the client gives back none of the
+    /// servers of the transaction or statement until it has committed on
+    /// all of them. `held` adds up the shards one at a time, so it can miss
+    /// the server taken here and still read zero once the client gives the
+    /// others back, but by then everything the client wrote is committed.
+    pub async fn get_beside(
+        &self,
+        shard: Option<usize>,
+        role: Option<Role>,
+        client_stats: &ClientStats,
+        holds: bool,
+    ) -> Result<(PooledConnection, Address), Error> {
         loop {
             let (server, address) = self.checkout(shard, role, client_stats).await?;
 
             // See `held` and `retire`: whether it's paused is read first.
             fence(Ordering::SeqCst);
-            let paused = self.paused();
+            let paused = self.paused() && !holds;
             let retired = self.retired.load(Ordering::SeqCst);
             if !paused && !retired {
                 return Ok((server, address));
@@ -1794,6 +1812,45 @@ mod tests {
 
         pool.resume();
         assert!(!pool.paused());
+    }
+
+    #[tokio::test]
+    async fn test_a_paused_pool_gives_a_client_that_holds_a_server_of_it_another() {
+        use crate::pool::connections::tests::{answering, options, pool};
+
+        let address = answering(|_| Vec::new());
+        let two = Options {
+            max_size: 2,
+            ..options()
+        };
+        let pool = ConnectionPool {
+            databases: Arc::new(vec![vec![pool(address.clone(), two)]]),
+            addresses: Arc::new(vec![vec![address]]),
+            banlist: Arc::new(RwLock::new(vec![HashMap::new()])),
+            ..Default::default()
+        };
+        let stats = ClientStats::default();
+        let held = pool.get(Some(0), None, &stats).await.unwrap();
+        pool.pause();
+
+        // One that holds none waits, and gives back what it took meanwhile.
+        let waiting = pool.get(Some(0), None, &stats);
+        assert!(tokio::time::timeout(Duration::from_millis(200), waiting)
+            .await
+            .is_err());
+        assert_eq!(pool.held(), 1);
+
+        // The pause waits for the one held: its client isn't made to wait.
+        let beside = pool.get_beside(Some(0), None, &stats, true);
+        let beside = tokio::time::timeout(Duration::from_secs(1), beside).await;
+        let beside = beside.expect("it waited for the pause").unwrap();
+        assert_eq!(pool.held(), 2);
+        drop((held, beside));
+        assert_eq!(pool.held(), 0);
+
+        // A retired pool gives it none either.
+        pool.retire();
+        assert!(pool.get_beside(Some(0), None, &stats, true).await.is_err());
     }
 
     #[test]

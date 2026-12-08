@@ -51,12 +51,14 @@ pub const DECISIONS: &str = "public.pgcat_decisions";
 /// Makes `DECISIONS` where it isn't. Not with `CREATE TABLE IF NOT EXISTS`,
 /// which a user who may not create tables can't run even when it's there.
 /// A transaction that makes it at the same time as another fails on the
-/// catalog's unique index once the other commits: then it's there.
+/// catalog's unique index once the other commits: then it's there. If it
+/// still isn't, the name is another object's, and that error is the one.
 const DECISIONS_TABLE: &str = "DO $$ BEGIN \
     IF to_regclass('public.pgcat_decisions') IS NULL THEN \
     CREATE TABLE public.pgcat_decisions (id uuid PRIMARY KEY, pool text NOT NULL); \
     END IF; \
-    EXCEPTION WHEN unique_violation OR duplicate_table THEN NULL; END $$";
+    EXCEPTION WHEN unique_violation OR duplicate_table OR duplicate_object THEN \
+    IF to_regclass('public.pgcat_decisions') IS NULL THEN RAISE; END IF; END $$";
 
 /// The id of the database that asks, which no other database of its
 /// cluster has.

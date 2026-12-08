@@ -940,7 +940,8 @@ where
     write_all_half(stream, &res).await
 }
 
-/// Pause a pool. It won't pass any more queries to the backends.
+/// Pause a pool. It won't pass any more queries to the backends, but a
+/// client in a transaction finishes it.
 async fn pause<T>(stream: &mut T, tokens: Vec<&str>) -> Result<(), Error>
 where
     T: tokio::io::AsyncWrite + std::marker::Unpin,

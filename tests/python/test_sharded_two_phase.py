@@ -179,6 +179,33 @@ def test_first_transactions_at_once_all_make_the_decisions_table(cluster):
     cluster.check_data()
 
 
+def test_another_object_by_the_decisions_table_name_fails_the_commit_with_its_own_error(cluster):
+    """Not as if the table were there: its insert would only say it isn't."""
+    customers = []
+    for shard in range(SHARDS):
+        with cluster.shard(shard) as conn:
+            customers.append(conn.execute("SELECT customer_id FROM customers ORDER BY 1 LIMIT 1").fetchone()[0])
+    try:
+        for shard in range(SHARDS):
+            with cluster.shard(shard, user="postgres", password="postgres") as conn:
+                conn.execute(f"DROP TABLE IF EXISTS {DECISIONS}")
+                conn.execute(f"CREATE DOMAIN {DECISIONS} AS integer")
+        with cluster.connect() as conn:
+            conn.autocommit = True
+            conn.execute("BEGIN")
+            for key in customers:
+                conn.execute("UPDATE customers SET score = -1 WHERE customer_id = %s", (key,))
+            with pytest.raises(psycopg.Error) as error:
+                conn.execute("COMMIT")
+        assert error.value.sqlstate == "42710"
+    finally:
+        for shard in range(SHARDS):
+            with cluster.shard(shard, user="postgres", password="postgres") as conn:
+                conn.execute(f"DROP DOMAIN IF EXISTS {DECISIONS}")
+    assert cluster.prepared_transactions() == []
+    cluster.check_data()
+
+
 def test_a_client_cant_name_the_decisions(cluster):
     """Deleting a decision would turn a commit into a rollback."""
     with cluster.connect() as conn:

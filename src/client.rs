@@ -1654,8 +1654,11 @@ where
             // and an Execute, Sync or Flush pgcat answers itself needs no checkout.
             // Or what verifies identities: an Execute may set one verified before.
             // A paused pool may come back with other shards: the statement is
-            // routed after the wait, for the shards it will run on.
-            pool.wait_paused().await;
+            // routed after the wait, for the shards it will run on. A client
+            // in a transaction holds servers the pause waits for: it goes on.
+            if self.distributed.is_none() {
+                pool.wait_paused().await;
+            }
             if matches!(message[0], b'Q' | b'P' | b'B' | b'E' | b'S' | b'H')
                 && pools_generation() != pool_generation
             {
@@ -1876,8 +1879,11 @@ where
                 _ => (),
             }
 
-            // Check if the pool is paused and wait until it's resumed.
-            pool.wait_paused().await;
+            // Check if the pool is paused and wait until it's resumed: unless
+            // the client is in a transaction, whose servers the pause waits for.
+            if self.distributed.is_none() {
+                pool.wait_paused().await;
+            }
 
             // Refresh pool information, something might have changed.
             self.pools_generation = pools_generation();
@@ -1901,7 +1907,14 @@ where
             let cursor = if batch { self.portal_shard()? } else { None };
             let shard = cursor.or(query_router.shard());
             let Some((mut reference, address)) = self
-                .take(&mut query_router, &pool, shard, message[0], replanned)
+                .take(
+                    &mut query_router,
+                    &pool,
+                    shard,
+                    message[0],
+                    replanned,
+                    false,
+                )
                 .await?
             else {
                 continue;
@@ -2842,7 +2855,9 @@ where
     /// A server of `shard` for the client's message with this `code`: as
     /// `check_out`, but in a transaction pgcat keeps, it's the one the
     /// transaction has there. A shard that has none joins: its server
-    /// begins the transaction as the others did.
+    /// begins the transaction as the others did. `beside`: the client
+    /// holds other servers of the pool meanwhile, as a statement on several
+    /// shards does.
     async fn take(
         &mut self,
         query_router: &mut QueryRouter,
@@ -2850,11 +2865,12 @@ where
         shard: Option<usize>,
         code: u8,
         replanned: bool,
+        beside: bool,
     ) -> Result<Option<(PooledConnection, Address)>, Error> {
         let Some(transaction) = &mut self.distributed else {
             let role = query_router.role();
             return self
-                .check_out(query_router, pool, shard, role, code, replanned)
+                .check_out(query_router, pool, shard, role, code, replanned, beside)
                 .await;
         };
         // A statement that names no shard runs on one that's in.
@@ -2870,10 +2886,11 @@ where
         }
 
         let joining = transaction.joining();
+        let beside = beside || !transaction.held.is_empty();
         // What it reads may be what it wrote.
         let primary = Some(Role::Primary);
         let Some((mut server, address)) = self
-            .check_out(query_router, pool, shard, primary, code, replanned)
+            .check_out(query_router, pool, shard, primary, code, replanned, beside)
             .await?
         else {
             return Ok(None);
@@ -2918,7 +2935,9 @@ where
 
     /// Check a server of `shard` with this `role` out of the pool for the
     /// client's message with this `code`. `None` if there's none, or what
-    /// was planned can't run anymore: the client was told.
+    /// was planned can't run anymore: the client was told. A pause doesn't
+    /// hold up a client that holds another server of the pool, `beside`.
+    #[allow(clippy::too_many_arguments)]
     async fn check_out(
         &mut self,
         query_router: &mut QueryRouter,
@@ -2927,6 +2946,7 @@ where
         role: Option<Role>,
         code: u8,
         mut replanned: bool,
+        beside: bool,
     ) -> Result<Option<(PooledConnection, Address)>, Error> {
         debug!("Waiting for connection from pool");
         if !self.admin {
@@ -2934,7 +2954,8 @@ where
         }
 
         // Grab a server from the pool.
-        let (mut reference, address) = match pool.get(shard, role, &self.stats).await {
+        let checkout = pool.get_beside(shard, role, &self.stats, beside);
+        let (mut reference, address) = match checkout.await {
             Ok(conn) => {
                 debug!("Got connection from pool");
                 conn
@@ -3166,8 +3187,9 @@ where
                         Part::Query(_) => b'Q',
                         Part::Batch(_) => b'S',
                     };
+                    let beside = !servers.is_empty() || !writers.is_empty();
                     let Some(server) = self
-                        .take(query_router, pool, Some(shard), code, replanned)
+                        .take(query_router, pool, Some(shard), code, replanned, beside)
                         .await?
                     else {
                         refused = true;
