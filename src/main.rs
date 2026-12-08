@@ -72,7 +72,7 @@ use pgcat::stats::{Collector, Reporter, REPORTER};
 /// The stack of a thread of the runtime. Tokio's own 2 MiB are for a release
 /// build: in a debug build pgcat's frames take most of them, and too few are
 /// left for a statement that nests its subqueries.
-const THREAD_STACK: usize = if cfg!(debug_assertions) {
+pub(crate) const THREAD_STACK: usize = if cfg!(debug_assertions) {
     8 << 20
 } else {
     2 << 20

@@ -427,22 +427,20 @@ impl Local {
         // spilling has started so operators get the full memory budget, and
         // switch equijoins to SortMergeJoin so they can spill too.
         // Spilling writes files, so it runs on a thread that may block.
-        if self.asked.is_empty() && self.disk_limit > 0 {
+        // The check is quick, and only writing the files needs a thread
+        // that may block: nothing spills while this statement plans.
+        let spilling = || {
+            self.reads
+                .lock()
+                .values()
+                .any(|read| !read.spilled.is_empty())
+        };
+        if self.asked.is_empty() && self.disk_limit > 0 && spilling() {
             let (reads, env) = (self.reads.clone(), self.context.runtime_env());
-            let spilled = on_engine_blocking(move || {
-                let mut reads = reads.lock();
-                let spilling = reads.values().any(|read| !read.spilled.is_empty());
-                if spilling {
-                    spill_buffered(env, &mut reads)?;
-                }
-                Ok(spilling)
-            })
-            .await?;
-            if spilled {
-                self.kept = 0;
-                self.memory.try_resize(0)?;
-                self.spill_joins.store(true, Ordering::Relaxed);
-            }
+            on_engine_blocking(move || spill_buffered(env, &mut reads.lock())).await?;
+            self.kept = 0;
+            self.memory.try_resize(0)?;
+            self.spill_joins.store(true, Ordering::Relaxed);
         }
         // Planning how it runs finds the reads it makes (`Remote::scan`).
         let plan = physical_plan(plan.clone(), state).await?;
@@ -801,17 +799,19 @@ impl Local {
 fn engine() -> &'static Runtime {
     static ENGINE: OnceLock<Runtime> = OnceLock::new();
     ENGINE.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(2, |threads| threads.get());
+        // Each statement runs as one partition, so it keeps one thread busy
+        // at a time: more threads than statements may run would be idle.
+        // A reload of `scatter_query_concurrency` doesn't change them.
+        let cores = std::thread::available_parallelism().map_or(2, |threads| threads.get());
+        let threads = cores
+            .min(crate::config::get_scatter_query_concurrency())
+            .max(1);
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
             .thread_name(ENGINE_THREAD)
             // As much stack as the threads of pgcat's own runtime have: a
             // statement that nests its subqueries takes much of it.
-            .thread_stack_size(if cfg!(debug_assertions) {
-                8 << 20
-            } else {
-                2 << 20
-            })
+            .thread_stack_size(crate::upstream_main::THREAD_STACK)
             .enable_all()
             .build()
             .expect("the query engine's runtime can't start")
