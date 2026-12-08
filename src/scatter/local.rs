@@ -88,6 +88,13 @@ const CATALOG: &str = "pgcat";
 const NO_SCHEMA: &str = "";
 /// How many rows of a shard's reply are a batch of DataFusion's at most.
 const BATCH: usize = 8192;
+/// How much stack DataFusion's expression planner, optimizer and SQL parser
+/// keep in a debug build before they go on on a new one, and how large the
+/// new one is. The 128 KiB they keep by default are too little there: what
+/// they call between two checks takes more in a debug build, and a nested
+/// query ran off the end of a client's stack.
+const DEBUG_STACK_KEPT: usize = 1 << 20;
+const DEBUG_STACK_NEW: usize = 4 << 20;
 
 /// A statement that DataFusion answers in pgcat.
 pub struct Local {
@@ -187,6 +194,10 @@ impl Local {
         memory: usize,
         disk: u64,
     ) -> Option<Local> {
+        if cfg!(debug_assertions) {
+            recursive::set_minimum_stack_size(DEBUG_STACK_KEPT);
+            recursive::set_stack_allocation_size(DEBUG_STACK_NEW);
+        }
         let spilling = disk > 0;
         let mut config = SessionConfig::new()
             .with_default_catalog_and_schema(CATALOG, NO_SCHEMA)
