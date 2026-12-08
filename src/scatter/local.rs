@@ -38,8 +38,8 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::{SendableRecordBatchStream, SpillFile, TaskContext};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{
-    AggregateUDF, ColumnarValue, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableProviderFilterPushDown,
+    expr, AggregateUDF, ColumnarValue, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder,
+    Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableProviderFilterPushDown,
     TableType, Volatility,
 };
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
@@ -1589,10 +1589,11 @@ const UUID: &str = "pgcat.uuid";
 /// A shard writes a uuid in lower case with hyphens, and DataFusion compares
 /// a uuid column's text as text. A text literal (or parameter) compared with
 /// a uuid column is written the same way first, as Postgres reads it as a
-/// uuid in any of its spellings. One compared with an expression of a uuid
-/// column that isn't the column itself is refused unless it's written that
-/// way already: whether Postgres reads it as a uuid depends on the
-/// expression.
+/// uuid in any of its spellings. One compared with the column cast to text
+/// is compared as text, as Postgres does. One compared with another
+/// expression of the column, such as COALESCE, NULLIF or CASE, which keep
+/// the uuid type in Postgres, is refused unless it's written as a shard
+/// writes it already.
 fn uuid_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|plan| {
         let inputs: Vec<_> = plan
@@ -1609,26 +1610,26 @@ fn uuid_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
             _ => false,
         };
         let has_uuid = |expr: &Expr| expr.exists(|expr| Ok(is_uuid(expr))).unwrap_or(false);
+        let as_text = |expr: &Expr| only_as_text(expr, &is_uuid);
         // `value` as it's compared with `other`.
         let compared = |other: &Expr, value: Expr| -> Result<Expr> {
             let Expr::Literal(ScalarValue::Utf8(Some(text)), metadata) = &value else {
                 return Ok(value);
             };
-            if !has_uuid(other) {
+            if !has_uuid(other) || as_text(other) {
                 return Ok(value);
             }
-            let canonical = convert(UUID_OID, text.as_bytes(), 0, 1)
-                .and_then(|binary| convert(UUID_OID, &binary, 1, 0))
-                .ok()
-                .and_then(|text| String::from_utf8(text).ok());
-            match canonical {
+            match pg_uuid(text) {
                 Some(canonical) if canonical == *text => Ok(value),
                 Some(canonical) if is_uuid(other) => Ok(Expr::Literal(
                     ScalarValue::Utf8(Some(canonical)),
                     metadata.clone(),
                 )),
                 None if !is_uuid(other) => Ok(value),
-                None => plan_err!("invalid input syntax for type uuid: \"{text}\""),
+                None => Err(DataFusionError::External(Box::new(Refusal(
+                    INVALID_TEXT,
+                    format!("invalid input syntax for type uuid: \"{text}\""),
+                )))),
                 Some(_) => plan_err!(
                     "a uuid not written in lower case with hyphens can only be compared \
                      with a uuid column across shards"
@@ -1673,6 +1674,88 @@ fn uuid_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
     })
     .data()
 }
+
+/// Whether every uuid column in `expr` is under a cast to text, so that
+/// Postgres compares what it's in as text.
+fn only_as_text(expr: &Expr, is_uuid: &dyn Fn(&Expr) -> bool) -> bool {
+    match expr {
+        Expr::Cast(expr::Cast { field, .. }) | Expr::TryCast(expr::TryCast { field, .. })
+            if matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) =>
+        {
+            true
+        }
+        expr if is_uuid(expr) => false,
+        expr => {
+            let mut all = true;
+            let _ = expr.apply_children(|child| {
+                all = only_as_text(child, is_uuid);
+                Ok(match all {
+                    true => TreeNodeRecursion::Continue,
+                    false => TreeNodeRecursion::Stop,
+                })
+            });
+            all
+        }
+    }
+}
+
+/// `text` as Postgres reads a uuid, written as it writes one: lower case,
+/// with hyphens. Postgres takes 32 hex digits, with a hyphen after any group
+/// of four but the last, in braces or not, and nothing else.
+fn pg_uuid(text: &str) -> Option<String> {
+    let text = text.as_bytes();
+    let text = match text {
+        [b'{', inner @ .., b'}'] => inner,
+        _ => text,
+    };
+    let mut digits = Vec::with_capacity(32);
+    let mut rest = text;
+    while digits.len() < 32 {
+        let [high, low, tail @ ..] = rest else {
+            return None;
+        };
+        if !high.is_ascii_hexdigit() || !low.is_ascii_hexdigit() {
+            return None;
+        }
+        digits.extend([high.to_ascii_lowercase(), low.to_ascii_lowercase()]);
+        rest = tail;
+        if digits.len() % 4 == 0 && digits.len() < 32 {
+            if let [b'-', tail @ ..] = rest {
+                rest = tail;
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    let digits = String::from_utf8(digits).ok()?;
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &digits[..8],
+        &digits[8..12],
+        &digits[12..16],
+        &digits[16..20],
+        &digits[20..]
+    ))
+}
+
+/// The SQLSTATE of text that isn't a value of its type.
+const INVALID_TEXT: &str = "22P02";
+
+/// A statement the engine refuses, with the SQLSTATE Postgres gives.
+#[derive(Debug)]
+struct Refusal(&'static str, String);
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 /// Rewrites `CAST(x AS int2|int4|int8)` so decimals round half-away-from-zero
 /// and floats round half-to-even (`rint`), matching PostgreSQL instead of
@@ -2577,6 +2660,11 @@ fn failure(error: DataFusionError) -> String {
     if let Some(why) = checked::failure(error.find_root()) {
         return why;
     }
+    if let DataFusionError::External(refused) = error.find_root() {
+        if let Some(Refusal(code, why)) = refused.downcast_ref::<Refusal>() {
+            return with_sqlstate(code, why);
+        }
+    }
     match error.find_root() {
         DataFusionError::ResourcesExhausted(_) => with_sqlstate(
             LIMIT_EXCEEDED,
@@ -3425,8 +3513,10 @@ mod tests {
             local.ask().await;
             reply(&mut local, [columns(&table)]).unwrap();
             for (shard, read) in local.ask().await {
-                // A shard is asked for the uuid as it writes them.
-                assert!(!read.contains("A0EE"), "{read}");
+                // A shard is asked for the uuid as it writes them. One
+                // compared as text may let more rows pass, which DataFusion
+                // filters again.
+                assert!(sql.contains("::text") || !read.contains("A0EE"), "{read}");
                 let rows = match shard {
                     0 => vec![row("1|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")],
                     _ => vec![row(&format!(
@@ -3470,20 +3560,54 @@ mod tests {
             assert_eq!(ids(sql, &params).await, Ok(vec!["1".into()]), "{spelling}");
         }
 
-        // Text that isn't a uuid, and one compared with an expression of a
-        // uuid column, are refused.
-        let unsupported = |why: &str| why.starts_with(&with_sqlstate(UNSUPPORTED, ""));
+        // Postgres reads a uuid with a hyphen after any group of four
+        // digits but the last, in braces or not, and nothing else.
+        let hyphens = "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11";
+        for spelling in [hyphens, &format!("{{{uuid}}}")] {
+            let sql = format!("SELECT id FROM t WHERE u = '{spelling}' ORDER BY id");
+            assert_eq!(ids(&sql, &[]).await, Ok(vec!["1".into()]), "{sql}");
+        }
+        let invalid = |why: &str| why.starts_with(&with_sqlstate(INVALID_TEXT, ""));
+        for spelling in [
+            "zzz",
+            &format!(" {uuid}"),
+            &format!("{uuid} "),
+            "a0eebc99--9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc9-99c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11-",
+            "-a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1",
+        ] {
+            let sql = format!("SELECT id FROM t WHERE u = '{spelling}'");
+            let why = ids(&sql, &[]).await.unwrap_err();
+            assert!(invalid(&why), "{sql}: {why}");
+            assert!(why.contains("invalid input syntax for type uuid"), "{why}");
+        }
+
+        // The column cast to text is compared as text, as Postgres does:
+        // only a literal written as a shard writes it matches.
         for sql in [
-            "SELECT id FROM t WHERE u = 'zzz'".to_string(),
             format!("SELECT id FROM t WHERE u::text = '{upper}'"),
             format!("SELECT id FROM t WHERE lower(u::text) = '{upper}'"),
+            "SELECT id FROM t WHERE u::text = 'zzz'".to_string(),
+        ] {
+            assert_eq!(ids(&sql, &[]).await, Ok(vec![]), "{sql}");
+        }
+        let sql = format!("SELECT id FROM t WHERE lower(u::text) = '{uuid}'");
+        assert_eq!(ids(&sql, &[]).await, Ok(vec!["1".into()]));
+
+        // An expression that keeps the uuid type, compared with a uuid not
+        // written as a shard writes it, is refused.
+        let unsupported = |why: &str| why.starts_with(&with_sqlstate(UNSUPPORTED, ""));
+        for sql in [
+            format!("SELECT id FROM t WHERE coalesce(u, u) = '{upper}'"),
+            format!("SELECT id FROM t WHERE nullif(u, u) = '{upper}'"),
+            format!("SELECT id FROM t WHERE CASE WHEN id > 0 THEN u END = '{upper}'"),
         ] {
             let why = ids(&sql, &[]).await.unwrap_err();
             assert!(unsupported(&why), "{sql}: {why}");
         }
-        // Written as a shard writes it, it's compared as text.
-        let sql = format!("SELECT id FROM t WHERE lower(u::text) = '{uuid}'");
-        assert_eq!(ids(&sql, &[]).await, Ok(vec!["1".into()]));
     }
 
     #[tokio::test]
