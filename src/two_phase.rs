@@ -1,24 +1,106 @@
-//! Two-phase commit of the transactions a statement has open on several
-//! shards, so that all of them commit or none does (`two_phase_commit`).
+//! Two-phase commit for a transaction that pgcat has open on several shards,
+//! so that either every shard commits or none does. It is used when the
+//! pool's `two_phase_commit` setting is on.
 //!
-//! Every shard but the last prepares its transaction (`PREPARE TRANSACTION`),
-//! which it can then still end either way, whatever happens to pgcat or to
-//! itself. The last shard's transaction decides: once it has committed, the
-//! prepared ones are committed, and if it rolled back, so are they.
+//! # Roles
 //!
-//! The deciding transaction first writes a row of a new random id to
-//! `DECISIONS`, and the prepared transactions are named after that id. So
-//! the row is there once the deciding transaction has committed, and never
-//! if it didn't: no pgcat has to remember what was decided, and the id isn't
-//! given again, as a transaction id is when a shard crashes before it
-//! commits. `recover` asks the deciding shard whether the row is there, and
-//! ends as it says the prepared transactions that a pgcat left, having
-//! stopped or lost a server.
+//! One shard's transaction is the decider; the others are participants. The
+//! decider is the last entry of the `writers` slice that every function here
+//! takes. Each participant ends its part with `PREPARE TRANSACTION`, after
+//! which Postgres keeps the transaction on disk, still able to commit or roll
+//! back, even if the connection or the server goes away. The decider is never
+//! prepared: whether its plain `COMMIT` succeeded is the decision for all of
+//! them.
 //!
-//! Preparing takes no wait of its own. The deciding shard is told to write
-//! the row as it begins its transaction (`decide`), and says its id before
-//! any shard writes (`decided`). The others are told to prepare right
-//! behind what they write (`prepare`): only `commit` reads whether they did.
+//! # Order of operations
+//!
+//! 1. `decide` sends the decider an INSERT of a new random id, with the pool's
+//!    name, into the `DECISIONS` table, creating the table first if it is
+//!    missing. The row is part of the decider's transaction.
+//! 2. `decided` reads the decider's reply and builds the decision's name,
+//!    `pgcat_<decider shard>_<system identifier>_<database oid>_<id>`. If
+//!    the INSERT failed, there is no decision and no participant is prepared.
+//! 3. `prepare` sends each participant
+//!    `PREPARE TRANSACTION '<name>_<participant shard>'`. It does not wait for
+//!    the reply.
+//! 4. `commit` reads the participants' replies to their PREPAREs. If one
+//!    failed, or the client's write had failed, the decider is sent
+//!    `ROLLBACK`; otherwise it is sent `COMMIT`.
+//! 5. `commit` then sends every participant `COMMIT PREPARED` or
+//!    `ROLLBACK PREPARED`, to match the decider. If every `COMMIT PREPARED`
+//!    succeeded, it deletes the decision's row.
+//!
+//! The decision becomes durable when the decider's `COMMIT` succeeds: from
+//! then on its row is in `DECISIONS`. If the decider's transaction rolls back
+//! for any reason, the row is never there. The id is random and is never used
+//! again, so a row can't be mistaken for another transaction's decision.
+//!
+//! # Where the client runs these steps
+//!
+//! For a transaction the client began (`BEGIN` across shards), everything
+//! happens at the client's `COMMIT`, in `Client::end_transaction`
+//! (`src/client/cross_shard.rs`): `several_wrote` checks that more than one
+//! shard wrote and moves a shard that wrote to the end to decide, then
+//! `decide`, `decided` and `prepare` run in order, and `Client::end` calls
+//! `commit`.
+//!
+//! For a single statement that writes on several shards outside such a
+//! transaction, the steps are spread over `Client::ask` and `Client::scatter`
+//! (`src/client/scatter.rs`). `ask` sends every shard `BEGIN`, and sends the
+//! decider `decide` right after its BEGIN, before any shard's part. Once the
+//! first parts are sent, it reads the replies to the BEGINs and to `decide`
+//! (`decided`). It sends each participant `prepare` right behind its part,
+//! and counts the replies still to be read. For a COPY, `scatter` sends the
+//! PREPAREs after the end of the copy data instead. `scatter` then calls
+//! `Client::end`, which calls `commit`. If the pool's statement timeout
+//! expires after the decision was made but before `commit` runs, `scatter`
+//! calls `abort`, which reads the replies still in flight and rolls back the
+//! decider and the prepared participants.
+//!
+//! # Timeouts
+//!
+//! With the pool's statement timeout, `commit` gives up waiting for a
+//! participant's PREPARE reply: that server is closed and its query
+//! cancelled, the decider and the other participants roll back, and the
+//! client gets SQLSTATE `57014`. If that participant did prepare, recovery
+//! rolls it back. If the timeout expires while the decider's `COMMIT` is
+//! running, the decider is closed, the client gets SQLSTATE `40003` (the
+//! outcome is unknown), and the participants are sent nothing: recovery ends
+//! them as the decider's outcome says.
+//!
+//! # Recovery
+//!
+//! `start_recovery` runs `recover` on the primary of every shard of every pool
+//! with `two_phase_commit`, when pgcat starts and every `RECOVERY_PERIOD`
+//! after. `recover` lists the transactions named `pgcat_...` that the pool's
+//! user prepared in the pool's database. For each, it asks the shards of the
+//! pool in turn, since the decider's shard number may have changed: only the
+//! database whose system identifier and oid are in the name answers. That
+//! database runs, in a transaction it then rolls back, an INSERT of the
+//! decision's id that does nothing on conflict. A conflict means the decider
+//! committed, and the prepared transaction is committed. No conflict means the
+//! decider's transaction ended without committing, and the prepared
+//! transaction is rolled back. While the decider's transaction is still open,
+//! the INSERT waits for it, for at most a second (`lock_timeout`), and the
+//! prepared transaction is left for a later pass.
+//!
+//! What recovery does for a pgcat or connection lost at each point:
+//!
+//! - Before any PREPARE completed, nothing is prepared: Postgres rolls back
+//!   the open transactions when their connections close.
+//! - After some participants prepared, but before the decider's `COMMIT`:
+//!   the decider's transaction rolls back when its connection closes, so the
+//!   row is not there, and recovery rolls the prepared participants back.
+//! - After the decider's `COMMIT`, before every `COMMIT PREPARED`: the row is
+//!   there, and recovery commits the participants still prepared.
+//! - After every `COMMIT PREPARED`, before the row is deleted: nothing is left
+//!   prepared, and the row stays in `DECISIONS`, unused.
+//!
+//! A prepared transaction that recovery can't end (its name doesn't parse, no
+//! shard answers, or ending it fails) holds its locks. It is logged as a
+//! warning once two passes in a row have left it, because a single pass may
+//! see one that a live `commit` is still ending, and it is counted in
+//! `unresolved_counts` for the metrics.
 
 use bytes::BytesMut;
 use futures::future::join_all;
@@ -37,25 +119,30 @@ use crate::messages::{error_message, simple_query, split_messages, with_sqlstate
 use crate::pool::{get_all_pools, ConnectionPool, PooledConnection};
 use crate::server::parse_query_message;
 
-/// query_canceled: Postgres SQLSTATE for statement timeout.
+/// The SQLSTATE `query_canceled`, which Postgres returns for a statement
+/// timeout or a cancel request.
 const STATEMENT_TIMEOUT: &str = "57014";
-/// statement_completion_unknown: decider COMMIT timed out in flight.
+/// The SQLSTATE `statement_completion_unknown`, sent to the client when the
+/// decider's `COMMIT` timed out, so pgcat can't tell whether it committed.
 const OUTCOME_UNKNOWN: &str = "40003";
+/// The message sent with `OUTCOME_UNKNOWN`.
 const COMMIT_TIMEOUT_UNKNOWN: &str =
     "statement timeout while committing; transaction outcome unknown";
 
-/// How often the pools' shards are asked for prepared transactions to end.
+/// How often recovery looks for prepared transactions to end.
 const RECOVERY_PERIOD: Duration = Duration::from_secs(10);
 
-/// Where the deciding transactions write the ids of their decisions, with
-/// the name of the pool.
+/// The table where each decider writes the id of its decision, with the
+/// pool's name.
 pub const DECISIONS: &str = "public.pgcat_decisions";
 
-/// Makes `DECISIONS` where it isn't. Not with `CREATE TABLE IF NOT EXISTS`,
-/// which a user who may not create tables can't run even when it's there.
-/// A transaction that makes it at the same time as another fails on the
-/// catalog's unique index once the other commits: then it's there. If it
-/// still isn't, the name is another object's, and that error is the one.
+/// Creates `DECISIONS` if it doesn't exist. It doesn't use
+/// `CREATE TABLE IF NOT EXISTS`, which a user without the privilege to create
+/// tables can't run even when the table exists. If two transactions create
+/// the table at the same time, the second fails on the catalog's unique index
+/// once the first commits, and the error is ignored because the table now
+/// exists. If the table still doesn't exist, another object has the name,
+/// and that error is raised.
 const DECISIONS_TABLE: &str = "DO $$ BEGIN \
     IF to_regclass('public.pgcat_decisions') IS NULL THEN \
     CREATE TABLE public.pgcat_decisions (id uuid PRIMARY KEY, pool text NOT NULL); \
@@ -63,20 +150,24 @@ const DECISIONS_TABLE: &str = "DO $$ BEGIN \
     EXCEPTION WHEN unique_violation OR duplicate_table OR duplicate_object THEN \
     IF to_regclass('public.pgcat_decisions') IS NULL THEN RAISE; END IF; END $$";
 
-/// The id of the database that asks, which no other database of its
+/// The oid of the current database, which no other database in the same
 /// cluster has.
 const DATABASE: &str = "(SELECT oid FROM pg_database WHERE datname = current_database())";
 
-/// Whether the transaction that asks has written: it has an id.
+/// Whether the current transaction has written anything: Postgres assigns a
+/// transaction id only once a transaction writes.
 const WROTE: &str = "SELECT txid_current_if_assigned() IS NOT NULL";
 
-/// The names of the transactions that the user prepared here through pgcat.
+/// The names of the transactions that the current user prepared in the
+/// current database through pgcat.
 const PREPARED: &str = "SELECT gid FROM pg_prepared_xacts \
     WHERE left(gid, 6) = 'pgcat_' AND owner = current_user AND database = current_database()";
 
-/// Whether more than one of `servers`, in a transaction, has written: if so,
-/// the last of them that has is put last, to decide. The others need no
-/// two-phase commit, and a transaction that is read only can't decide.
+/// Whether more than one of `servers`, each in a transaction, has written.
+/// The last server that wrote is moved to the end of `servers`, so that it
+/// is the decider: a transaction that only read may be read only, and then
+/// can't write the decision. With one writer or none, two-phase commit isn't
+/// needed.
 pub async fn several_wrote(servers: &mut [(PooledConnection, Address)]) -> Result<bool, Error> {
     for (server, _) in servers.iter_mut() {
         server.send(&simple_query(WROTE)).await?;
@@ -92,9 +183,9 @@ pub async fn several_wrote(servers: &mut [(PooledConnection, Address)]) -> Resul
     Ok(wrote.iter().filter(|wrote| **wrote).count() > 1)
 }
 
-/// Tells the deciding shard, the last of `writers`, to write a decision of
-/// a new id, as its transaction begins: in `DECISIONS`, which it makes if
-/// it's not there yet.
+/// Sends the decider, the last of `writers`, the INSERT of a new decision id
+/// into `DECISIONS`, creating the table first if needed. The reply is read
+/// by `decided`.
 pub async fn decide(writers: &mut [(PooledConnection, Address)]) -> Result<(), Error> {
     let Some((decider, address)) = writers.last_mut() else {
         return Ok(());
@@ -108,9 +199,9 @@ pub async fn decide(writers: &mut [(PooledConnection, Address)]) -> Result<(), E
     decider.send(&simple_query(&deciding)).await
 }
 
-/// Reads what the deciding shard says: the name of its decision,
-/// `pgcat_<shard>_<cluster>_<database>_<id>`, or its error if it couldn't
-/// write it.
+/// Reads the decider's reply to `decide`. Returns the decision's name,
+/// `pgcat_<shard>_<system identifier>_<database oid>_<id>`, or the
+/// decider's error if it couldn't write the decision.
 pub async fn decided(
     writers: &mut [(PooledConnection, Address)],
 ) -> Result<Result<String, BytesMut>, Error> {
@@ -128,7 +219,8 @@ pub async fn decided(
     if let Some(error) = messages.iter().find(|m| m[0] == b'E') {
         return Ok(Err(error.clone()));
     }
-    // The rows come after the table is made.
+    // The reply to the DO block that creates the table comes first; the
+    // INSERT's row comes after it.
     let mut rows: BytesMut = messages
         .into_iter()
         .skip_while(|m| m[0] != b'T')
@@ -138,8 +230,9 @@ pub async fn decided(
     Ok(Ok(format!("pgcat_{}_{}", address.shard, deciding)))
 }
 
-/// Tells `writer`, unless it is the deciding shard, to prepare its
-/// transaction for the decision `name`, once it has run what it was sent.
+/// Sends `writer`, unless it is the decider, `PREPARE TRANSACTION` under the
+/// decision `name`, to run after what it was already sent. The reply is read
+/// by `commit`.
 pub async fn prepare(
     writers: &mut [(PooledConnection, Address)],
     writer: usize,
@@ -155,8 +248,8 @@ pub async fn prepare(
     server.send(&simple_query(&prepare)).await
 }
 
-/// Runs `future` up to `deadline`, returning `Ok(None)` if the deadline
-/// elapsed before it finished.
+/// Runs `future` until `deadline`, returning `Ok(None)` if the deadline
+/// passes first.
 async fn with_deadline<T>(
     deadline: Option<Instant>,
     future: impl Future<Output = Result<T, Error>>,
@@ -170,14 +263,16 @@ async fn with_deadline<T>(
     }
 }
 
-/// Commits the transactions of `writers`, which were told to prepare for
-/// the decision `name`, or rolls all of them back: so if a write `failed`,
-/// of which the client has the error, or a shard can't prepare or commit,
-/// which is the error returned.
+/// Commits the transactions of `writers`, whose participants were sent
+/// `prepare` under the decision `name`, or rolls all of them back. They roll
+/// back if a write `failed`, in which case the client already has the error,
+/// or if a shard can't prepare or the decider can't commit, in which case
+/// that error is returned.
 ///
-/// With `timeout`: expiring while a participant prepares rolls back every
-/// shard and returns `57014`; expiring while the decider's `COMMIT` is in
-/// flight leaves prepared participants for `recover` and returns `40003`.
+/// If `timeout` expires while a participant prepares, every shard rolls back
+/// and the error has SQLSTATE `57014`. If it expires while the decider's
+/// `COMMIT` is running, the prepared participants are left for `recover` and
+/// the error has SQLSTATE `40003`.
 pub async fn commit(
     writers: &mut [(PooledConnection, Address)],
     name: &str,
@@ -222,15 +317,16 @@ pub async fn commit(
         }
     }
 
-    // One that isn't ended here is ended by `recover`. One that didn't
-    // prepare rolled back, and has nothing to end.
+    // A participant that isn't ended here is ended by `recover`. One that
+    // didn't prepare has rolled back already, and has nothing to end.
     let end = match failed || error.is_some() {
         true => "ROLLBACK PREPARED",
         false => "COMMIT PREPARED",
     };
-    // A decision no transaction is prepared for any more is needed by no
-    // recovery. One that recovery ends keeps it: it can't see every shard
-    // that took part.
+    // Once every participant has committed, no recovery needs the decision,
+    // so its row is deleted. Otherwise the row is kept, because recovery
+    // can't tell which shards took part and so can't tell when it is no
+    // longer needed.
     if each(participants, end, name).await && end == "COMMIT PREPARED" {
         let id = name.rsplit('_').next().unwrap_or_default();
         let forget = format!("DELETE FROM {DECISIONS} WHERE id = '{id}'");
@@ -239,17 +335,18 @@ pub async fn commit(
     Ok(error.filter(|_| !failed))
 }
 
-/// Maximum time to wait for a cancelled shard to reply and roll back a
-/// prepared transaction before leaving it to `recover`.
+/// The longest `abort` waits for the shards to reply and roll back, before
+/// leaving prepared transactions to `recover`.
 const ABORT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Rolls back any transactions that `writers` prepared under `name` after a
-/// statement timed out before `commit` ran. Each shard has `pending[i]`
-/// replies still in flight (its cancelled statement and/or a queued
-/// `PREPARE TRANSACTION`); draining them first lets `ROLLBACK PREPARED` run
-/// on the same connection once Postgres has processed the cancel. Any
-/// participant that hits `ABORT_TIMEOUT` is safely rolled back by `recover`
-/// since the decider never commits.
+/// Rolls back the decider and any transactions that `writers` prepared under
+/// `name`, after a statement timed out before `commit` ran. `pending[i]` is
+/// the number of replies writer `i` still has to send (its cancelled
+/// statement, a queued `PREPARE TRANSACTION`, or both). They are read first,
+/// so that `ROLLBACK PREPARED` can run on the same connection once Postgres
+/// has handled the cancel. A participant still prepared after
+/// `ABORT_TIMEOUT` is rolled back by `recover`, because the decider never
+/// commits.
 pub async fn abort(writers: &mut [(PooledConnection, Address)], name: &str, pending: &[usize]) {
     let Some(((decider, _), participants)) = writers.split_last_mut() else {
         return;
@@ -291,10 +388,11 @@ pub async fn abort(writers: &mut [(PooledConnection, Address)], name: &str, pend
     futures::future::join(decider_abort, participants_abort).await;
 }
 
-/// Ends, with `end`, the transaction that each of `participants` prepared
-/// for the decision `name`, on all of them at once. The decision is made:
-/// one a cancel stopped, which the client may send every shard, runs again.
-/// Whether all of them ended.
+/// Sends each of `participants`, all at once, `end` (`COMMIT PREPARED` or
+/// `ROLLBACK PREPARED`) for the transaction it prepared under `name`.
+/// Returns whether all of them ended. The decision has been made by then, so
+/// a statement stopped by a cancel, which the client may send to every
+/// shard, is run again. A server that was closed is skipped.
 async fn each(participants: &mut [(PooledConnection, Address)], end: &str, name: &str) -> bool {
     let ended = participants.iter_mut().map(|(server, address)| async move {
         if server.is_bad() {
@@ -312,11 +410,13 @@ async fn each(participants: &mut [(PooledConnection, Address)], end: &str, name:
     ended.iter().all(|ended| matches!(ended, Ok(true)))
 }
 
-/// The query of whether the decision of the prepared transaction `name`
-/// was to commit, `t` or `f`, which has a row only in the database it was
-/// made in: the shard's number may be another's since. The query writes
-/// the decision, so that it waits for a deciding transaction that is still
-/// open, and is to be rolled back.
+/// The query that asks whether the decision for the prepared transaction
+/// `name` was to commit, `t` or `f`, or `None` if `name` isn't in the form
+/// pgcat gives. The query returns a row only in the database the decision
+/// was made in, found by its system identifier and oid rather than by shard
+/// number, since a shard's number may have changed. It inserts the
+/// decision's id, which makes it wait for a decider that is still open, and
+/// so must run in a transaction that is rolled back.
 fn deciding(name: &str) -> Option<String> {
     let parts = name.strip_prefix("pgcat_")?.split('_');
     let [shard, cluster, database, id, participant] = parts.collect::<Vec<_>>()[..] else {
@@ -338,20 +438,20 @@ fn deciding(name: &str) -> Option<String> {
     ))
 }
 
-/// The values of `query`'s rows on the primary of `shard`.
+/// The values in `query`'s rows on the primary of `shard`.
 async fn rows(pool: &ConnectionPool, shard: usize, query: &str) -> Result<Vec<String>, Error> {
     pool.primary(shard).await?.rows(query).await
 }
 
-/// The reason given for a prepared transaction whose decision no shard of
-/// the pool has, although every shard answered.
+/// The reason logged for a prepared transaction whose decision is on no
+/// shard of the pool, although every shard answered.
 const NOT_IN_POOL: &str = "the database its decision was made in is not a shard of this pool";
 
-/// What the `deciding` query `status` says on the primary of `shard`, in a
-/// transaction that is rolled back: so nothing can write that decision
-/// later. It waits for the deciding transaction a second at most. The
-/// answer is `None` when this shard is not the database the decision was
-/// made in, and the error says why the shard could not answer.
+/// Runs the `deciding` query `status` on the primary of `shard`, in a
+/// transaction that is rolled back, so the id it inserts is not kept. It
+/// waits for a decider that is still open for at most a second. Returns
+/// `None` when this shard is not the database the decision was made in, and
+/// an error saying why when the shard can't answer.
 async fn decision(
     pool: &ConnectionPool,
     shard: usize,
@@ -375,10 +475,10 @@ async fn decision(
     }
 }
 
-/// What the database a decision was made in says of it, `t` or `f`,
-/// whichever of the `shards` it is, asking each with `ask`. When no shard
-/// answers, the reason is the first shard that failed, since that shard may
-/// be the one with the decision.
+/// Asks each of the `shards` with `ask` until the database the decision was
+/// made in answers, `t` or `f`. When none does, the reason returned is the
+/// first shard that failed, since that shard may be the one with the
+/// decision.
 async fn decided_in_any<F, Asked>(shards: usize, mut ask: F) -> Result<String, String>
 where
     F: FnMut(usize) -> Asked,
@@ -395,10 +495,11 @@ where
     Err(reason.unwrap_or_else(|| NOT_IN_POOL.into()))
 }
 
-/// Ends each of the prepared transactions `names` with `end`, as `decide`
-/// says its decision was. Returns those it left as they are, with the
-/// reason, and the first error of ending one. An error does not stop the
-/// others from being tried, so that every stuck one is still reported.
+/// Ends each of the prepared transactions `names` with `end`, committing or
+/// rolling back as `decide` says its decision was. Returns those it left
+/// prepared, each with the reason, and the first error from ending one. An
+/// error doesn't stop the others from being tried, so that every stuck one
+/// is reported.
 async fn resolve<D, Decided, E, Ended>(
     names: Vec<String>,
     mut decide: D,
@@ -438,20 +539,19 @@ where
     (stuck, result)
 }
 
-/// A shard of a pool, as the pool's database, its user and the shard's
-/// number.
+/// A shard of a pool: the pool's database, its user and the shard's number.
 type ShardKey = (String, String, usize);
 
-/// The prepared transactions that the last completed recovery pass over
-/// each shard left as they are, by name, with whether that was warned about.
+/// For each shard, the prepared transactions that the last recovery pass
+/// left prepared, by name, with whether a warning was logged for it.
 static UNRESOLVED: Lazy<Mutex<HashMap<ShardKey, HashMap<String, bool>>>> =
     Lazy::new(Default::default);
 
-/// Records the prepared transactions `found` that the last pass over
-/// `shard` left as they are, and returns those to log: once when one has
-/// been left by two passes in a row, because one that a live commit is
-/// still ending is seen by a single pass only, with its reason, and once
-/// when such a one is gone, with no reason.
+/// Records the prepared transactions `found` that a pass over `shard` left
+/// prepared, and returns those to log. One is returned with its reason when
+/// two passes in a row have left it, because a transaction that a live
+/// commit is still ending is seen by a single pass only. One that was warned
+/// about is returned without a reason once it is gone.
 fn track(
     unresolved: &mut HashMap<ShardKey, HashMap<String, bool>>,
     shard: ShardKey,
@@ -474,7 +574,7 @@ fn track(
 }
 
 /// The number of prepared transactions on each shard that recovery has left
-/// as they are for at least two passes in a row, by pool, user and shard.
+/// prepared for at least two passes in a row, by database, user and shard.
 pub fn unresolved_counts() -> Vec<(ShardKey, u64)> {
     let unresolved = UNRESOLVED.lock();
     let mut counts: Vec<_> = unresolved
@@ -488,8 +588,8 @@ pub fn unresolved_counts() -> Vec<(ShardKey, u64)> {
     counts
 }
 
-/// Ends the transactions left prepared on `shard` whose decisions were
-/// made, and records, with a warning, those that it cannot end.
+/// Ends the transactions left prepared on `shard` whose decisions can be
+/// found, and records those it can't end, warning about them.
 async fn recover(pool: &ConnectionPool, shard: usize) -> Result<(), Error> {
     let user = &pool.settings.user.username;
     pool.primary(shard).await?.query(DECISIONS_TABLE).await?;
@@ -502,7 +602,7 @@ async fn recover(pool: &ConnectionPool, shard: usize) -> Result<(), Error> {
             "[pool: {}][user: {}] shard {}: {}",
             pool.settings.db, user, shard, statement
         );
-        // The pgcat that prepared it may end it first.
+        // The pgcat that prepared it may end it first, and then this fails.
         pool.primary(shard).await?.query(&statement).await
     };
     let (stuck, result) = resolve(names, decide, end).await;
@@ -524,9 +624,9 @@ async fn recover(pool: &ConnectionPool, shard: usize) -> Result<(), Error> {
     result
 }
 
-/// Starts the task that ends the prepared transactions left on the shards
-/// of the pools with `two_phase_commit`: now, for those of a pgcat that
-/// stopped, and every `RECOVERY_PERIOD` after.
+/// Starts the task that ends the transactions left prepared on the shards of
+/// the pools with `two_phase_commit`: once now, for those a previous pgcat
+/// left when it stopped, and every `RECOVERY_PERIOD` after.
 pub fn start_recovery() {
     tokio::task::spawn(async {
         loop {
@@ -545,7 +645,8 @@ pub fn start_recovery() {
                 }
             }
             // A shard that is gone, or whose pool no longer has two-phase
-            // commit, is no longer recovered, so its count would be stale.
+            // commit, is no longer recovered, so its count is dropped rather
+            // than left stale.
             UNRESOLVED
                 .lock()
                 .retain(|shard, _| recovered.contains(shard));
