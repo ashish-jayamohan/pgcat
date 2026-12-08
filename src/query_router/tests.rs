@@ -1,3 +1,6 @@
+//! Unit tests for core query routing, read/write inference, custom commands,
+//! shape-based route caching, and database-activity routing.
+
 use super::*;
 use crate::config::PoolMode;
 use crate::messages::simple_query;

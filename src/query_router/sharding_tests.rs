@@ -1,3 +1,6 @@
+//! Unit tests for sharding-key extraction, `Bind` parameter reading,
+//! multi-row `INSERT` splitting, tenant pinning, and scatter planning.
+
 use super::tests::{message_with, splitting};
 use super::*;
 use crate::config::DefaultShard;

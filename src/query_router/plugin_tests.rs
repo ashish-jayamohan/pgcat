@@ -1,3 +1,6 @@
+//! Unit tests for plugin execution, rewrite validation, table access gating,
+//! and unparsed query rejection.
+
 use super::tests::parse_message;
 use super::*;
 use crate::messages::simple_query;

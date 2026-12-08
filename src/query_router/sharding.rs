@@ -1,3 +1,6 @@
+//! Sharding-key extraction, `Bind` parameter inspection, multi-row `INSERT`
+//! splitting, and scatter routing for [`QueryRouter`].
+
 use bytes::{Buf, BytesMut};
 use log::debug;
 use std::collections::BTreeMap;
@@ -16,56 +19,57 @@ use crate::sql::{self, ast, Statement, Visitor};
 
 #[derive(PartialEq, Debug)]
 pub enum ShardingKey {
-    /// The key as the query writes it.
+    /// Literal key text as written in the SQL query.
     Value(String),
+    /// 1-based parameter placeholder index (for example, `$1`).
     Placeholder(i16),
 }
 
-/// Why a write to a table that every shard holds all of is refused.
+/// Error message used when refusing writes to a replicated table without two-phase commit.
 pub(super) const NOT_IN_TWO_PHASES: &str = "a write to a table that every shard holds all of needs `two_phase_commit`: without it, one shard could commit the rows and another fail to";
 
-/// Where the Binds of a statement go.
+/// Precomputed routing metadata for a parsed statement, reused across `Bind` messages.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Route {
-    /// The parameters that are its sharding key.
+    /// 1-based parameter indices that supply the statement's sharding key.
     pub placeholders: Vec<i16>,
-    /// How it runs on every shard, when no key says which and every shard is
-    /// the pool's default, or why it can't.
+    /// Multi-shard scatter plan when no single shard is selected and the pool
+    /// defaults to all shards, or an error explaining why the statement cannot scatter.
     pub scatter: Option<Result<Plan, &'static str>>,
-    /// The sharding keys written in the statement.
+    /// Literal sharding keys extracted from the statement text.
     pub keys: Vec<Key>,
-    /// The types its Parse gave its parameters: 0, or none, for one whose
-    /// type Postgres finds.
+    /// Parameter type OIDs declared in the `Parse` message (`0` or omitted means Postgres infers the type).
     pub types: Vec<i32>,
-    /// Whether it only reads.
+    /// `true` when every statement in the message is a read-only `SELECT` without row locks.
     pub reads: bool,
-    /// What it says about the client's transaction, if anything.
+    /// Transaction control action represented by the statement, if any.
     pub control: Option<Control>,
-    /// Why it's refused wherever it would run.
+    /// Fixed refusal reason when the statement must be rejected regardless of target shard.
     pub refused: Option<&'static str>,
 }
 
-/// The node a tree's field holds, if it holds one.
+/// Unwraps the inner [`Statement`] from an optional AST node field.
 pub(crate) fn node(holder: &Option<Box<ast::Node>>) -> Option<&Statement> {
     holder.as_ref()?.node.as_ref()
 }
 
-/// What a statement says about the rows it touches: enough to pick a shard,
-/// and to remember which tables were written.
+/// Summary of tables, predicates, and written columns referenced by a statement,
+/// used for sharding-key extraction and table mutation tracking.
 #[derive(Default)]
 pub(super) struct Touched<'a> {
-    /// The tables it reads and writes, outside subqueries.
+    /// Top-level tables read or written by the statement (excluding subqueries).
     pub(super) tables: Vec<&'a ast::RangeVar>,
-    /// Its WHERE, and the ON of its inner joins.
+    /// `WHERE` clauses and `ON` clauses of inner joins that constrain the result rows.
     conditions: Vec<&'a Statement>,
-    /// Each `column` and `value` of `INSERT INTO t (column) VALUES (value)`.
+    /// `(column, value)` pairs from `INSERT INTO t (column) VALUES (value)`.
     inserted: Vec<(&'a str, &'a Statement)>,
-    /// The columns an UPDATE sets.
+    /// Column names assigned by `UPDATE ... SET` or `ON CONFLICT DO UPDATE SET`.
     updated: Vec<&'a str>,
 }
 
 impl<'a> Touched<'a> {
-    /// `None` for a statement that is neither a query nor a write of rows.
+    /// Extracts touched tables, conditions, and written columns from a DML or `COPY TO`
+    /// statement. Returns `None` for statements that neither query nor write rows.
     pub(super) fn by(statement: &'a Statement) -> Option<Touched<'a>> {
         let mut touched = Touched::default();
         match statement {
@@ -97,8 +101,8 @@ impl<'a> Touched<'a> {
         Some(touched)
     }
 
-    /// A SELECT's tables and conditions, or the rows of a VALUES, which are
-    /// the values of `columns`. A set operation (`UNION`) gives nothing.
+    /// Collects tables and filter conditions from a `SELECT`, or `(column, value)`
+    /// pairs from a `VALUES` clause. Set operations such as `UNION` yield nothing.
     fn select(&mut self, select: &'a ast::SelectStmt, columns: &[&'a str]) {
         self.from(&select.from_clause);
         self.conditions.extend(node(&select.where_clause));
@@ -110,16 +114,16 @@ impl<'a> Touched<'a> {
         }
     }
 
-    /// The tables of a FROM, joined ones included.
+    /// Walks all items in a `FROM` or `USING` clause, including nested joins.
     fn from(&mut self, items: &'a [ast::Node]) {
         for item in items {
             self.joined(item.node.as_ref(), true);
         }
     }
 
-    /// `filters`: whether a condition on `item` filters the rows of the
-    /// whole FROM. It doesn't on the side of an outer join that the join
-    /// fills with NULLs where nothing matches.
+    /// Walks a join tree item. `filters` is `true` only when predicates on `item`
+    /// filter the overall `FROM` result; it becomes `false` on the nullable side
+    /// of an outer join, where unmatched rows are padded with `NULL`.
     fn joined(&mut self, item: Option<&'a Statement>, filters: bool) {
         use ast::JoinType::{JoinInner, JoinLeft, JoinRight};
         match item {
@@ -134,9 +138,9 @@ impl<'a> Touched<'a> {
                     node(&join.rarg),
                     filters && matches!(kind, JoinInner | JoinRight),
                 );
-                // An inner join keeps only the rows its condition matches,
-                // like a WHERE: e.g.
-                // SELECT * FROM t INNER JOIN b ON b.sharding_key = 5;
+                // An inner join keeps only rows matching its `ON` clause, so its
+                // predicate constrains the sharding key just like a `WHERE` clause
+                // (for example, `SELECT * FROM t INNER JOIN b ON b.sharding_key = 5`).
                 if filters && kind == JoinInner {
                     self.conditions.extend(node(&join.quals));
                 }
@@ -146,7 +150,7 @@ impl<'a> Touched<'a> {
     }
 }
 
-/// The VALUES of an INSERT of rows.
+/// Returns the mutable `VALUES` [`ast::SelectStmt`] backing an `INSERT` statement.
 fn values(insert: &mut Statement) -> Option<&mut ast::SelectStmt> {
     let Statement::InsertStmt(insert) = insert else {
         return None;
@@ -157,7 +161,7 @@ fn values(insert: &mut Statement) -> Option<&mut ast::SelectStmt> {
     }
 }
 
-/// The column an `INSERT` lists or an `UPDATE` sets.
+/// Extracts the target column name from an `INSERT` column list or `UPDATE` assignment.
 fn column(target: &ast::Node) -> Option<&str> {
     match &target.node {
         Some(Statement::ResTarget(target)) => Some(&target.name),
@@ -165,9 +169,9 @@ fn column(target: &ast::Node) -> Option<&str> {
     }
 }
 
-/// The sharding keys a condition pins: the values of each `key = value` in
-/// it, through `AND` and `OR`. `is_key` tells whether a column's name, of one
-/// or two parts, is the sharding key's.
+/// Collects sharding keys pinned by `key = value` predicates inside `condition`,
+/// traversing `AND` and `OR` expressions. `is_key` matches one- or two-part
+/// column references against the pool's configured sharding key.
 fn sharding_keys(
     condition: &Statement,
     is_key: &impl Fn(&[&str]) -> bool,
@@ -180,7 +184,8 @@ fn sharding_keys(
                 sharding_keys(condition, is_key, key_type, keys);
             }
         }
-        // A side of an OR without a key matches rows of any shard.
+        // If any branch of an `OR` does not pin a sharding key, that branch can
+        // match rows on any shard, so the `OR` as a whole pins no shard.
         Statement::BoolExpr(any) if any.boolop() == ast::BoolExprType::OrExpr => {
             let mut of_sides = Vec::new();
             for condition in any.args.iter().filter_map(|arg| arg.node.as_ref()) {
@@ -192,8 +197,8 @@ fn sharding_keys(
             }
             keys.append(&mut of_sides);
         }
-        // This reads `sharding_key = 5`. It's legal to write
-        // `5 = sharding_key` too, but ORMs use the first.
+        // Matches `sharding_key = value` (column on the left); `value = sharding_key`
+        // is valid SQL but uncommon in ORM-generated queries.
         // TODO: support other operators than equality.
         Statement::AExpr(equals)
             if equals.kind() == ast::AExprKind::AexprOp
@@ -218,11 +223,11 @@ fn sharding_keys(
     }
 }
 
-/// A sharding key's value: a number or a string, or a placeholder (`$1`)
-/// for one, as a key of `key_type`, also cast to a type of the key's. `None`
-/// for a value Postgres may read as another key than pgcat would: one cast
-/// to another type (`3.7::bigint` is 4), a NULL, a `DEFAULT`, or text the
-/// key's type doesn't read the same way (`' 3'` is 3 for a `bigint`).
+/// Extracts a sharding key literal or parameter placeholder (`$1`) matching
+/// `key_type`, unwrapping lossless casts to the same key type. Returns `None`
+/// when Postgres might interpret the value differently from pgcat—such as a
+/// lossy cast (`3.7::bigint` rounds to `4`), `NULL`, `DEFAULT`, or padded text
+/// (`' 3'` parses as `3` for `bigint`).
 fn sharding_key(value: &Statement, key_type: KeyType) -> Option<ShardingKey> {
     use ast::a_const::Val;
 
@@ -230,8 +235,8 @@ fn sharding_key(value: &Statement, key_type: KeyType) -> Option<ShardingKey> {
         Statement::AConst(constant) => {
             let written = match constant.val.as_ref()? {
                 Val::Ival(number) => number.ival.to_string(),
-                // A number too big for 32 bits: as text it's written as
-                // Postgres writes it, without leading zeros.
+                // Integers larger than 32 bits arrive as `Fval`; normalize to
+                // canonical decimal text without leading zeros to match Postgres.
                 Val::Fval(number) if key_type == KeyType::Text => {
                     let number: i64 = number.fval.parse().ok()?;
                     number.to_string()
@@ -260,9 +265,9 @@ fn sharding_key(value: &Statement, key_type: KeyType) -> Option<ShardingKey> {
     }
 }
 
-/// Whether a cast is to a type of `key_type`'s, which keeps the value of a
-/// key of it: `int8` and `int4`, but not `numeric`, which rounds, nor
-/// `varchar(2)`, which cuts.
+/// Returns `true` if `type_name` is a value-preserving type for `key_type`
+/// (for example, `int2`/`int4`/`int8` for integer keys, excluding types such as
+/// `numeric` that can round or `varchar(2)` that can truncate).
 pub(crate) fn casts_to(type_name: &ast::TypeName, key_type: KeyType) -> bool {
     let names: Option<Vec<&str>> = type_name
         .names
@@ -288,20 +293,21 @@ pub(crate) fn casts_to(type_name: &ast::TypeName, key_type: KeyType) -> bool {
         && !type_name.pct_type
 }
 
-/// Whether a statement only reads: a SELECT that neither writes nor locks.
+/// Returns `true` for a `SELECT` statement that neither modifies data nor locks rows.
 fn reads(statement: &Statement) -> bool {
     matches!(statement, Statement::SelectStmt(select) if !writes(select))
 }
 
-/// Whether a query writes or locks rows, anywhere in it: in a CTE
-/// (`WITH x AS (DELETE ...)`), a subquery, or either side of a `UNION`.
-/// `SELECT ... INTO t` creates t.
+/// Returns `true` if `select` writes data or acquires row locks anywhere in its
+/// AST, including CTEs (`WITH x AS (DELETE ...)`), subqueries, `UNION` branches,
+/// or `SELECT ... INTO` table creation.
 pub(crate) fn writes(select: &ast::SelectStmt) -> bool {
     has_writes(select, true)
 }
 
-/// Whether a query modifies data (`INSERT`/`UPDATE`/`DELETE`/`MERGE`/`INTO`),
-/// ignoring row locks (`FOR UPDATE`/`FOR SHARE`) that are safe on one shard.
+/// Returns `true` if `select` modifies data (`INSERT`, `UPDATE`, `DELETE`, `MERGE`,
+/// or `SELECT ... INTO`), ignoring row locks (`FOR UPDATE`/`FOR SHARE`) that are
+/// safe to execute on a single shard.
 pub(crate) fn modifies(select: &ast::SelectStmt) -> bool {
     has_writes(select, false)
 }
@@ -330,21 +336,21 @@ fn has_writes(select: &ast::SelectStmt, count_locks: bool) -> bool {
 }
 
 impl QueryRouter {
-    /// Where the Binds of the statements go, whoever sends them and whenever.
+    /// Computes the reusable [`Route`] for a parsed message so subsequent `Bind`
+    /// executions can pick a shard or scatter plan without reparsing.
     pub fn route_of(&self, ast: &[Statement]) -> Route {
         let mut route = Route::default();
         let schema = self.pool_settings.schema.load();
-        // Only a pool with two-phase commit makes pgcat's decisions, and
-        // only one whose shards have them can lose them. The shards of
-        // another pool's may get them after the schema was read, so only a
-        // pool of one shard goes by that.
+        // Guard pgcat's internal two-phase-commit decision table whenever this pool
+        // uses 2PC, spans multiple shards that another pool's 2PC might share, or
+        // already has decisions recorded in its loaded schema.
         if self.pool_settings.two_phase_commit || self.pool_settings.shards > 1 || schema.decisions
         {
             route.refused = ast
                 .iter()
                 .find_map(|q| scatter::refused_anywhere(q, &schema));
         }
-        // As `infer`, which reads no key without it.
+        // Match `infer`, which skips sharding-key extraction when read/write splitting is off.
         if !self.pool_settings.query_parser_read_write_splitting {
             return route;
         }
@@ -352,10 +358,9 @@ impl QueryRouter {
         let key = self.key_column().unwrap_or_default();
 
         for q in ast {
-            // A write to a table that every shard holds all of is for all
-            // of them, whatever key it has; a view of a sharded table and
-            // any statement before the schema is loaded are refused
-            // whatever key they have.
+            // Replicated writes must reach every shard regardless of any key predicate,
+            // and refused statements, unloaded schemas, key updates, or non-colocated
+            // queries must bypass single-shard routing.
             let bypass_key = every_shard
                 && (!schema.loaded
                     || scatter::replicates(q, &schema)
@@ -367,8 +372,8 @@ impl QueryRouter {
                 false => self.keys_of(q).unwrap_or_default(),
             };
             let shard = self.one_shard(&keys);
-            // The first statement that may have no one shard is the plan:
-            // none is found for it, or a Bind's key may be on another.
+            // Record the scatter plan for the first statement that may not resolve
+            // to a single shard (either no key was found or bound parameters may vary).
             let unsure = shard.is_none() || !placeholders.is_empty();
             if unsure && every_shard && route.scatter.is_none() {
                 route.scatter = scatter::plan(q, &schema, &key).transpose();
@@ -381,8 +386,9 @@ impl QueryRouter {
         route
     }
 
-    /// How a statement runs on every shard, if it has to, or why it can't:
-    /// one no shard is found for does, unless the client chose a shard.
+    /// Returns the multi-shard execution [`Plan`] for `route` when the statement
+    /// must scatter (or an error explaining why it is refused), or `None` when
+    /// scattering does not apply.
     pub fn every_shard(&self, route: &Route) -> Option<Result<Plan, &'static str>> {
         if let Some(why) = route.refused {
             return Some(Err(why));
@@ -390,8 +396,8 @@ impl QueryRouter {
         let plan = route.scatter.clone().filter(|_| self.scatters())?;
         let settings = &self.pool_settings;
         Some(match plan {
-            // The copies of a table would differ for good if one shard
-            // committed its rows and another failed to.
+            // Without two-phase commit, a partial commit across shards would leave
+            // replicated tables permanently divergent.
             Ok(Plan::Replicate { .. }) if settings.shards > 1 && !settings.two_phase_commit => {
                 Err(NOT_IN_TWO_PHASES)
             }
@@ -399,30 +405,34 @@ impl QueryRouter {
         })
     }
 
-    /// Whether a statement no one shard is found for runs on every shard.
+    /// Returns `true` when statements with no resolved shard should scatter across
+    /// every shard (pool default is `All`, client has not pinned a shard, and shard
+    /// inference is active).
     pub fn scatters(&self) -> bool {
         self.pool_settings.default_shard == DefaultShard::All
             && self.chose == Chose::Nothing
             && self.infers_shard()
     }
 
-    /// The shard of a statement, from the sharding key's value in it, and the
-    /// parameters that are its sharding key.
+    /// Extracts the single target shard (if any) and sharding-key placeholder
+    /// indices from `q`.
     pub(super) fn infer_shard(&self, q: &Statement) -> Result<(Option<usize>, Vec<i16>), Error> {
         let (keys, placeholders) = self.keys_of(q)?;
         Ok((self.one_shard(&keys), placeholders))
     }
 
-    /// The shard the keys live on, if it's one: a statement runs on one shard.
-    /// With a key that is on none, it's `NOWHERE`, which is above every shard.
+    /// Returns the single shard shared by all `keys`, or `None` if `keys` is empty
+    /// or spans multiple shards. If any key maps to `NOWHERE`, returns `Some(NOWHERE)`
+    /// because `NOWHERE` (`usize::MAX`) dominates all shard indices.
     fn one_shard(&self, keys: &[Key]) -> Option<usize> {
         let shards: Vec<usize> = keys.iter().map(|key| self.shard_of(key)).collect();
         let (first, last) = (*shards.iter().min()?, *shards.iter().max()?);
         (first == last || last == NOWHERE).then_some(last)
     }
 
-    /// The sharding key's values written in a statement, and the parameters
-    /// that are its sharding key. An UPDATE can't set the key.
+    /// Extracts literal sharding keys and parameter placeholder indices from `q`.
+    /// Returns an error if an `UPDATE` or `ON CONFLICT DO UPDATE` modifies the
+    /// sharding key column.
     fn keys_of(&self, q: &Statement) -> Result<(Vec<Key>, Vec<i16>), Error> {
         let none = Ok((Vec::new(), Vec::new()));
         let Some(touched) = Touched::by(q) else {
@@ -431,7 +441,7 @@ impl QueryRouter {
         let Some(key) = &self.pool_settings.automatic_sharding_key else {
             return none;
         };
-        // The key is `table.column`, or `*.column` for the column of any table.
+        // Configured as `table.column`, or `*.column` to match any table.
         let key = key.to_lowercase();
         let Some((key_table, key_column)) = key.split_once('.') else {
             return none;
@@ -453,8 +463,8 @@ impl QueryRouter {
             ));
         }
 
-        // A column without a table is the only table's, if the statement has
-        // one table: its schema doesn't count.
+        // An unqualified column belongs to the statement's sole table when only one
+        // table is referenced (ignoring schema qualification).
         let only_table = match touched.tables.as_slice() {
             [table] if table.catalogname.is_empty() => Some(table.relname.to_lowercase()),
             _ => None,
@@ -481,16 +491,15 @@ impl QueryRouter {
         }
         for (column, value) in &touched.inserted {
             if is_key(&[column]) {
-                // A row whose key pgcat can't read may be for another shard
-                // than the rows it can: a `DEFAULT` may be any key, and a
-                // NULL is taken where the column allows it.
+                // If any inserted row has an unreadable key (such as `DEFAULT` or
+                // `NULL`), it could belong to a different shard, so bail out.
                 keys.push(match sharding_key(value, key_type) {
                     Some(key) => key,
                     None => return none,
                 });
             }
         }
-        // The keys are the query's literals.
+        // Extracted keys contain query literals, so suppress them when redacting queries.
         if !self.redact_queries() {
             debug!("Sharding keys found: {:?}", keys);
         }
@@ -506,10 +515,10 @@ impl QueryRouter {
         Ok((written, placeholders))
     }
 
-    /// An INSERT's rows as an INSERT for each shard: of the rows whose
-    /// sharding key, a value or a parameter of `bind`, is on that shard.
-    /// `bind` is a Bind and the types its Parse gave the parameters.
-    /// `None` if a row doesn't say its key, or the INSERT isn't of rows.
+    /// Splits a multi-row `INSERT ... VALUES` statement into one `INSERT` per
+    /// target shard, resolving each row's sharding key from literals or from `bind`
+    /// (`(bind_message, declared_param_types)`). Returns `None` if the `INSERT` is
+    /// not a plain `VALUES` list or if any row lacks a readable sharding key.
     pub(super) fn split(
         &self,
         insert: &ast::InsertStmt,
@@ -517,7 +526,8 @@ impl QueryRouter {
     ) -> Option<BTreeMap<usize, Statement>> {
         let mut part = Statement::InsertStmt(Box::new(insert.clone()));
         let rows = mem::take(&mut values(&mut part)?.values_lists);
-        // Nothing after the rows leaves some out, as a LIMIT would.
+        // Reject `VALUES` clauses with trailing modifiers such as `LIMIT` or `ORDER BY`
+        // that could change which rows are inserted.
         let only_rows = ast::SelectStmt {
             limit_option: ast::LimitOption::Default.into(),
             op: ast::SetOperation::SetopNone.into(),
@@ -527,7 +537,7 @@ impl QueryRouter {
             return None;
         }
 
-        // Each row's key is read from the INSERT of that row alone.
+        // Reuse `infer_shard` on a single-row `INSERT` to extract each row's shard.
         let mut shards = BTreeMap::new();
         for row in rows {
             values(&mut part)?.values_lists.push(row);
@@ -545,9 +555,8 @@ impl QueryRouter {
         parts.collect()
     }
 
-    /// The shards a `plan` runs on: each with its rows of an INSERT, or all
-    /// with the statement as it is, or as they sort it. `None` if the
-    /// INSERT doesn't `split`.
+    /// Produces the `(shard, optional_rewritten_statement)` pairs needed to
+    /// execute `plan`. Returns `None` if a `Plan::Insert` cannot be split by row.
     pub fn parts(
         &self,
         plan: &Plan,
@@ -566,8 +575,8 @@ impl QueryRouter {
                         .collect(),
                 )
             }
-            // No shard runs it: what answers it asks them for its rows,
-            // once a shard has said what it is.
+            // DataFusion runs locally inside pgcat, so send the describe/prepare
+            // probe to one random shard instead of executing on every shard.
             Plan::DataFusion => {
                 let any_shard = rand::random_range(0..self.pool_settings.shards);
                 Some(vec![(any_shard, None)])
@@ -579,8 +588,9 @@ impl QueryRouter {
         }
     }
 
-    /// What answers a statement in pgcat, on the rows of every shard, in
-    /// a session of this TimeZone. `None` in a pgcat built without it.
+    /// Creates a local DataFusion execution context over all shards for `sql` in
+    /// the given Postgres `TimeZone`. Returns `None` when built without the
+    /// `datafusion` feature.
     pub fn local(&self, sql: &str, time_zone: Option<&str>) -> Option<Local> {
         let settings = &self.pool_settings;
         let schema = settings.schema.load_full();
@@ -594,28 +604,28 @@ impl QueryRouter {
         .map(|local| local.in_zone(time_zone))
     }
 
-    /// The column of the pool's `automatic_sharding_key`, in lowercase.
+    /// Returns the lowercase column portion of `automatic_sharding_key`.
     fn key_column(&self) -> Option<String> {
         let key = self.pool_settings.automatic_sharding_key.as_ref()?;
         Some(key.split_once('.')?.1.to_lowercase())
     }
 
-    /// The rows of the data of a COPY for several shards. `None` if pgcat
-    /// can't tell them and their sharding keys apart (`Rows::of`).
+    /// Prepares a `COPY FROM` row splitter for multi-shard copy data. Returns
+    /// `None` if pgcat cannot parse the copy format or identify the sharding key
+    /// column (`Rows::of`).
     pub fn copy_rows(&self, copy: &ast::CopyStmt) -> Option<Rows> {
         let limit = self.pool_settings.scatter_memory_limit;
         Rows::of(copy, &self.key_column()?, limit)
     }
 
-    /// The shard of a sharding key written as text.
+    /// Computes the target shard for a text-encoded sharding key.
     pub fn shard_of_text(&self, key: &[u8]) -> Option<usize> {
         Some(self.shard_of(&self.key_type().parameter(key, false)?))
     }
 
-    /// Route a Bind of a statement: to the shard of the sharding key among
-    /// its parameters, unless the client `holds` a server. Without a key,
-    /// returns how the statement runs on every shard, if it has to, or why
-    /// it can't.
+    /// Routes a Postgres `Bind` message using its bound sharding-key parameters.
+    /// Updates the active shard unless the client already holds a server (`holds`).
+    /// When no single shard is determined, returns the scatter plan or refusal.
     pub fn bind(
         &mut self,
         route: &Route,
@@ -625,7 +635,7 @@ impl QueryRouter {
         if route.refused.is_some() {
             return self.every_shard(route);
         }
-        // A client on its tenant's shard stays there.
+        // Skip shard inference when automatic sharding is off or pinned by tenant.
         if !self.infers_shard() {
             return None;
         }
@@ -637,23 +647,22 @@ impl QueryRouter {
         None
     }
 
-    /// The one shard a Bind of a statement is for, if it has one.
+    /// Resolves the single target shard for a `Bind` message, combining bound
+    /// parameter keys with literal keys from `route`.
     pub fn shard_of_bound(&self, route: &Route, message: &BytesMut) -> Option<usize> {
-        // A parameter pgcat can't read may be a key of any shard.
+        // An unreadable parameter could target any shard, so fall back to `None`.
         let bound = self.keys_of_bind(&route.placeholders, &route.types, message)?;
         let key = self.one_shard(&bound);
-        // The parameters' keys are on several shards: the statement's
-        // written keys don't say which one.
+        // Bound parameters spanned multiple shards; literal keys cannot resolve that conflict.
         if key.is_none() && !bound.is_empty() {
             return None;
         }
-        // Found now, not when the statement was parsed: the pool's shards
-        // may have changed since.
+        // Recompute from the stored literal keys because pool shards may have changed since Parse.
         let written = self.one_shard(&route.keys);
         match (key, written) {
             (Some(NOWHERE), _) | (_, Some(NOWHERE)) => Some(NOWHERE),
-            // A key among the parameters and another in the statement are
-            // two shards, where a statement can run on every shard.
+            // If bound and literal keys target different shards, scatter when possible;
+            // otherwise keep the bound key's shard.
             (Some(key), Some(written)) if key != written => {
                 self.every_shard(route).is_none().then_some(key)
             }
@@ -661,17 +670,15 @@ impl QueryRouter {
         }
     }
 
-    /// Whether statements sent together, with the sharding keys of
-    /// `route`, are for one shard: `on` that of the server the client
-    /// holds, if it does.
+    /// Returns `true` if all literal sharding keys in `route` (together with the
+    /// shard `on` of a server the client already holds) map to the same shard.
     pub fn one_server(&self, route: &Route, on: Option<usize>) -> bool {
         let mut shards = route.keys.iter().map(|key| self.shard_of(key)).chain(on);
         let first = shards.next();
         shards.all(|shard| Some(shard) == first)
     }
 
-    /// The shard of the sharding key among a Bind's parameters, of which
-    /// `placeholders` are the key's, and `types` the types the Parse gave.
+    /// Resolves the single shard targeted by the sharding-key parameters in a `Bind` message.
     fn shard_of_bind(
         &self,
         placeholders: &[i16],
@@ -681,12 +688,12 @@ impl QueryRouter {
         self.one_shard(&self.keys_of_bind(placeholders, types, message)?)
     }
 
-    /// The sharding key's values among a Bind's parameters, of which
-    /// `placeholders` are the key's, and `types` the types the Parse gave
-    /// the parameters, 0 or none for a type Postgres finds. `None` if one of
-    /// them is NULL, isn't read as a key, or is of a type Postgres converts
-    /// to the key's (`numeric`, `text` for an `int8` key): it may be a key
-    /// of any shard.
+    /// Extracts sharding-key values from a Postgres `Bind` (`'B'`) message for the
+    /// 1-based parameter indices in `placeholders`, using `types` from the matching
+    /// `Parse` message (`0` or omitted means Postgres infers the type). Returns
+    /// `None` if the message is malformed, a key parameter is `NULL`, or a parameter
+    /// uses a type that Postgres may convert differently from pgcat (such as `numeric`
+    /// with a fraction or `text` for an `int8` key).
     fn keys_of_bind(
         &self,
         placeholders: &[i16],
@@ -697,7 +704,7 @@ impl QueryRouter {
 
         let mut message_cursor = Cursor::new(message);
 
-        // A message that can't be read could hold a key of any shard.
+        // Treat a truncated or unreadable Bind message as potentially targeting any shard.
         let code = message_cursor.take_u8().ok()? as char;
         let len = message_cursor.take_i32().ok()?;
 
@@ -728,10 +735,10 @@ impl QueryRouter {
         let _portal = message_cursor.read_string();
         let _name = message_cursor.read_string();
 
-        // The parameters' formats, 1 for binary: none if all are text, one
-        // if all are the same, or one for each. Postgres reads the counts as
-        // unsigned, and a Bind whose counts don't match its bytes could hold
-        // a key of any shard.
+        // Parameter format codes (`0` = text, `1` = binary): empty means all text,
+        // a single entry applies to every parameter, otherwise one per parameter.
+        // Postgres interprets wire counts as unsigned 16-bit integers, so any
+        // count mismatch causes us to bail out rather than misread a key.
         let formats: Vec<i16> = (0..message_cursor.take_count().ok()?)
             .map(|_| message_cursor.take_i16())
             .collect::<Result<_, _>>()
@@ -740,10 +747,10 @@ impl QueryRouter {
         let num_parameters = message_cursor.take_count().ok()?;
 
         for i in 0..num_parameters {
-            // Postgres counts placeholders starting at 1. A key's placeholder
-            // is never above what an i16 holds.
+            // Postgres parameter placeholders are 1-based, and extracted key
+            // placeholder indices fit in `i16`.
             let is_key = i16::try_from(i + 1).is_ok_and(|p| placeholders.contains(&p));
-            // -1 for NULL, which has no value.
+            // In Postgres Bind messages, a length of `-1` encodes `NULL` with no payload bytes.
             let Ok(len) = usize::try_from(message_cursor.take_i32().ok()?) else {
                 if is_key {
                     debug!("Bind value of parameter {} is NULL", i + 1);
@@ -765,8 +772,8 @@ impl QueryRouter {
                 _ => formats.get(i).copied(),
             };
             let declared = types.get(i).copied().unwrap_or(0);
-            // A numeric written as a whole number is that integer exactly;
-            // one with a fraction or an exponent Postgres may round.
+            // A text-encoded `numeric` with only an optional sign and digits represents
+            // an exact integer; fractional or scientific notation may be rounded by Postgres.
             let whole = |value: &[u8]| {
                 let digits = value.strip_prefix(b"-").or(value.strip_prefix(b"+"));
                 let digits = digits.unwrap_or(value);
@@ -794,9 +801,9 @@ impl QueryRouter {
         Some(keys)
     }
 
-    /// The sharding key whose shard a statement that only reads was routed
-    /// to, with a `bind`'s parameters: the `tenant`'s for a client on its
-    /// tenant's shard, else the only one in the statement.
+    /// Returns the single sharding key that routed a read-only statement (using the
+    /// pinned `tenant` if tenant-sharded, otherwise the unique key across `route`
+    /// and `bind`), provided that key maps to the router's active shard.
     pub fn read_key(
         &self,
         route: &Route,
@@ -818,7 +825,7 @@ impl QueryRouter {
                 keys.all(|other| other == key).then(|| key.clone())?
             }
         };
-        // Not if the client chose another shard than the key's.
+        // Omit the key if the client explicitly routed to a different shard.
         (Some(self.shard_of(&key)) == self.shard()).then_some(key)
     }
 }

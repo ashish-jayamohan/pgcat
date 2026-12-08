@@ -1,3 +1,6 @@
+//! Plugin execution, identity verification, rewrite validation, and unparsed
+//! query gating for [`QueryRouter`].
+
 use bytes::BytesMut;
 use log::{debug, error};
 use once_cell::sync::Lazy;
@@ -15,21 +18,21 @@ use crate::plugins::{
 };
 use crate::sql::{self, ast, Statement};
 
-/// Statements the parser doesn't understand that can't reference a table.
+/// Matches unparseable statements (specifically `RESET <param>`) that cannot reference any table.
 static TABLE_FREE_UNPARSED_REGEX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?is)^\s*RESET\s+[a-z_][a-z0-9_.]*\s*;?\s*$").unwrap());
 
-/// The first word of a query, after the whitespace, comments and empty
-/// statements before it.
+/// Returns the first SQL word in `query`, skipping leading whitespace,
+/// empty statements (`;`), line comments (`--`), and nested block comments (`/* ... */`).
 fn first_word(query: &str) -> &str {
     let mut rest = query;
     loop {
-        // Postgres drops empty statements, so the first word can follow `;`.
+        // Postgres ignores empty statements, so the first keyword may follow `;`.
         rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
         if let Some(comment) = rest.strip_prefix("--") {
             rest = comment.find(['\n', '\r']).map_or("", |end| &comment[end..]);
         } else if rest.starts_with("/*") {
-            // Block comments nest.
+            // Postgres block comments nest, so track depth until the matching `*/`.
             let bytes = rest.as_bytes();
             let (mut depth, mut i) = (1, 2);
             while depth > 0 {
@@ -42,8 +45,8 @@ fn first_word(query: &str) -> &str {
             }
             rest = &rest[i..];
         } else {
-            // Postgres reads letters, digits, `_`, `$` and non-ASCII
-            // characters as part of a word.
+            // Postgres identifiers and keywords can contain ASCII letters, digits,
+            // `_`, `$`, and non-ASCII characters.
             let end = rest
                 .find(|c: char| {
                     c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '_' || c == '$')
@@ -54,15 +57,14 @@ fn first_word(query: &str) -> &str {
     }
 }
 
-/// Whether a query has a statement that runs a string as code: `DO`, or
-/// `CREATE [OR REPLACE] FUNCTION` or `PROCEDURE`, whose bodies are strings
-/// the parser doesn't read. One that has one of those words and can't be
-/// split into words might.
+/// Returns `true` if `query` contains (or, when lexing fails, might contain) a
+/// statement whose body is an opaque string that the SQL parser does not inspect:
+/// `DO`, `CREATE [OR REPLACE] FUNCTION`, or `CREATE [OR REPLACE] PROCEDURE`.
 fn runs_string_body(query: &str) -> bool {
     use ast::Token;
 
-    // Keywords can't be escaped, so a statement can only start with these if
-    // the text has them. Queries without any of the three aren't scanned.
+    // SQL keywords cannot be escaped, so skip lexing when none of the three
+    // trigger words appear anywhere in the query text.
     let has = |word: &[u8]| {
         query
             .as_bytes()
@@ -75,7 +77,7 @@ fn runs_string_body(query: &str) -> bool {
     let Ok(tokens) = sql::tokens(query) else {
         return true;
     };
-    // Quoted words aren't keywords.
+    // Quoted identifiers lex as identifier tokens rather than keyword tokens.
     let words: Vec<Token> = tokens
         .iter()
         .map(|word| word.token())
@@ -99,20 +101,18 @@ fn runs_string_body(query: &str) -> bool {
         })
 }
 
-/// Refuses identities on a pool where more than one plugin verifies them,
-/// which config validation doesn't allow.
+/// Refusal message returned if a pool somehow has more than one identity
+/// verifier enabled (disallowed by config validation).
 const MANY_VERIFIERS: &str = "more than one plugin verifies identities on the pool";
 
-/// What the client gets instead of a configured verifier's refusal that
-/// might quote the token.
+/// Generic refusal message sent to the client when a verifier's error text
+/// might echo part of the identity token.
 const REDACTED_REFUSAL: &str = "the plugin refused the identity";
 
-/// Whether a refusal has 20 or more characters in a row a token is made of
-/// (`A-Z a-z 0-9 - _`): the token, without its `v1.`, or a slice of it. One
-/// pass, so the cost depends on the message's length only; a long identifier
-/// is hidden too. Considered instead: always sending [`REDACTED_REFUSAL`],
-/// which loses the plugin's reason, and searching for the token and the token
-/// without `v1.`, which misses a cut or sliced one.
+/// Returns `true` if `message` contains a run of 20 or more token characters
+/// (`A-Z`, `a-z`, `0-9`, `-`, `_`), indicating it may echo a full, unprefixed,
+/// or truncated identity token. A single linear scan catches sliced tokens
+/// without depending on token syntax, at the cost of also redacting long identifiers.
 pub(super) fn might_quote_token(message: &str) -> bool {
     let mut run = 0;
     message.bytes().any(|byte| {
@@ -122,20 +122,20 @@ pub(super) fn might_quote_token(message: &str) -> bool {
     })
 }
 
-/// Why a token is verified, which decides the SQLSTATE a client gets when
-/// it isn't.
+/// Context in which an identity token is being verified, determining which
+/// SQLSTATE is reported on refusal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Verifying {
-    /// `SET PGCAT_IDENTITY`: a refusal is 28000.
+    /// Initial `SET PGCAT_IDENTITY`; a refusal returns SQLSTATE `28000`.
     Set,
-    /// The identity a client holds, again after a reload changed its
-    /// verifier: a refusal ends the session with 0A000 (`Identity::recheck`).
+    /// Re-verification of an existing client identity after a config reload changed
+    /// the pool's verifier; a refusal ends the session with SQLSTATE `0A000` (`Identity::recheck`).
     Again,
 }
 
-/// `plugin`'s answer to a token, its refusal or failure counted with the
-/// SQLSTATE the client gets: the hook's (PH001, PH002), else 28000 for a
-/// `SET`, or 0A000 when verified `Again`.
+/// Records metrics for a plugin's identity verification error under the SQLSTATE
+/// the client will observe (`PH001`/`PH002` for hook errors, `28000` for `Set`,
+/// or `0A000` for `Again`), then returns `verified` unchanged.
 fn counted(
     plugin: &'static str,
     verifying: Verifying,
@@ -153,25 +153,24 @@ fn counted(
 }
 
 impl QueryRouter {
-    /// Ask the plugins to verify an identity token the client set. With no
-    /// plugin that verifies tokens, the token is kept as it is, without a tenant.
-    /// Config validation allows one verifier per pool; should a pool have more,
-    /// or a section its plugin hasn't parsed, the token is refused, unless the
-    /// test-only `testing` verifier is on, which takes priority.
+    /// Verifies a client's identity token using the pool's configured verifier.
+    /// If no verifier is enabled on the pool, returns an empty `VerifiedIdentity`
+    /// with no tenant. If multiple verifiers are configured or a plugin section
+    /// failed to load, the token is refused (unless the test-only `testing`
+    /// verifier is enabled, which takes precedence).
     ///
-    /// A configured verifier runs like a plugin hook: under the pool's
-    /// `plugin_hook_timeout` and `general.plugin_hook_concurrency`.
-    ///
-    /// An error is a refusal (28000), unless it has a SQLSTATE: the hook's
-    /// `PH001` (timed out) or `PH002` (no slot).
+    /// Configured verifiers run under the pool's `plugin_hook_timeout` and
+    /// `general.plugin_hook_concurrency` limits. Returned errors represent
+    /// refusals (`28000`) unless tagged with hook SQLSTATE `PH001` (timeout) or
+    /// `PH002` (concurrency limit reached).
     pub async fn verify_identity(&self, token: &IdentityToken) -> Result<VerifiedIdentity, String> {
         self.verify_identity_in(&crate::plugins::HOOK_SLOTS, token, Verifying::Set)
             .await
     }
 
-    /// [`Self::verify_identity`], for the identity a client holds after a
-    /// reload changed its verifier: a refusal is counted as the 0A000 that
-    /// ends the session, not 28000.
+    /// Re-verifies an existing client identity after a config reload changed the
+    /// pool's verifier. Refusals are counted under SQLSTATE `0A000` (which ends
+    /// the session) rather than `28000`.
     pub async fn verify_identity_again(
         &self,
         token: &IdentityToken,
@@ -180,8 +179,8 @@ impl QueryRouter {
             .await
     }
 
-    /// [`Self::verify_identity`], with a configured verifier holding one of
-    /// `slots` while it runs.
+    /// Runs identity verification while holding a permit from `slots` for the
+    /// duration of a configured verifier call.
     pub(crate) async fn verify_identity_in(
         &self,
         slots: &tokio::sync::Semaphore,
@@ -222,16 +221,16 @@ impl QueryRouter {
                 let verify = async { Ok(plugin.verify_identity(config, token).await) };
                 let timeout = self.pool_settings.plugin_hook_timeout;
                 let verified = match crate::plugins::run_hook_with(slots, timeout, verify).await {
-                    // A refusal: the client gets the message with 28000, so
-                    // it can't pick a SQLSTATE of its own, or hold the token.
+                    // Sanitize plugin refusals so the client always receives SQLSTATE
+                    // 28000 (never a plugin-chosen SQLSTATE) and never sees the token echoed.
                     Ok(verified) => verified.map_err(|message| {
                         let (_, message) = crate::messages::sqlstate_of(&message);
-                        // With no NUL left, client.rs can't read a SQLSTATE
-                        // out of it, however many the plugin nested.
+                        // Strip embedded NUL bytes so downstream `sqlstate_of` parsing
+                        // cannot extract a nested SQLSTATE prefix from the message.
                         let refusal = message.replace('\0', " ");
-                        // The whole token is looked for too, as a plugin's may
-                        // have other characters; before and after, so a NUL
-                        // can't hide it.
+                        // Also check for the raw token before and after NUL replacement
+                        // in case the token contains characters outside the heuristic set
+                        // or had NUL bytes inserted to evade detection.
                         if might_quote_token(&refusal)
                             || message.contains(token.as_str())
                             || refusal.contains(token.as_str())
@@ -241,8 +240,7 @@ impl QueryRouter {
                             refusal
                         }
                     }),
-                    // Timed out or no hook slot: the hook's SQLSTATE (PH001,
-                    // PH002), not a refusal's 28000.
+                    // Preserve hook timeout (`PH001`) and concurrency (`PH002`) SQLSTATEs.
                     Err(error) => Err(error.to_string()),
                 };
                 counted(name, verifying, verified)
@@ -251,10 +249,10 @@ impl QueryRouter {
         }
     }
 
-    /// Identifies what verifies identity tokens on the pool, as
-    /// [`Self::verify_identity`] finds it, with its section: 0 if nothing
-    /// does. A client's identity verified with another is verified again
-    /// before its next statement (see `Identity::recheck`).
+    /// Returns a non-zero fingerprint identifying the pool's active identity
+    /// verifier configuration, or `0` when no verifier is active. A change in
+    /// this key triggers re-verification of existing client identities before
+    /// their next statement (see `Identity::recheck`).
     pub fn verifier_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
 
@@ -269,7 +267,7 @@ impl QueryRouter {
             .is_some_and(|testing| testing.enabled && testing.verify_identity);
         #[cfg(not(any(test, feature = "test-plugins")))]
         let testing = false;
-        // A section no plugin parsed refuses every token.
+        // Include unloaded sections because they cause `verify_identity` to refuse all tokens.
         let sections: Vec<_> = plugins
             .configured
             .iter()
@@ -291,12 +289,13 @@ impl QueryRouter {
         hasher.finish() | 1
     }
 
-    /// Run the plugins on a simple Query.
+    /// Runs the plugin chain on a simple `Query` and returns only its [`PluginOutput`].
     pub async fn execute_plugins(&self, ast: &Vec<Statement>) -> Result<PluginOutput, Error> {
         Ok(self.execute_query_plugins(ast, None).await?.output)
     }
 
-    /// Run the plugins on a simple Query, keeping the plan for its results.
+    /// Runs the plugin chain on a simple `Query`, returning both the output and
+    /// any statement execution plan.
     pub async fn execute_query_plugins(
         &self,
         ast: &Vec<Statement>,
@@ -305,7 +304,8 @@ impl QueryRouter {
         self.execute_plugin_chain(ast, None, identity).await
     }
 
-    /// Run the plugins on a Parse. `param_types` are the types the client declared.
+    /// Runs the plugin chain on a `Parse` message with the client's declared
+    /// parameter type OIDs (`param_types`).
     pub async fn execute_parse_plugins(
         &self,
         ast: &Vec<Statement>,
@@ -318,18 +318,19 @@ impl QueryRouter {
 
     /// Add your plugins here and execute them.
     ///
-    /// Registered plugins run first, then `query_logger`, `intercept`,
-    /// `table_access`, the newer built-ins, and the configured plugins the pool
-    /// turns on. Every plugin sees the original statements. After them, the
-    /// final rewrite is checked (`check_rewrite`), another plugin's as parsed
-    /// again from its SQL: by `table_access`, so a rewrite cannot reach a
-    /// blocked table, and by each configured plugin that checks rewrites, so
-    /// another plugin's rewrite cannot reach what it covers.
-    /// The first `Deny` or `Intercept` wins and stops the chain. At most one
-    /// plugin may return `Overwrite` (or a statement plan); a second one denies the
-    /// query, since the two can't be combined safely.
+    /// Execution order: process-registered plugins, `query_logger`, `intercept`,
+    /// `table_access`, built-in plugins (such as `testing`), and finally the
+    /// pool's configured plugins in registration order. Every plugin receives the
+    /// original AST. If any plugin returns `Overwrite`, [`Self::check_rewrite`]
+    /// validates the rewritten SQL against `table_access` and every other
+    /// configured plugin that inspects rewrites.
     ///
-    /// `parse` holds the declared parameter types when this is a Parse.
+    /// The first `Deny` or `Intercept` stops the chain immediately. At most one
+    /// plugin may produce an `Overwrite` or a statement plan; a second one denies
+    /// the query because independent transformations cannot be combined safely.
+    ///
+    /// `parse` contains the declared parameter type OIDs for `Parse` messages, or
+    /// `None` for simple `Query` messages.
     async fn execute_plugin_chain(
         &self,
         ast: &Vec<Statement>,
@@ -345,8 +346,8 @@ impl QueryRouter {
             None => &no_builtins,
         };
 
-        // External plugins see every parsed statement before a legacy intercept
-        // can answer it. They use the existing single-plan/single-rewrite rule.
+        // Process-registered plugins inspect every parsed statement before legacy
+        // `intercept` can short-circuit it, sharing the single-plan/single-rewrite rule.
         let mut merged = PluginResult::from(PluginOutput::Allow);
         let ctx = PluginContext {
             query_router: self,
@@ -360,7 +361,7 @@ impl QueryRouter {
         self.note(NO_PLUGIN);
         for (name, plugin) in self.registered_plugins.plugins() {
             self.note(name);
-            // An error stops the chain: `chain_failed` counts it.
+            // Propagate errors so the caller reports and counts them via `chain_failed`.
             let result = match parse {
                 Some(_) => plugin.on_parse(&ctx, ast).await?,
                 None => plugin.on_query(&ctx, ast).await?,
@@ -409,7 +410,8 @@ impl QueryRouter {
             }
         }
 
-        // Newer plugins. Unlike the ones above, an error from these denies the query.
+        // Built-in plugins that fail closed: unlike the legacy plugins above, an
+        // error here denies the query.
         #[cfg(any(test, feature = "test-plugins"))]
         if let Some(ref testing) = plugins.testing {
             self.note("testing");
@@ -428,9 +430,9 @@ impl QueryRouter {
             }
         }
 
-        // Configured plugins the pool turns on, in registration order.
-        // `rewriter` is the configured plugin whose rewrite the chain carries,
-        // and whether its rewrite is checked as it built it.
+        // Run configured plugins enabled on this pool in registration order.
+        // `rewriter` tracks `(plugin_name, rewrite_checked_as_built)` for whichever
+        // configured plugin produced the chain's `Overwrite`.
         let mut rewriter = None;
         for (name, section) in self.named_configured_sections() {
             let result = match section {
@@ -473,22 +475,19 @@ impl QueryRouter {
         Ok(merged)
     }
 
-    /// Check the final rewrite after all plugins ran. Another plugin's rewrite
-    /// is checked as the server will read it: its SQL, parsed again, since a
-    /// plugin's statements can print as SQL that names other tables than they
-    /// hold. It's parsed once, and only if a check below applies. `rewriter`
-    /// is the configured plugin that rewrote, if one did, and whether its
-    /// rewrite is checked as it built it. Returns the output that refuses the
-    /// rewrite, if one does.
+    /// Validates the final rewritten AST after all plugins have run. Unless
+    /// `rewriter` opted into checking its AST as built, the rewrite is deparsed
+    /// to SQL and reparsed once (only when at least one checker is active) so
+    /// checks inspect the exact statements Postgres will see. Returns `Some(Deny)`
+    /// if any checker refuses the rewrite.
     async fn check_rewrite(
         &self,
         table_access: Option<&crate::config::TableAccess>,
         rewrite: &Vec<Statement>,
         rewriter: Option<(&'static str, bool)>,
     ) -> Option<PluginOutput> {
-        // A configured plugin plans the client's statements, not another
-        // plugin's rewrite of them, so each one on the pool that checks
-        // rewrites gets to refuse it. Its own rewrite is the one it planned.
+        // Each configured plugin only saw the original client AST, so give every
+        // other rewrite-checking plugin a chance to inspect and refuse this rewrite.
         let rewriter_name = rewriter.map(|(name, _)| name);
         let checkers = || {
             self.named_configured_sections()
@@ -501,17 +500,17 @@ impl QueryRouter {
                     _ => None,
                 })
         };
-        // table_access checks both sides of a rewrite: the original SQL in the
-        // chain, so a query naming a blocked table can't be rewritten away from
-        // it, and the final SQL here, so a rewrite can't reach a blocked table.
+        // `table_access` runs twice on rewrites: once on the original AST during
+        // the chain (so a blocked table cannot be rewritten away) and once here
+        // (so a rewrite cannot introduce a blocked table).
         let table_access = table_access.filter(|table_access| table_access.enabled);
         if table_access.is_none() && checkers().next().is_none() {
             return None;
         }
 
-        // A rewrite checked as built is checked from the plugin's own
-        // statements. Another plugin's rewrite is printed and parsed again;
-        // what can't be parsed can't be checked, so that fails closed.
+        // Rewrites checked as built are validated directly; all others are deparsed
+        // and reparsed so a crafted AST cannot hide table names in its SQL output.
+        // Unparseable rewrites fail closed.
         let parsed;
         let sent: &Vec<Statement> = if matches!(rewriter, Some((_, true))) {
             rewrite
@@ -523,7 +522,7 @@ impl QueryRouter {
             parsed = match reparsed {
                 Ok(parsed) => parsed,
                 Err(err) => {
-                    // The parser's errors are fixed text, without the SQL.
+                    // `parse_rewrite` returns fixed text without echoing SQL literals.
                     debug!("refused a plugin's rewrite: {}", err);
                     return Some(PluginOutput::Deny(crate::messages::with_sqlstate(
                         crate::plugins::PLUGIN_FAILED,
@@ -547,11 +546,10 @@ impl QueryRouter {
                 tables: &table_access.tables,
             };
 
-            // Anything but Allow refuses the rewrite.
+            // Fail closed: any outcome other than `Allow` refuses the rewrite.
             if !matches!(table_access.run(self, sent).await, Ok(PluginOutput::Allow)) {
-                // The client didn't write the rewritten SQL, so the error doesn't
-                // name the table the rewrite reached: it can be plugin-derived,
-                // for example per tenant.
+                // Omit the blocked table name because the client did not write the
+                // rewritten SQL and the table name may be plugin-derived (e.g. per tenant).
                 return Some(PluginOutput::Deny(crate::messages::with_sqlstate(
                     crate::plugins::PLUGIN_DENIED,
                     "permission denied for rewritten statement",
@@ -562,28 +560,28 @@ impl QueryRouter {
         None
     }
 
-    /// The plugin chain calls `plugin` next.
+    /// Records the plugin about to be invoked by the plugin chain.
     fn note(&self, plugin: &'static str) {
         *self.running.lock() = plugin;
     }
 
-    /// The plugin the plugin chain last called.
+    /// Returns the name of the plugin most recently invoked by the plugin chain.
     pub(crate) fn running_plugin(&self) -> &'static str {
         *self.running.lock()
     }
 
-    /// The message a client gets when the plugin chain on `hook` fails with
-    /// `err`, the error a registered plugin returned or the chain's hook
-    /// timeout (PH001) or slot (PH002), counted for the plugin it called last.
+    /// Formats the client-facing error message for a plugin chain failure on
+    /// `hook` (a registered plugin error, hook timeout `PH001`, or concurrency
+    /// error `PH002`) and attributes the error metric to [`Self::running_plugin`].
     pub(crate) fn chain_failed(&self, hook: Hook, err: &Error) -> String {
         let message = crate::messages::or_sqlstate(crate::plugins::PLUGIN_FAILED, &err.to_string());
         hook_errors::count(self.running_plugin(), hook, &message);
         message
     }
 
-    /// [`Self::merge_plugin_result`] for `plugin`'s result: its plan is
-    /// stamped with the plugin's name, and its error, which denies the
-    /// statement (42501), counted.
+    /// Stamps `plugin` onto any returned execution plan, records a `42501` error
+    /// metric if `result` is `Err`, and folds it into `merged` via
+    /// [`Self::merge_plugin_result`].
     fn merge_from(
         plugin: &'static str,
         hook: Hook,
@@ -649,9 +647,9 @@ impl QueryRouter {
         }
     }
 
-    /// Queries may hold values that must not be logged: with a configured
-    /// plugin that says so, SQL text, literals and parse errors (which quote
-    /// the query) stay out of the logs. So they do if a section isn't loaded.
+    /// Returns `true` when SQL text, literals, and parse errors must be kept out
+    /// of logs—either because an enabled configured plugin marks queries as
+    /// sensitive or because a configured plugin section failed to load.
     pub fn redact_queries(&self) -> bool {
         self.configured_sections().any(|section| match section {
             Section::On(plugin, config) => plugin.sensitive_queries(config),
@@ -660,9 +658,9 @@ impl QueryRouter {
         })
     }
 
-    /// The text of the server's errors and notices is withheld from clients:
-    /// a configured plugin that's on says so. So it is if a section isn't
-    /// loaded.
+    /// Returns `true` when server error and notice text must be withheld from
+    /// clients—either because an enabled configured plugin requests it or
+    /// because a configured plugin section failed to load.
     pub fn withholds_server_text(&self) -> bool {
         self.configured_sections().any(|section| match section {
             Section::On(plugin, config) => plugin.withholds_server_text(config),
@@ -671,15 +669,15 @@ impl QueryRouter {
         })
     }
 
-    /// The pool's `[plugins.<name>]` sections: those of registered configured
-    /// plugins in registration order, then any no plugin is registered for.
-    /// It runs for every statement, so it doesn't allocate.
+    /// Iterates over the pool's `[plugins.<name>]` sections—registered plugins
+    /// in registration order first, followed by any unregistered sections—without
+    /// allocating, since it runs on every statement.
     fn configured_sections(&self) -> impl Iterator<Item = Section<'_>> + '_ {
         self.named_configured_sections().map(|(_, section)| section)
     }
 
-    /// [`Self::configured_sections`], with each one's plugin name:
-    /// `NO_PLUGIN` for those no plugin is registered for.
+    /// Like [`Self::configured_sections`], pairing each section with its plugin
+    /// name (or `NO_PLUGIN` for unregistered sections).
     fn named_configured_sections(&self) -> impl Iterator<Item = (&'static str, Section<'_>)> + '_ {
         let sections = self
             .pool_settings
@@ -704,9 +702,9 @@ impl QueryRouter {
         registered.chain(unregistered)
     }
 
-    /// Identifies the plugin configuration statements are planned with: 0 if
-    /// no plugin that plans them is on. A statement planned with another
-    /// generation must be planned again.
+    /// Returns a non-zero generation fingerprint of the pool's active configured
+    /// plugin sections, or `0` when no configured plugins are enabled. Prepared
+    /// statements planned under a different generation must be replanned.
     pub fn plan_generation(&self) -> u64 {
         self.plan_generation
     }
@@ -739,29 +737,32 @@ impl QueryRouter {
         hasher.finish() | 1
     }
 
-    /// Registered code runs independently of pool TOML and parser routing
-    /// settings. Legacy plugins retain their configured parser requirement.
+    /// Returns `true` if any plugins are active for this pool. Process-registered
+    /// plugins always run regardless of pool TOML settings; pool-configured and
+    /// legacy plugins require `query_parser_enabled`.
     pub fn plugins_enabled(&self) -> bool {
         self.registered_plugins.has_process_plugins()
             || (self.pool_settings.plugins.is_some() && self.pool_settings.query_parser_enabled)
     }
 
-    /// Queries that can't be parsed must be rejected instead of forwarded,
-    /// because a plugin needs to see every query.
+    /// Returns `true` when unparseable queries must be rejected rather than
+    /// forwarded unchecked because a plugin needs to inspect every query.
     pub fn plugins_require_parse(&self) -> bool {
         self.registered_plugins.has_process_plugins()
             || (self.plugins_enabled() && self.pool_settings.plugins_require_parse)
     }
 
-    /// External policy is opaque to the core, so no unparsed query can bypass
-    /// it. Nor can one bypass a configured plugin that's on, unless it allows
-    /// unparsed queries outside its gated tables. Legacy plugins, and those
-    /// that allow them, retain their table-scoped compatibility exceptions.
+    /// Returns `true` if an unparseable `Query` or `Parse` message must be
+    /// rejected rather than forwarded. Process-registered plugins and unloaded
+    /// plugin sections reject every unparseable message; configured plugins and
+    /// legacy plugins with `plugins_require_parse` reject any message that is not
+    /// demonstrably table-free or that might touch a gated table.
     pub fn rejects_unparsed(&self, message: &BytesMut) -> bool {
         if self.registered_plugins.has_process_plugins() {
             return true;
         }
-        // A section no plugin parsed can't say what it checks.
+        // Fail closed when a configured plugin section did not load, because we
+        // cannot know which tables it gates.
         if self.plugins_enabled()
             && self
                 .configured_sections()
@@ -769,14 +770,14 @@ impl QueryRouter {
         {
             return true;
         }
-        // How a statement runs on every shard is read from it.
+        // Scatter routing must parse every statement to decide how to run across shards.
         let every = self.refuses_every_unparsed() || self.scatters();
         if !every && !self.plugins_require_parse() {
             return false;
         }
 
         let mut cursor = Cursor::new(message);
-        // A message too short to have a header can't be parsed.
+        // Reject messages too short to contain the 5-byte Postgres message header.
         let Ok(code) = cursor.take_u8() else {
             return true;
         };
@@ -798,8 +799,8 @@ impl QueryRouter {
         }
     }
 
-    /// A configured plugin that's on sees every statement that reaches the
-    /// server, unless it allows unparsed ones outside its gated tables (see
+    /// Returns `true` if any enabled configured plugin requires parsing every
+    /// statement rather than only those mentioning its gated tables (see
     /// `ConfiguredPlugin::allows_unparsed_outside_gated_tables`).
     fn refuses_every_unparsed(&self) -> bool {
         self.plugins_enabled()
@@ -809,27 +810,25 @@ impl QueryRouter {
             })
     }
 
-    /// A query the parser couldn't read might touch a table a plugin checks:
-    /// its text has a name a plugin gates (a table's, or a function's that
-    /// runs SQL given as text, which can build any name), or Unicode escapes
-    /// (`U&"..."`), which can spell any name. A VACUUM without a table name
-    /// processes every table, so any VACUUM might, as might a `DO` block or a
-    /// function or procedure whose body is a string.
+    /// Conservatively checks whether an unparseable query string might touch a
+    /// gated table: it matches if the text contains a gated name, Unicode
+    /// identifier escapes (`U&"..."`), a `VACUUM` (which without a table name
+    /// scans every table), or a string-bodied statement (`DO`, `CREATE FUNCTION`,
+    /// `CREATE PROCEDURE`).
     fn might_touch_gated(&self, original: &str) -> bool {
         let query = original.to_ascii_lowercase();
         let gated = self.gated_tables();
         query.contains("u&")
             || (!gated.is_empty() && first_word(&query) == "vacuum")
-            // Dollar-quote tags are case-sensitive, so the tokenizer reads the
-            // text as written.
+            // Preserve original casing because Postgres dollar-quote tags are case-sensitive.
             || (!gated.is_empty() && runs_string_body(original))
             || gated
                 .iter()
                 .any(|table| query.contains(&table.to_ascii_lowercase()))
     }
 
-    /// Names plugins gate: the tables they check statements on, and others an
-    /// unparsed query mustn't mention (see `ConfiguredPlugin::gated_tables`).
+    /// Collects all table and function names gated by `table_access` and enabled
+    /// configured plugins (see `ConfiguredPlugin::gated_tables`).
     fn gated_tables(&self) -> Vec<&str> {
         let mut tables = Vec::new();
         if let Some(ref plugins) = self.pool_settings.plugins {

@@ -75,11 +75,11 @@ static DATABASE_ACTIVITY_CACHE: OnceLock<Cache<String, DatabaseActivityState>> =
 // A moka cache for the tables, the key is the db_table.
 static TABLE_MUTATIONS_CACHE: OnceLock<Cache<String, bool>> = OnceLock::new();
 
-/// How a pool's queries are routed, by shape (`sql::fingerprint`): whether a
-/// query of that shape writes. None for a shape the client reads the
-/// statements of: one that begins or ends a transaction, or isn't parsed.
-/// Two shapes with one fingerprint, 64 bits of a hash that isn't keyed, would
-/// share a route.
+/// Per-pool cache mapping a SQL fingerprint (`sql::fingerprint`) to its routing
+/// outcome: `Some(true)` for a write, `Some(false)` for a read, or `None` when
+/// the client must inspect the parsed statements (for example, transaction
+/// control or unparseable SQL). Because the fingerprint is an unkeyed 64-bit
+/// hash, colliding query shapes would share a cached route.
 #[derive(Clone, Debug)]
 pub struct Routes(Cache<u64, Option<bool>>);
 
@@ -89,16 +89,16 @@ impl Default for Routes {
     }
 }
 
-/// How the client chose the shard it's on.
+/// Records how the client selected its current shard.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Chose {
-    /// It didn't: a statement's sharding key said, if anything did.
+    /// No explicit client choice; the shard came from statement sharding keys, if any.
     #[default]
     Nothing,
-    /// By number: SET SHARD, a `shard_id` comment.
+    /// Selected by explicit shard number via `SET SHARD` or a `shard_id` comment.
     Shard,
-    /// By sharding key: SET SHARDING KEY, a `sharding_key` comment. The
-    /// key's shard is found again when the pool's shards change.
+    /// Selected by sharding key via `SET SHARDING KEY` or a `sharding_key` comment.
+    /// The key is retained so the shard can be recomputed if the pool's shard count changes.
     Key(Key),
 }
 
@@ -107,10 +107,10 @@ pub struct QueryRouter {
     /// Which shard we should be talking to right now.
     active_shard: Option<usize>,
 
-    /// How the client chose `active_shard`.
+    /// How the client selected `active_shard`.
     chose: Chose,
 
-    /// The shard of the client's tenant (`pin`), which comes first.
+    /// Shard pinned by the client's verified tenant via `pin`, which takes precedence over other shard selection.
     tenant_shard: Option<usize>,
 
     /// Which server should we be talking to.
@@ -127,11 +127,10 @@ pub struct QueryRouter {
 
     registered_plugins: Arc<PluginRegistry>,
 
-    /// `plan_generation()`, kept current with the pool settings.
+    /// Cached value of `plan_generation()`, updated whenever pool settings change.
     plan_generation: u64,
 
-    /// The plugin the plugin chain last called: the one a chain error or
-    /// timeout is counted for.
+    /// Name of the plugin most recently invoked by the plugin chain, used to attribute chain errors and timeouts.
     running: parking_lot::Mutex<&'static str>,
 }
 
@@ -168,8 +167,9 @@ impl QueryRouter {
         Self::with_plugins(registry::process_plugins())
     }
 
-    /// Explicit injection keeps library callers and tests independent of the
-    /// process-wide runner. The registry is shared, never copied per statement.
+    /// Creates a router with an injected plugin registry so library callers and
+    /// tests stay independent of the process-wide registry. The `Arc` is shared
+    /// rather than cloned per statement.
     pub fn with_plugins(registered_plugins: Arc<PluginRegistry>) -> QueryRouter {
         let mut router = QueryRouter {
             active_shard: None,
@@ -191,7 +191,7 @@ impl QueryRouter {
     pub fn update_pool_settings(&mut self, pool_settings: &PoolSettings) {
         self.pool_settings = pool_settings.clone();
         self.plan_generation = self.compute_plan_generation();
-        // The key the client chose may be on another shard now.
+        // Recompute the active shard in case a reload changed the pool's sharding layout.
         if let Chose::Key(key) = &self.chose {
             self.active_shard = Some(self.shard_of(key));
         }
@@ -220,8 +220,8 @@ impl QueryRouter {
                     // Check only the first block of bytes configured by the pool settings
                     let query_start_index = mem::size_of::<u8>() + mem::size_of::<i32>();
 
-                    // The length the client gives may not match the bytes it
-                    // sent, so the segment never goes past either of them.
+                    // Clamp the search window to both the declared message length and the
+                    // actual received bytes so a mismatched length header cannot panic.
                     let body = &message_buffer[query_start_index..];
                     let seg = cmp::min(len.saturating_sub(5), body.len());
                     let seg = cmp::min(seg, self.pool_settings.regex_search_limit);
@@ -263,7 +263,7 @@ impl QueryRouter {
             return None;
         }
 
-        // A query that isn't a string is left to the server, which refuses it.
+        // Forward malformed or non-string payloads to the server so it rejects them.
         let query = message_cursor.read_string().ok()?;
 
         let regex_set = CUSTOM_SQL_REGEX_SET.get()?;
@@ -330,17 +330,16 @@ impl QueryRouter {
 
         match command {
             Command::SetShardingKey => {
-                // What isn't a key is left to the server, which refuses the
-                // query.
+                // Leave invalid key values to the server so it rejects the query.
                 value = self.choose(self.key_type().key(&value)?).to_string();
             }
 
             Command::SetShard => {
                 let shard = match value.to_ascii_uppercase().as_ref() {
                     "ANY" => rand::random_range(0..self.pool_settings.shards),
-                    // The regex allows only digits, so a number that doesn't
-                    // parse is too large for any pool: the client is told the
-                    // shard is not configured.
+                    // The regex matches only digits, so a parse failure means the
+                    // number overflows `usize` and exceeds every pool's shard count;
+                    // `usize::MAX` lets the caller report an unconfigured shard.
                     _ => value.parse::<usize>().unwrap_or(usize::MAX),
                 };
                 self.set_shard(Some(shard), Chose::Shard);
@@ -401,10 +400,11 @@ impl QueryRouter {
         Self::parse_sql(&self.sql(message)?)
     }
 
-    /// Route a query like the last one of its shape, without reading its
-    /// statements: a sixth of the work. False if something needs them: a
-    /// plugin, the observer, shard inference or activity routing, or the
-    /// client, for a query that begins or ends a transaction or isn't parsed.
+    /// Routes a query using the cached decision for its SQL fingerprint without
+    /// parsing the full AST on cache hits. Returns `false` when full statement
+    /// inspection is required (for plugins, SQL observer, automatic shard
+    /// inference, database activity routing, transaction control, or unparseable
+    /// queries).
     pub fn route_by_shape(&mut self, message: &BytesMut) -> bool {
         let settings = &self.pool_settings;
         if !self.query_parser_enabled()
@@ -442,16 +442,18 @@ impl QueryRouter {
         true
     }
 
-    /// Where `infer` sends a query, as whether it writes. None for a query
-    /// the client reads the statements of.
+    /// Infers whether `ast` writes (`Some(true)`) or only reads (`Some(false)`).
+    /// Returns `None` for transaction statements or statements whose role cannot
+    /// be inferred, which the caller must handle directly.
     fn route(&mut self, ast: &Vec<Statement>) -> Option<bool> {
         let transaction = |statement| matches!(statement, &Statement::TransactionStmt(_));
         let inferred = !ast.iter().any(transaction) && self.infer(ast).is_ok();
-        // Only a write is sent to the primary by name.
+        // `infer` sets `Role::Primary` explicitly only for write statements.
         inferred.then(|| self.active_role == Some(Role::Primary))
     }
 
-    /// Where reads go: a replica, or any server if the primary takes them too.
+    /// Returns the role used for read-only queries: `Role::Replica`, or `None`
+    /// (any server) when primary reads are enabled.
     fn read_role(&self) -> Option<Role> {
         match self.primary_reads_enabled() {
             false => Some(Role::Replica),
@@ -459,7 +461,8 @@ impl QueryRouter {
         }
     }
 
-    /// The SQL of a Query or a Parse, if it's short enough to parse.
+    /// Extracts the SQL string from a Postgres `Query` (`'Q'`) or `Parse` (`'P'`)
+    /// message if its length is within `query_parser_max_length`.
     fn sql(&self, message: &BytesMut) -> Result<String, Error> {
         let mut message_cursor = Cursor::new(message);
 
@@ -502,8 +505,8 @@ impl QueryRouter {
         Ok(query)
     }
 
-    /// Parse a plugin's rewrite again from the SQL that's sent, with the limits
-    /// of a client's query, so it's checked as the server will read it.
+    /// Reparses SQL produced by a plugin rewrite under the same length limit as
+    /// client queries so downstream checks see the statements Postgres will execute.
     fn parse_rewrite(&self, sql: &str) -> Result<Vec<Statement>, Error> {
         match self.pool_settings.query_parser_max_length {
             Some(max_length) if sql.len() > max_length => Err(Error::QueryRouterParserError(
@@ -515,12 +518,12 @@ impl QueryRouter {
 
     fn parse_sql(query: &str) -> Result<Vec<Statement>, Error> {
         match sql::parse(query) {
-            // The body of a DO block is a string the parser doesn't read, so
-            // plugins couldn't check it: it counts as not parsed.
+            // A `DO` block body is an opaque string that the SQL parser does not
+            // inspect, so plugins cannot check it; treat it as unparseable.
             Ok(ast) if !ast.iter().any(|q| matches!(q, Statement::DoStmt(_))) => Ok(ast),
             _ => {
-                // Parser errors can quote SQL literals, including passwords.
-                // Callers log this error and may also return it to the client.
+                // Return a fixed error message because parser diagnostics can quote
+                // SQL literals (such as passwords), and callers may log or forward it.
                 debug!("SQL parsing failed");
                 Err(Error::QueryRouterParserError(
                     "SQL syntax is not supported by the query parser".into(),
@@ -681,8 +684,8 @@ impl QueryRouter {
             if let Some(prev_shard) = *prev_inferred_shard {
                 if prev_shard != shard {
                     debug!("Found more than one shard in the query, not supported yet");
-                    // The client runs the message all the same: not if one
-                    // of its keys is on no shard.
+                    // Callers may still execute the message after this error, so
+                    // record `NOWHERE` to prevent running a key that maps to no shard.
                     if shard == NOWHERE {
                         self.set_shard(Some(NOWHERE), Chose::Nothing);
                     }
@@ -728,8 +731,8 @@ impl QueryRouter {
         }
     }
 
-    /// The keys of a statement's tables in the table mutation cache: the
-    /// database name and each part of a table's name, e.g. "mydb.mytable".
+    /// Builds table mutation cache keys (`"<db>.<name_part>"`) for every
+    /// non-empty catalog, schema, and relation name referenced by `q`.
     fn table_mutation_cache_keys(&self, q: &Statement) -> Vec<String> {
         let tables = Touched::by(q).map_or(Vec::new(), |touched| touched.tables);
         let parts = tables
@@ -741,29 +744,27 @@ impl QueryRouter {
             .collect()
     }
 
-    /// The type of the pool's sharding keys.
     fn key_type(&self) -> KeyType {
         self.pool_settings.sharding_key_type
     }
 
-    /// The shard a sharding key lives on.
     fn shard_of(&self, key: &Key) -> usize {
         self.pool_settings.shard_of(key)
     }
 
-    /// Send the client's queries to the shard of its tenant, the tenant of
-    /// the identity it set, if the pool shards by it. That needs no SQL read,
-    /// and nothing else moves the client to another shard.
+    /// Pins this router to the shard of the client's verified `tenant` when the
+    /// pool shards by tenant. Once pinned, SQL sharding-key extraction is skipped
+    /// and nothing else can move the client to another shard.
     pub fn pin(&mut self, tenant: Option<&str>) {
         self.tenant_shard = self.pool_settings.tenant_shard(tenant);
     }
 
-    /// Whether a query's shard is read from the sharding key in it.
+    /// Returns `true` when the router infers shards from SQL sharding keys.
     pub fn infers_shard(&self) -> bool {
         self.pool_settings.automatic_sharding_key.is_some() && self.tenant_shard.is_none()
     }
 
-    /// The role the client chose with SET SERVER ROLE, if it chose one.
+    /// Returns the role explicitly chosen via `SET SERVER ROLE`, if any.
     pub fn chosen_role(&self) -> Option<Role> {
         match self.query_parser_enabled {
             Some(false) => self.active_role,
@@ -786,21 +787,21 @@ impl QueryRouter {
         self.tenant_shard.or(self.active_shard)
     }
 
-    /// Go to a shard, as the client `chose` or a statement's sharding key
-    /// said.
+    /// Sets the active shard and records how it was selected (`chose`).
     pub fn set_shard(&mut self, shard: Option<usize>, chose: Chose) {
         self.active_shard = shard;
         self.chose = chose;
     }
 
-    /// Go to the shard of a sharding key the client chose.
+    /// Selects the shard for `key` and records `Chose::Key(key)` so it can be
+    /// recomputed on config reload.
     fn choose(&mut self, key: Key) -> usize {
         let shard = self.shard_of(&key);
         self.set_shard(Some(shard), Chose::Key(key));
         shard
     }
 
-    /// How the client chose the shard it's on.
+    /// Returns how the client selected its current shard.
     pub fn chose_shard(&self) -> Chose {
         self.chose.clone()
     }
