@@ -2,7 +2,7 @@
 //!
 //! Only compiled for `cargo test` or with the `test-plugins` feature.
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -16,17 +16,30 @@ pub const ENABLE_ENV: &str = "PGCAT_TEST_PLUGINS";
 
 /// Whether the process environment explicitly allows the test-only plugin.
 pub fn allowed_by_env() -> bool {
-    std::env::var(ENABLE_ENV).as_deref() == Ok("1")
+    allowed_by_env_value(std::env::var(ENABLE_ENV).ok().as_deref())
 }
 
-/// Refuse `[plugins.testing]` unless `PGCAT_TEST_PLUGINS=1` is set, and log a
-/// prominent warning when the plugin is enabled.
+/// Whether a given `PGCAT_TEST_PLUGINS` value explicitly allows the test-only plugin.
+pub fn allowed_by_env_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Refuse an enabled `[plugins.testing]` unless `PGCAT_TEST_PLUGINS=1` is set,
+/// and log a prominent warning once per process when active.
 pub fn validate_config(enabled: bool) -> Result<(), Error> {
-    validate_config_with(enabled, allowed_by_env())
+    let env_value = std::env::var(ENABLE_ENV).ok();
+    validate_config_with_env(enabled, env_value.as_deref())
 }
 
-fn validate_config_with(enabled: bool, allowed: bool) -> Result<(), Error> {
-    if !allowed {
+pub(crate) fn validate_config_with_env(
+    enabled: bool,
+    env_value: Option<&str>,
+) -> Result<(), Error> {
+    if !enabled {
+        return Ok(());
+    }
+
+    if !allowed_by_env_value(env_value) {
         error!(
             "plugins.testing is compiled in for tests only and refuses to load unless {}=1 is set in the environment",
             ENABLE_ENV
@@ -34,12 +47,14 @@ fn validate_config_with(enabled: bool, allowed: bool) -> Result<(), Error> {
         return Err(Error::BadConfig);
     }
 
-    if enabled {
+    // Autoreload re-validates the config periodically, so warn once per process.
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
         warn!(
             "plugins.testing is enabled via {}=1; this plugin is for tests only and must never be used in production",
             ENABLE_ENV
         );
-    }
+    });
 
     Ok(())
 }
@@ -404,9 +419,14 @@ mod tests {
 
     #[test]
     fn testing_plugin_refuses_to_load_without_env_opt_in() {
-        assert_eq!(validate_config_with(true, false), Err(Error::BadConfig));
-        assert_eq!(validate_config_with(false, false), Err(Error::BadConfig));
-        assert_eq!(validate_config_with(true, true), Ok(()));
-        assert_eq!(validate_config_with(false, true), Ok(()));
+        assert_eq!(validate_config_with_env(true, None), Err(Error::BadConfig));
+        assert_eq!(
+            validate_config_with_env(true, Some("0")),
+            Err(Error::BadConfig)
+        );
+        assert_eq!(validate_config_with_env(true, Some("1")), Ok(()));
+        assert_eq!(validate_config_with_env(false, None), Ok(()));
+        assert_eq!(validate_config_with_env(false, Some("0")), Ok(()));
+        assert_eq!(validate_config_with_env(false, Some("1")), Ok(()));
     }
 }

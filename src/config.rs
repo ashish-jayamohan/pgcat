@@ -2013,6 +2013,19 @@ impl Config {
     /// `validate`, with the configured plugins of `plugins` parsing and checking
     /// the `[plugins.<name>]` sections.
     pub fn validate_with_plugins(&mut self, plugins: &PluginRegistry) -> Result<(), Error> {
+        #[cfg(any(test, feature = "test-plugins"))]
+        let test_plugins_env = std::env::var(crate::plugins::testing::ENABLE_ENV).ok();
+        #[cfg(any(test, feature = "test-plugins"))]
+        return self.validate_with_plugins_and_test_env(plugins, test_plugins_env.as_deref());
+        #[cfg(not(any(test, feature = "test-plugins")))]
+        self.validate_with_plugins_and_test_env(plugins)
+    }
+
+    fn validate_with_plugins_and_test_env(
+        &mut self,
+        plugins: &PluginRegistry,
+        #[cfg(any(test, feature = "test-plugins"))] test_plugins_env: Option<&str>,
+    ) -> Result<(), Error> {
         // Validation for auth_query feature
         if self.general.auth_query.is_some()
             && (self.general.auth_query_user.is_none()
@@ -2146,14 +2159,20 @@ impl Config {
             }
             #[cfg(any(test, feature = "test-plugins"))]
             if let Some(ref testing) = global.testing {
-                crate::plugins::testing::validate_config(testing.enabled)?;
+                crate::plugins::testing::validate_config_with_env(
+                    testing.enabled,
+                    test_plugins_env,
+                )?;
             }
         }
 
         for (name, pool) in self.pools.iter_mut() {
             #[cfg(any(test, feature = "test-plugins"))]
             if let Some(testing) = pool.plugins.as_ref().and_then(|own| own.testing.as_ref()) {
-                if let Err(err) = crate::plugins::testing::validate_config(testing.enabled) {
+                if let Err(err) = crate::plugins::testing::validate_config_with_env(
+                    testing.enabled,
+                    test_plugins_env,
+                ) {
                     error!("Error in pool {{ {} }}", name);
                     return Err(err);
                 }
@@ -3098,10 +3117,8 @@ servers = [["127.0.0.1", 5432, "primary"]]
     }
 
     #[test]
-    #[serial_test::serial]
     fn test_testing_plugin_requires_env_opt_in() {
-        let env_var = crate::plugins::testing::ENABLE_ENV;
-        let previous = std::env::var_os(env_var);
+        let registry = PluginRegistry::default();
 
         let mut config = Config {
             plugins: Some(Plugins {
@@ -3132,22 +3149,41 @@ servers = [["127.0.0.1", 5432, "primary"]]
             ..Config::default()
         };
 
-        std::env::remove_var(env_var);
-        assert!(config.validate().is_err());
-        assert!(pool_config.validate().is_err());
+        assert!(config
+            .validate_with_plugins_and_test_env(&registry, None)
+            .is_err());
+        assert!(pool_config
+            .validate_with_plugins_and_test_env(&registry, None)
+            .is_err());
 
-        std::env::set_var(env_var, "0");
-        assert!(config.validate().is_err());
-        assert!(pool_config.validate().is_err());
+        assert!(config
+            .validate_with_plugins_and_test_env(&registry, Some("0"))
+            .is_err());
+        assert!(pool_config
+            .validate_with_plugins_and_test_env(&registry, Some("0"))
+            .is_err());
 
-        std::env::set_var(env_var, "1");
-        assert!(config.validate().is_ok());
-        assert!(pool_config.validate().is_ok());
+        assert!(config
+            .validate_with_plugins_and_test_env(&registry, Some("1"))
+            .is_ok());
+        assert!(pool_config
+            .validate_with_plugins_and_test_env(&registry, Some("1"))
+            .is_ok());
 
-        match previous {
-            Some(value) => std::env::set_var(env_var, value),
-            None => std::env::remove_var(env_var),
-        }
+        // A disabled [plugins.testing] section does not require the env var.
+        let mut disabled_config = Config {
+            plugins: Some(Plugins {
+                testing: Some(Testing {
+                    enabled: false,
+                    ..Testing::default()
+                }),
+                ..Plugins::default()
+            }),
+            ..Config::default()
+        };
+        assert!(disabled_config
+            .validate_with_plugins_and_test_env(&registry, None)
+            .is_ok());
     }
 
     #[test]
