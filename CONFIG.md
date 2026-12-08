@@ -1267,13 +1267,14 @@ key still goes to that key's shard, and so does every statement of a client that
   `NATURAL RIGHT JOIN` or `NATURAL FULL JOIN` (join with `USING` instead); a `RIGHT` or `FULL JOIN`
   with `USING` or `NATURAL` that pgcat cannot rewrite, such as one in parentheses, in a set
   operation of more than two queries or in a subquery of an expression (join with `ON` instead);
-  an inner or `LEFT JOIN` with `NATURAL`, or with `USING` on a column that a `RIGHT` or
-  `FULL JOIN ... USING` before it merged (join with `ON` instead); and a uuid not written
-  in lower case with hyphens compared with an expression of a uuid column other than the column
+  an inner or `LEFT JOIN` after a `RIGHT` or `FULL JOIN ... USING` in the same `FROM` item that
+  is `NATURAL` or joins `USING` a column the earlier join merged (join with `ON` instead); and a
+  uuid not written in lower case with hyphens compared with an expression of a uuid column other than the column
   itself or the column cast to text, such as `COALESCE(u, v)`. A text literal compared with a uuid
   column that isn't a uuid fails with error `22P02`, as in Postgres. Inside a subquery, a
   reference to the merged column of a `RIGHT` or `FULL JOIN ... USING` has to be qualified with a
-  table name: an unqualified one (that isn't a column of the subquery's own tables) is an error.
+  table name (for a `FULL JOIN`, write `COALESCE(a.x, b.x)`): an unqualified one (that isn't a
+  column of the subquery's own tables) is an error.
   With more statements running than [`scatter_query_concurrency`](#scatter_query_concurrency)
   allows, one fails with `53000`.
 - An `INSERT ... VALUES` with a column list and a sharding key in every row is split: each shard
@@ -1407,8 +1408,10 @@ SQL isn't Postgres's in everything:
   zone). A `TimeZone` pgcat can't read, a POSIX rule such as `EST5EDT,M3.2.0,M11.1.0`, fails with
   `0A000`, and so do `to_char` and a time, a timestamp or a date cast to text (`placed::text`,
   `'on ' || day`), whose formats aren't Postgres's.
-- A `varchar` or a `uuid` is read as `text`. A `uuid` equals a string only as Postgres writes it:
-  in lowercase, with its hyphens.
+- A `varchar` or a `uuid` is read as `text`. A string or a parameter compared with a `uuid`
+  column (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `IN`, `BETWEEN`) is read as a
+  uuid in any spelling Postgres accepts. Compared with the column cast to text (`u::text`), it
+  matches only as Postgres writes a uuid: in lowercase, with its hyphens.
 - Integer arithmetic is Postgres's: an integer literal is an `integer` if it fits one, a result
   past its type's range fails with `22003`, and a division by zero with `22012`. The `sum` of a
   `bigint` is a `numeric`. The `abs` of the lowest value of its type, and a cast to a narrower
@@ -1432,12 +1435,16 @@ SQL isn't Postgres's in everything:
 - Two aggregates whose only difference is a cast (`sum(x), sum(x::int)`) fail with `0A000`.
 - Text is ordered byte by byte, not by the database's collation.
 - Numeric division (`/` with a `numeric` operand) fails with `0A000`.
-- Interval comparisons, ordering, grouping, text casts, and interval output columns are refused
-  with `0A000`.
-- Operations whose `numeric` scale or type differs from Postgres (`trunc`/`round`/`ceil`/`floor` on
-  scaled `numeric`, `CASE`/`COALESCE`/`least`/`greatest` mixing numeric scales, `stddev`/`variance`
-  on integers or `numeric`, unconstrained `::numeric` casts, and `power`/`sqrt`/`exp`/`ln`/`log` on
-  `numeric`) are refused with `0A000`.
+- An interval is refused with `0A000` where Arrow's answer differs from Postgres's: as an output
+  column, and compared (also in `IN` and `BETWEEN`), ordered, made `DISTINCT`, grouped, joined on,
+  cast to text, passed to `min` or `max`, or in a window's `PARTITION BY` or `ORDER BY`.
+- Operations whose `numeric` scale or type differs from Postgres's are refused with `0A000`:
+  `trunc`, `round`, `ceil`, `ceiling` or `floor`, with one argument, of a `numeric` with a
+  positive scale; `round` or `trunc` of a `numeric` to a number of decimals that isn't a
+  constant; `CASE`, `COALESCE`, `least` or `greatest` mixing `numeric` scales, or a `numeric`
+  with another type; `stddev` or `variance` (in any form, also as a window function) of an
+  integer or a `numeric`; unconstrained `::numeric` casts; and `power`, `pow`, `sqrt`, `exp`,
+  `ln`, `log`, `log10` or `log2` of a `numeric`.
 - A function that DataFusion doesn't have fails the statement.
 
 ### scatter_memory_limit
