@@ -675,7 +675,7 @@ where
     /// Plans with the plugins of the client's pool as reloaded since the client
     /// last looked, keeping the server the client holds, which is still the
     /// same database. Costs an atomic load unless there was a reload. Returns
-    /// whether the plugin configuration or the sharding changed.
+    /// `plan_with`'s result, after a reload that changed the plugins.
     pub(super) fn follow_reload(&mut self, query_router: &mut QueryRouter) -> bool {
         let generation = pools_generation();
         if generation == self.pools_generation {

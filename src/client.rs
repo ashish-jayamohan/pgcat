@@ -19,11 +19,11 @@
 //!   one.
 //! - `server_io`: sending to the server and relaying its replies.
 //! - `refuse`: refusing a statement or a batch with an error.
-//! - `identity`: the `PGCAT_IDENTITY` commands, the tenant guard, and the rows
+//! - `caller`: the `PGCAT_IDENTITY` commands, the tenant guard, and the rows
 //!   pgcat answers itself.
 //! - `cross_shard`: the transaction pgcat keeps open on several shards. Its
 //!   commit uses two-phase commit, described in `crate::two_phase`.
-//! - `scatter`: statements and COPYs sent to several shards at once, whose
+//! - `fan_out`: statements and COPYs sent to several shards at once, whose
 //!   replies pgcat merges.
 
 use crate::client_writer::ClientWriter;
