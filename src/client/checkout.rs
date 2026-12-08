@@ -131,6 +131,7 @@ where
             self.stats.waiting();
         }
 
+        // Grab a server from the pool.
         let checkout = pool.get_beside(shard, role, &self.stats, beside);
         let (mut reference, address) = match checkout.await {
             Ok(conn) => {
@@ -138,8 +139,10 @@ where
                 conn
             }
             Err(err) => {
-                // No server: the client is sent an error, and what was
-                // planned for the message is dropped.
+                // Client is attempting to get results from the server,
+                // but we were unable to grab a connection from the pool
+                // We'll send back an error message and clean the extended
+                // protocol buffer
                 self.stats.idle();
                 self.response_rewriter.reset();
                 self.query_plan = None;
@@ -161,10 +164,10 @@ where
                     ),
                 };
                 match code {
-                    // The buffered batch was not sent, so it is dropped and
-                    // a later Sync doesn't run it. After a Flush, as the
-                    // server would, everything until the next Sync is
-                    // ignored, and no ReadyForQuery is sent until then.
+                    // The buffered batch was not sent, so it is dropped: a
+                    // later Sync must not run it. On Flush, as the server
+                    // would, everything until the next Sync is ignored,
+                    // and no ReadyForQuery is sent before it.
                     b'S' | b'H' => {
                         let sync = code == b'S';
                         if sync {
@@ -172,8 +175,8 @@ where
                         }
                         self.reject_batch(&error, sync, None).await?;
                     }
-                    // Extended-protocol messages buffered before a simple
-                    // Query stay buffered: only the Query is refused.
+                    // Extended messages buffered before a simple Query
+                    // stay buffered: only the Query is refused.
                     b'Q' => {
                         trace_context::query_refused(
                             &mut self.traces,
@@ -183,7 +186,7 @@ where
                         );
                         error_response(&mut self.write, &error).await?
                     }
-                    // A FunctionCall, for example, which has no trace span.
+                    // A function call, say, which has no span.
                     _ => error_response(&mut self.write, &error).await?,
                 }
 
@@ -209,8 +212,8 @@ where
                             "checkout failure limit reached ({} / {})",
                             self.checkout_failures, limit
                         );
-                        // The session ends, and extended-protocol messages
-                        // still waiting for their Sync never run.
+                        // The session ends: extended messages still waiting
+                        // for their Sync never run.
                         trace_context::refused(
                             &mut self.traces,
                             &with_sqlstate(NO_SERVER_CONNECTION, &error),
@@ -226,10 +229,10 @@ where
         };
 
         // What was planned before a reload changed the plugin configuration
-        // (while the pool was paused, or while the client waited for a
-        // server) can't run. Nothing was sent on the server yet, so it just
-        // goes back to the pool.
+        // (while the pool was paused, or the client waited for a server)
+        // can't run.
         replanned |= self.follow_reload(query_router);
+        // Nothing was sent on the server yet: it goes back to the pool.
         if (replanned && self.refuse_stale_plan(code).await?)
             || self.recheck_identity(query_router, code, None).await?
         {
@@ -269,10 +272,9 @@ where
             fatal_response(&mut self.write, &error.code, &error.message).await?;
             return Err(Error::ClientError(error.message));
         }
-        // The previous user's statements may have changed the tenant
-        // parameter without naming it (through a function, a view or a
-        // default that sets it), so it is set at every checkout, whatever
-        // pgcat set before.
+        // The last user's statements may have changed the tenant parameter
+        // without naming it (a function, view or default that sets it), so
+        // it's set at every checkout, whatever pgcat set before.
         server.forget_tenant();
         self.sync_tenant(server, pool).await?;
         // From here the server's session is the client's: if an error returns
@@ -323,11 +325,12 @@ where
 
     /// The client's message runs on `server`, at `address`.
     fn attach(&mut self, server: &mut Server, address: &Address) {
-        // The server is claimed with the client's cancel key, so a
-        // CancelRequest from the client reaches it.
+        // Server is assigned to the client in case the client wants to
+        // cancel a query later.
         server.claim(self.process_id, self.secret_key);
         self.connected_to_server = true;
 
+        // Update statistics
         self.stats.active();
 
         self.last_address_id = Some(address.id);
@@ -336,6 +339,7 @@ where
 
     /// The client's server goes back to the pool.
     pub(super) async fn check_in(&mut self, server: &mut Server) -> Result<(), Error> {
+        // The server is no longer bound to us, we can't cancel its queries anymore.
         debug!("Releasing server back into the pool");
 
         // The server is unclaimed first, so a CancelRequest from the client
@@ -355,8 +359,8 @@ where
         Ok(())
     }
 
-    /// The client's pool. If it no longer exists (a reload removed it), the
-    /// client is sent an error.
+    /// Retrieve connection pool, if it exists.
+    /// Return an error to the client otherwise.
     pub(super) async fn get_pool(&mut self) -> Result<ConnectionPool, Error> {
         match get_pool(&self.pool_name, &self.username) {
             Some(pool) => Ok(pool),
@@ -380,8 +384,7 @@ where
         }
     }
 
-    /// Removes the client's cancel key from the cancel map, so a CancelRequest
-    /// with it no longer reaches the client's server.
+    /// Release the server from the client: it can't cancel its queries anymore.
     pub fn release(&self) {
         let mut guard = self.client_server_map.lock();
         guard.remove(&(self.process_id, self.secret_key));
@@ -394,8 +397,8 @@ where
         let servers = {
             let guard = self.client_server_map.lock();
 
-            // The servers are copied so the lock is held only briefly.
             match guard.get(&(self.process_id, self.secret_key)) {
+                // Drop the mutex as soon as possible.
                 Some(servers) if !servers.is_empty() => servers.clone(),
 
                 // No client has this key, or it holds no server. As in

@@ -49,8 +49,8 @@ where
             .await?;
 
         let query_start = Instant::now();
-        // The reply can arrive in several chunks: `Server::recv` returns early
-        // once it has buffered 8196 bytes of rows or COPY data.
+        // Read all data the server has to offer, which can be multiple messages
+        // buffered in 8196 bytes chunks.
         loop {
             let response = self
                 .receive_server_message(server, address, pool, client_stats)
@@ -110,6 +110,7 @@ where
             }
         }
 
+        // Report query executed statistics.
         client_stats.query();
         server.stats().query(
             Instant::now().duration_since(query_start).as_millis() as u64,
@@ -203,12 +204,9 @@ where
         }
     }
 
-    /// Clears the client's named prepared statements when the server
-    /// completed `DEALLOCATE ALL` or `DISCARD ALL`, keeping the unnamed
-    /// statement (`""`) and any statements parsed after that command in the
-    /// same pipelined batch. `message` is a chunk of the reply, `reset` says
-    /// the server saw such a command, and `reply_done` that the chunk ends the
-    /// reply.
+    /// Clear the client's named prepared-statement maps when the server completed
+    /// `DEALLOCATE ALL` or `DISCARD ALL`, preserving the unnamed statement (`""`)
+    /// and any statements parsed after that command in the same pipelined batch.
     pub(super) fn observe_deallocate_in_reply(
         &mut self,
         message: &[u8],
@@ -309,10 +307,9 @@ where
                         withhold_server_text(&mut message);
                     }
 
-                    // The server says its session now reads strings
-                    // differently (for example, a function changed
-                    // standard_conforming_strings), so the tenant guard can't
-                    // check what the client sends next.
+                    // The server says its session reads strings differently now,
+                    // e.g. a function changed standard_conforming_strings: the
+                    // tenant guard can't check what the client sends next.
                     if pool.settings.tenant_guard.is_some() {
                         if let Some(error) = unreadable_session(&self.server_parameters) {
                             server.mark_bad("the session can't be read by the tenant guard");

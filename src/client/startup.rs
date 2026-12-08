@@ -70,9 +70,7 @@ pub(super) async fn handle_with_accounting(
     }
 }
 
-/// Serves a new client connection until it closes. The first message says
-/// what the connection is for: TLS, which pgcat accepts only when a
-/// certificate is configured, a normal startup, or a cancel request.
+/// Client entrypoint.
 pub async fn client_entrypoint(
     mut stream: TcpStream,
     client_server_map: ClientServerMap,
@@ -82,6 +80,7 @@ pub async fn client_entrypoint(
     tls_certificate: Option<String>,
     log_client_connections: bool,
 ) -> Result<(), Error> {
+    // Figure out if the client wants TLS or not.
     let addr = match stream.peer_addr() {
         Ok(addr) => addr,
         Err(err) => {
@@ -95,7 +94,9 @@ pub async fn client_entrypoint(
     let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
 
     match by(deadline, get_startup::<TcpStream>(&mut stream)).await {
+        // Client requested a TLS connection.
         Ok((ClientConnectionType::Tls, _)) => {
+            // TLS settings are configured, will setup TLS now.
             if tls_certificate.is_some() {
                 debug!("Accepting TLS request");
 
@@ -103,6 +104,7 @@ pub async fn client_entrypoint(
                 yes.put_u8(b'S');
                 write_all(&mut stream, yes).await?;
 
+                // Negotiate TLS.
                 match by(
                     deadline,
                     startup_tls(stream, client_server_map, shutdown, admin_only),
@@ -123,17 +125,21 @@ pub async fn client_entrypoint(
                     Err(err) => Err(err),
                 }
             }
-            // No certificate is configured, so TLS is refused with 'N'. The
-            // client may go on without TLS, or disconnect.
+            // TLS is not configured, we cannot offer it.
             else {
+                // Rejecting client request for TLS.
                 let mut no = BytesMut::new();
                 no.put_u8(b'N');
                 write_all(&mut stream, no).await?;
 
+                // Attempting regular startup. Client can disconnect now
+                // if they choose.
                 match by(deadline, get_startup::<TcpStream>(&mut stream)).await {
+                    // Client accepted unencrypted connection.
                     Ok((ClientConnectionType::Startup, bytes)) => {
                         let (read, write) = split(stream);
 
+                        // Continue with regular startup.
                         match by(
                             deadline,
                             Client::startup(
@@ -171,8 +177,7 @@ pub async fn client_entrypoint(
                         client.handle().await
                     }
 
-                    // A second TLS request after the refusal breaks the
-                    // protocol.
+                    // Client probably disconnected rejecting our plain text connection.
                     Ok((ClientConnectionType::Tls, _)) => Err(Error::ProtocolSyncError(
                         "Bad postgres client (plain)".into(),
                     )),
@@ -182,9 +187,11 @@ pub async fn client_entrypoint(
             }
         }
 
+        // Client wants to use plain connection without encryption.
         Ok((ClientConnectionType::Startup, bytes)) => {
             let (read, write) = split(stream);
 
+            // Continue with regular startup.
             match by(
                 deadline,
                 Client::startup(
@@ -214,9 +221,11 @@ pub async fn client_entrypoint(
             }
         }
 
+        // Client wants to cancel a query.
         Ok((ClientConnectionType::CancelQuery, bytes)) => {
             let (read, write) = split(stream);
 
+            // Continue with cancel query request.
             match Client::cancel(read, write, addr, bytes, client_server_map, shutdown).await {
                 Ok(mut client) => {
                     info!("Client {:?} issued a cancel query request", addr);
@@ -230,34 +239,32 @@ pub async fn client_entrypoint(
             }
         }
 
+        // Something failed, probably the socket.
         Err(err) => Err(err),
     }
 }
 
-/// The longest startup message body pgcat reads, the same limit as
-/// Postgres's `MAX_STARTUP_PACKET_LENGTH`.
+/// The longest startup message body pgcat reads: Postgres's
+/// `MAX_STARTUP_PACKET_LENGTH`.
 pub(super) const MAX_STARTUP_BODY: usize = 10_000;
 
-/// The longest password message body pgcat reads, the same limit as
-/// Postgres's `PG_MAX_AUTH_TOKEN_LENGTH`.
+/// The longest password message body pgcat reads: Postgres's
+/// `PG_MAX_AUTH_TOKEN_LENGTH`.
 pub(super) const MAX_PASSWORD_BODY: usize = 65_535;
 
-/// The body length that a message's length word claims, if it is within
-/// `bodies`. The length word counts its own 4 bytes. The client sends it
-/// before it is authenticated, so pgcat bounds it the way Postgres does
-/// before reserving memory for the body.
+/// The body length a message's length word claims, if it's in `bodies`. The
+/// word counts itself. It's the client's claim, read before authentication, so
+/// it's bounded as Postgres bounds it.
 pub(super) fn claimed_body(len: i32, bodies: std::ops::RangeInclusive<usize>) -> Option<usize> {
     let body = usize::try_from(len).ok()?.checked_sub(4)?;
     bodies.contains(&body).then_some(body)
 }
 
-/// How long a client has to finish connecting: TLS, the startup message, and
-/// authentication. This is the default of Postgres's
-/// `authentication_timeout`.
+/// How long a client has to connect: TLS, the startup message and
+/// authentication. Postgres's `authentication_timeout` default.
 pub(super) const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Runs `step`, and fails with a socket error if it doesn't finish before
-/// `deadline`.
+/// `step`, if it finishes before `deadline`.
 pub(super) async fn by<T>(
     deadline: tokio::time::Instant,
     step: impl std::future::Future<Output = Result<T, Error>>,
@@ -272,27 +279,26 @@ pub(super) async fn by<T>(
         })
 }
 
-/// Reads the first message of a connection, which has no type byte: a length,
-/// then a 4-byte code that says whether it is an SSLRequest, a
-/// StartupMessage for protocol 3.0, or a CancelRequest. Returns the kind and
-/// the rest of the body.
+/// Handle the first message the client sends.
 pub(super) async fn get_startup<S>(
     stream: &mut S,
 ) -> Result<(ClientConnectionType, BytesMut), Error>
 where
     S: tokio::io::AsyncRead + std::marker::Unpin + tokio::io::AsyncWrite,
 {
+    // Get startup message length.
     let len = match stream.read_i32().await {
         Ok(len) => len,
         Err(_) => return Err(Error::ClientBadStartup),
     };
 
-    // The body starts with the 4-byte code, so it can't be shorter.
+    // The body starts with a 4-byte code.
     let body = match claimed_body(len, 4..=MAX_STARTUP_BODY) {
         Some(body) => body,
         None => return Err(Error::ClientBadStartup),
     };
 
+    // Get the rest of the message.
     let mut startup = vec![0u8; body];
     match stream.read_exact(&mut startup).await {
         Ok(_) => (),
@@ -303,14 +309,17 @@ where
     let code = bytes.get_i32();
 
     match code {
+        // Client is requesting SSL (TLS).
         SSL_REQUEST_CODE => Ok((ClientConnectionType::Tls, bytes)),
 
+        // Client wants to use plain text, requesting regular startup.
         PROTOCOL_VERSION_NUMBER => Ok((ClientConnectionType::Startup, bytes)),
 
+        // Client is requesting to cancel a running query (plain text connection).
         CANCEL_REQUEST_CODE => Ok((ClientConnectionType::CancelQuery, bytes)),
 
-        // Any other code, such as another protocol version or a GSSAPI
-        // encryption request, is not supported.
+        // Something else, probably something is wrong and it's not our fault,
+        // e.g. badly implemented Postgres client.
         _ => Err(Error::ProtocolSyncError(format!(
             "Unexpected startup code: {}",
             code
@@ -318,14 +327,14 @@ where
     }
 }
 
-/// Runs the TLS handshake on a connection whose SSLRequest pgcat accepted,
-/// then reads the startup message or cancel request over TLS.
+/// Handle TLS connection negotiation.
 pub async fn startup_tls(
     stream: TcpStream,
     client_server_map: ClientServerMap,
     shutdown: Receiver<()>,
     admin_only: bool,
 ) -> Result<Client<ReadHalf<TlsStream<TcpStream>>, WriteHalf<TlsStream<TcpStream>>>, Error> {
+    // Negotiate TLS.
     let tls = Tls::new()?;
     let addr = match stream.peer_addr() {
         Ok(addr) => addr,
@@ -340,13 +349,18 @@ pub async fn startup_tls(
     let mut stream = match tls.acceptor.accept(stream).await {
         Ok(stream) => stream,
 
+        // TLS negotiation failed.
         Err(err) => {
             error!("TLS negotiation failed: {:?}", err);
             return Err(Error::TlsError);
         }
     };
 
+    // TLS negotiation successful.
+    // Continue with regular startup using encrypted connection.
     match get_startup::<TlsStream<TcpStream>>(&mut stream).await {
+        // Got good startup message, proceeding like normal except we
+        // are encrypted now.
         Ok((ClientConnectionType::Startup, bytes)) => {
             let (read, write) = split(stream);
 
@@ -367,7 +381,7 @@ pub async fn startup_tls(
             Client::cancel(read, write, addr, bytes, client_server_map, shutdown).await
         }
 
-        // A TLS request inside TLS breaks the protocol.
+        // Bad Postgres client.
         Ok((ClientConnectionType::Tls, _)) => {
             Err(Error::ProtocolSyncError("Bad postgres client (tls)".into()))
         }
@@ -386,10 +400,8 @@ where
         self.admin
     }
 
-    /// Completes the startup of a client connection, over TLS or plain text:
-    /// reads the startup parameters, authenticates the client, finds its pool,
-    /// and sends AuthenticationOk, the ParameterStatus messages,
-    /// BackendKeyData, and ReadyForQuery.
+    /// Handle Postgres client startup after TLS negotiation is complete
+    /// or over plain text.
     pub async fn startup(
         mut read: S,
         mut write: T,
@@ -401,8 +413,7 @@ where
     ) -> Result<Client<S, T>, Error> {
         let parameters = parse_startup(bytes.clone())?;
 
-        // The protocol requires the user parameter. The database defaults to
-        // the user name, as in Postgres.
+        // This parameter is mandatory by the protocol.
         let username = match parameters.get("user") {
             Some(user) => user,
             None => {
@@ -433,6 +444,7 @@ where
         // In admin-only mode, which pgcat enters on SIGINT to shut down, only
         // admin clients may connect.
         if !admin && admin_only {
+            // Kick any client that's not admin while we're in admin-only mode.
             debug!(
                 "Rejecting non-admin connection to {} when in admin only mode",
                 pool_name
@@ -446,16 +458,16 @@ where
             return Err(Error::ShuttingDown);
         }
 
-        // The client's BackendKeyData, which its cancel requests will carry.
+        // Generate random backend ID and secret key
         let process_id: i32 = rand::random();
         let secret_key: i32 = rand::random();
 
         let mut prepared_statements_enabled = false;
 
-        // Admin clients authenticate with the admin user of the config. MD5
-        // and trust are the only methods supported.
+        // Authenticate admin user.
         let (transaction_mode, mut server_parameters, tenant_guarded, tenant_parameter) = if admin {
             let config = get_config();
+            // Perform MD5 authentication.
             match config.general.admin_auth_type {
                 AuthType::Trust => (),
                 AuthType::MD5 => {
@@ -505,6 +517,7 @@ where
                         }
                     };
 
+                    // Compare server and client hashes.
                     let password_hash = md5_hash_password(
                         &config.general.admin_username,
                         &config.general.admin_password,
@@ -524,7 +537,7 @@ where
             }
             (false, generate_server_parameters_for_admin(), false, None)
         }
-        // Other clients authenticate as the user of their pool.
+        // Authenticate normal user.
         else {
             let pool = match get_pool(pool_name, username) {
                 Some(pool) => pool,
@@ -545,9 +558,13 @@ where
                 }
             };
 
+            // Obtain the hash to compare, we give preference to that written in cleartext in config
+            // if there is nothing set in cleartext and auth passthrough (auth_query) is configured, we use the hash obtained
+            // when the pool was created. If there is no hash there, we try to fetch it one more time.
             match pool.settings.user.auth_type {
                 AuthType::Trust => (),
                 AuthType::MD5 => {
+                    // Perform MD5 authentication.
                     let salt = md5_challenge(&mut write).await?;
 
                     let code = match read.read_u8().await {
@@ -646,10 +663,11 @@ where
                         Some(md5_hash_second_pass(&hash.unwrap(), &salt))
                     };
 
-                    // If the client's hash doesn't match, the hash is fetched
-                    // from the server again, in case the password changed since
-                    // the pool fetched it. If the hash was fetched just above,
-                    // it is fetched a second time here.
+                    // Once we have the resulting hash, we compare with what the client gave us.
+                    // If they do not match and auth query is set up, we try to refetch the hash one more time
+                    // to see if the password has changed since the pool was created.
+                    //
+                    // If the hash was fetched just above, it is fetched a second time here.
                     if password_hash.unwrap() != password_response {
                         warn!(
                             "Invalid password {}, will try to refetch it.",
@@ -667,8 +685,7 @@ where
 
                         let new_password_hash = md5_hash_second_pass(&fetched_hash, &salt);
 
-                        // The password changed on the server, and the client
-                        // has the new one.
+                        // Ok password changed in server an auth is possible.
                         if new_password_hash == password_response {
                             warn!(
                                 "Password for {}, changed in server. Updating.",
@@ -693,8 +710,8 @@ where
             prepared_statements_enabled =
                 transaction_mode && pool.prepared_statement_cache.is_some();
 
-            // A pool that hasn't been validated yet connects to its servers
-            // now, to check them and learn their server parameters.
+            // If the pool hasn't been validated yet,
+            // connect to the servers and figure out what's what.
             if !pool.validated() {
                 match pool.validate().await {
                     Ok(_) => (),
@@ -723,8 +740,7 @@ where
             )
         };
 
-        // The client's values of the parameters pgcat tracks replace the
-        // server's.
+        // Update the parameters to merge what the application sent and what's originally on the server
         server_parameters.set_from_hashmap(&parameters, false);
 
         // The client's other startup parameters and its `options` are
@@ -758,10 +774,8 @@ where
             }
         }
 
-        // The startup settings go to the server connection without passing
-        // the tenant guard, and some change how Postgres reads the queries the
-        // guard checks (such as standard_conforming_strings). A session the
-        // guard can't read is refused.
+        // These go to the server connection without passing the tenant guard, and
+        // some change how Postgres reads the queries the guard checks.
         if tenant_guarded {
             if let Some(error) = unreadable_session(&server_parameters) {
                 error_response_terminal(&mut write, &with_sqlstate(UNSUPPORTED, &error)).await?;
@@ -860,10 +874,7 @@ where
         })
     }
 
-    /// Builds the client of a connection that sent a CancelRequest. Its body
-    /// is the process ID and secret key of the client whose query is to be
-    /// cancelled, and this client takes them as its own, so that
-    /// `cancel_claimed` finds that client's servers.
+    /// Handle cancel request.
     pub async fn cancel(
         read: S,
         write: T,

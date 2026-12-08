@@ -80,51 +80,47 @@ pub use startup::{client_entrypoint, startup_tls};
 pub static PREPARED_STATEMENT_COUNTER: Lazy<Arc<AtomicUsize>> =
     Lazy::new(|| Arc::new(AtomicUsize::new(0)));
 
-/// A Sync message: the type byte 'S' and the length 4 (big-endian), with no
-/// body. pgcat sends it to the server in place of a client's Flush.
+/// Sync message: 'S' (1 byte) + length 4 (4 bytes big-endian) = 5 bytes.
+/// Used to convert Flush messages into Sync messages before sending to the server.
 const SYNC_BYTES: [u8; 5] = [b'S', 0, 0, 0, 4];
 
-/// The size of a ReadyForQuery message: the type byte 'Z', a 4-byte length,
-/// and the 1-byte transaction status.
+/// Size of a ReadyForQuery message: 'Z' (1) + length (4) + transaction status (1) = 6 bytes.
 const READY_FOR_QUERY_SIZE: usize = 6;
 
 /// The error a client gets when the pool's sharding function maps its
 /// sharding key to no shard.
 const NO_SHARD: &str = "the sharding function has no shard for the sharding key";
 
-/// What the first message of a new connection asks for: a normal startup,
-/// TLS, or the cancellation of another connection's query.
+/// Type of connection received from client.
 enum ClientConnectionType {
     Startup,
     Tls,
     CancelQuery,
 }
 
-/// The state of one client connection.
+/// The client state. One of these is created per client.
 pub struct Client<S, T> {
-    /// The client's side of the connection, read through a buffer.
+    /// The reads are buffered (8K by default).
     read: BufReader<S>,
 
-    /// The client's side of the connection, for writing. `ClientWriter`
-    /// also records whether something sent to a server for the client is
-    /// still waiting for its ReadyForQuery.
+    /// We buffer the writes ourselves because we know the protocol
+    /// better than a stock buffer.
     write: ClientWriter<T>,
 
-    /// Messages for the server, collected until they are sent.
+    /// Internal buffer, where we place messages until we have to flush
+    /// them to the backend.
     buffer: BytesMut,
 
-    /// Replies for the client that pgcat produced itself, sent ahead of the
-    /// server's reply to the same batch.
+    /// Used to buffer response messages to the client
     response_message_queue_buffer: BytesMut,
 
     /// Replies pgcat gives itself to messages of the batch being sent, held
     /// until the server has answered the messages before them.
     held_replies: HeldReplies,
 
-    /// The Parses of the current extended-protocol batch, as `(position,
-    /// client's statement name, sent to the server)`. When a `DEALLOCATE ALL`
-    /// or `DISCARD ALL` completes in the middle of the batch, the statements
-    /// parsed after it are kept (see `observe_deallocate_in_reply`).
+    /// Parses in the current extended-protocol batch: `(position, client_name, sent_to_server)`.
+    /// Used when `DEALLOCATE ALL` / `DISCARD ALL` completes mid-pipeline so
+    /// statements parsed after it in the same batch are not wiped.
     batch_parses: Vec<(usize, String, bool)>,
     /// How many replies to the batch's messages the server has sent so far.
     batch_answered: usize,
@@ -135,53 +131,50 @@ pub struct Client<S, T> {
     /// the rest of the batch up to the Sync after an error.
     batch_errored: bool,
 
-    /// The client's network address.
+    /// Address
     addr: std::net::SocketAddr,
 
-    /// The connection was opened only to cancel another connection's query.
+    /// The client was started with the sole reason to cancel another running query.
     cancel_mode: bool,
 
     /// In transaction mode, the connection is released after each transaction.
     /// Session mode has slightly higher throughput per client, but lower capacity.
     transaction_mode: bool,
 
-    /// The process ID and secret key pgcat gives the client at startup
-    /// (BackendKeyData). A cancel request names a client by these two.
+    /// For query cancellation, the client is given a random process ID and secret on startup.
     process_id: i32,
     secret_key: i32,
 
-    /// Which server each client is using, so that a cancel request from a
-    /// client can be sent on to its server.
+    /// Clients are mapped to servers while they use them. This allows a client
+    /// to connect and cancel a query.
     client_server_map: ClientServerMap,
 
-    /// The parameters of the client's startup message, such as user and
-    /// client_encoding.
+    /// Client parameters, e.g. user, client_encoding, etc.
     #[allow(dead_code)]
     parameters: HashMap<String, String>,
 
-    /// This client's statistics.
+    /// Statistics related to this client
     stats: Arc<ClientStats>,
 
-    /// The client connected to pgcat's admin database.
+    /// Clients want to talk to admin database.
     admin: bool,
 
-    /// The id of the address of the last server the client used.
+    /// Last address the client talked to.
     last_address_id: Option<usize>,
 
-    /// The statistics of the last server the client used.
+    /// Last server process stats we talked to.
     last_server_stats: Option<Arc<ServerStats>>,
 
-    /// The client holds a server connection.
+    /// Connected to server
     connected_to_server: bool,
 
-    /// The pool's name: the database name the client connected with.
+    /// Name of the server pool for this client (This comes from the database name in the connection string)
     pool_name: String,
 
-    /// The user name the client connected with.
+    /// Postgres user for this client (This comes from the user in the connection string)
     username: String,
 
-    /// The server parameters of the client's session (ParameterStatus),
-    /// updated as servers report changes.
+    /// Server startup and session parameters that we're going to track
     server_parameters: ServerParameters,
 
     /// The settings the client connected with, which its server connections
@@ -196,20 +189,19 @@ pub struct Client<S, T> {
     /// defaults: its startup settings are set again at the next idle point.
     restore_pending: bool,
 
-    /// Tells the client that pgcat is shutting down.
+    /// Used to notify clients about an impending shutdown
     shutdown: Receiver<()>,
 
     /// When a draining client disconnects. Each client picks its own time in
     /// the drain window, so clients don't all reconnect elsewhere at once.
     drain_at: Option<tokio::time::Instant>,
 
-    /// pgcat keeps the client's prepared statements and prepares them on
-    /// each server connection the client uses. This is on in transaction mode
-    /// when the pool has a prepared statement cache
-    /// (`prepared_statements_cache_size`).
+    /// Whether prepared statements are enabled for this client
     prepared_statements_enabled: bool,
 
-    /// The extended-protocol messages buffered until the next Sync or Flush.
+    /// Mapping of client named prepared statement to rewritten parse messages
+
+    /// Buffered extended protocol data
     extended_protocol_data_buffer: VecDeque<ExtendedProtocolData>,
 
     /// How the buffered batch runs on every shard, if a Bind of it has to,
@@ -224,44 +216,41 @@ pub struct Client<S, T> {
     /// How many times in a row the pool had no server for the client.
     checkout_failures: u64,
 
-    /// Prepared statements that pgcat answers itself, such as those a plugin
-    /// intercepts, by the client's statement name.
+    /// Statements answered by pgcat itself (e.g. plugin intercepts),
+    /// keyed by client statement name.
     local_statements: HashMap<String, LocalStatement>,
 
     /// Portals bound to local statements, keyed by portal name.
     local_portals: HashMap<String, LocalStatement>,
 
     /// Counts the reloads that changed what verifies identity tokens on the
-    /// client's pool (`QueryRouter::verifier_key`). A prepared `SET
-    /// PGCAT_IDENTITY` that was verified before the latest such reload is
-    /// verified again.
+    /// client's pool (`QueryRouter::verifier_key`). A cached `SET
+    /// PGCAT_IDENTITY` verified with an older one is verified again.
     verifier_generation: u64,
 
-    /// Such a reload came after the client's identity was verified, so its
+    /// Such a reload came after the client's identity was verified: its
     /// token is verified again before the client's next statement runs
     /// (`recheck_identity`).
     identity_recheck: bool,
-
     /// The text of the server's errors and notices is withheld from the
-    /// client. It is the query router's `withholds_server_text`, taken
-    /// together with the pool settings the router plans with.
+    /// client: its query router's `withholds_server_text`, kept with the pool
+    /// settings it plans with.
     withhold_server_text: bool,
 
-    /// A message in the current extended-protocol batch was refused. The rest
-    /// of the batch is discarded, and the error is sent at the Sync or Flush.
+    /// A message in the current extended protocol batch was rejected.
+    /// The rest of the batch is discarded and the error is reported at Sync or Flush.
     extended_protocol_error: Option<String>,
 
-    /// An error was already sent at a Flush, so messages are ignored until the
-    /// next Sync, as Postgres does after an error.
+    /// An error was already reported at Flush, ignore messages until Sync.
     discard_until_sync: bool,
 
-    /// A COPY FROM STDIN began in an extended-protocol batch. The server
-    /// ignores a Sync while in COPY mode, so it answers the CopyDone or
-    /// CopyFail only at the client's next Sync.
+    /// A COPY FROM STDIN began in an extended protocol batch. The server
+    /// ignored that batch's Sync, so it answers CopyDone or CopyFail only at
+    /// the client's next Sync.
     copy_in_extended: bool,
 
-    /// The plugins' plans for the client's prepared statements, and what
-    /// each is planned again from after a reload.
+    /// Plugin plans for the client's prepared statements, and what to plan
+    /// them again from.
     statements: StatementPlans,
 
     /// Portals bound to planned statements, keyed by portal name.
@@ -270,12 +259,11 @@ pub struct Client<S, T> {
     /// Rewrites the server's replies for planned statements.
     response_rewriter: ResponseRewriter,
 
-    /// pgcat opened a transaction around the batch being sent, and will end
-    /// it.
+    /// pgcat opened a transaction around the batch being sent (it ends it).
     implicit_transaction: bool,
 
-    /// Prepared statements, by name, that end a transaction (such as COMMIT
-    /// or ROLLBACK), or that pgcat couldn't parse and so might.
+    /// Statements, by name, that end a transaction (COMMIT, ROLLBACK), or that
+    /// pgcat couldn't parse, so might.
     transaction_enders: HashSet<String>,
 
     /// Prepared statements, by name, that set a setting to its default
@@ -284,79 +272,73 @@ pub struct Client<S, T> {
     /// The batch binds one of `default_statements`.
     binds_default: bool,
 
-    /// The statements in `transaction_enders`, and the statements that
-    /// release a transaction's locks without ending it (ROLLBACK TO
-    /// SAVEPOINT).
+    /// Those, and statements that release a transaction's locks without
+    /// ending it (ROLLBACK TO SAVEPOINT).
     lock_releasers: HashSet<String>,
 
-    /// For each statement the buffered batch parses, oldest first: whether
-    /// it was in `transaction_enders` and in `lock_releasers` before. If the
-    /// batch is refused, both sets are put back as they were.
+    /// Whether each statement the buffered batch parses was in
+    /// `transaction_enders` and `lock_releasers` before, oldest first, to put
+    /// back if the batch is rejected.
     enders_journal: Vec<(String, bool, bool)>,
 
-    /// Where in the buffered batch the Binds of `transaction_enders` are.
+    /// Where in the buffered batch Binds of such statements are.
     ending_binds: Vec<usize>,
 
     /// Where in the buffered batch Binds of `lock_releasers` are.
     releasing_binds: Vec<usize>,
 
-    /// The state the plugins' Bind hooks keep for the batch being run.
+    /// What the plugins' Bind hooks keep for the batch being run.
     batch_state: BatchState,
 
-    /// The value of `pool::pools_generation` when the client last read its
-    /// pool's settings.
+    /// `pool::pools_generation` when the client last looked at its pool's settings.
     pools_generation: u64,
 
-    /// The caller's identity, set with `SET PGCAT_IDENTITY`. It belongs to the
-    /// client, not to a server connection, and is never sent to the server.
+    /// Caller identity set with `SET PGCAT_IDENTITY`. Lives on the client, not on
+    /// the server connection, and is never sent to the server.
     identity: Option<Identity>,
 
-    /// Counts the changes to what a planned Bind's hooks checked: the
-    /// identity, and the plugin configuration that statements are planned
-    /// with. A portal bound before such a change is not executed after it.
+    /// Counts the changes of what a planned Bind's hooks checked: the identity
+    /// and the plugin configuration statements are planned with. A portal bound
+    /// before one can't be executed after.
     authorization: u64,
 
-    /// Why `identity` is None. Only the SQL observer's labels use it.
+    /// Why `identity` is None, for the SQL observer's labels only.
     identity_lapse: IdentityLapse,
 
-    /// The statements about to be sent may change the tenant parameter.
-    /// pgcat refuses the statements it can tell set it, and sets it again
-    /// after these anyway.
+    /// Statements about to be sent may change the tenant parameter: pgcat
+    /// refused what it can tell sets it, and sets it again after them anyway.
     tenant_may_change: bool,
 
-    /// The SQL observer already recorded the simple Query being handled, as
-    /// an unparsed gap when it was admitted. If the query is handled again
-    /// after a pool reload, it is still recorded only once.
+    /// The SQL observer already recorded the simple Query being handled
+    /// (as an unparsed gap, at its admission). Whatever the query is run
+    /// through again after a pool reload, it is recorded only once.
     sql_observed: bool,
 
-    /// The SQL observer's state for this client's extended-protocol
-    /// messages. None unless the pool's observer is enabled.
+    /// What the client's extended protocol messages let the SQL observer
+    /// count. None unless the pool's observer is enabled.
     observer: Option<Box<ClientObserver>>,
 
-    /// The client's statements that are part of a caller's trace. None
-    /// unless statement tracing is on and the client sent a sampled
-    /// statement.
+    /// The client's statements that join a caller's trace. None unless
+    /// statement tracing is on and the client sent a sampled one.
     traces: Option<Box<trace_context::ClientTraces>>,
 
-    /// What the SQL observer records for the statement of the Parse being
-    /// handled, each time that statement is executed.
+    /// What the Parse being handled counts when its statement is executed.
     parse_meta: Snap,
 
-    /// The effects of executing the portals bound to the client's prepared
-    /// statements, by portal name. Portals without effects are not kept.
+    /// What the portals bound to the client's prepared statements do when
+    /// executed, by name. Only portals with an effect are kept.
     portal_effects: HashMap<String, Effects>,
 
-    /// The identity commands in the buffered batch, as (where the reply goes
-    /// in the batch, the command, its statement). They run when pgcat answers
-    /// the batch, which pgcat must answer without a server.
+    /// Identity commands in the buffered batch, run once pgcat answers the batch
+    /// (it must be answered by pgcat alone): where their reply goes in the
+    /// batch, the command, and its statement.
     pending_identity: Vec<(usize, IdentityAction, LocalStatement)>,
 
-    /// The buffered batch resets the session, so the identity is cleared once
-    /// the batch is sent.
+    /// The buffered batch resets the session: the identity goes once it's sent.
     pending_session_reset: bool,
 
-    /// The batch being sent executes a BEGIN, so a transaction pgcat opened
-    /// for the batch becomes the client's (see `take_round_outcome`).
+    /// The batch being sent executes a BEGIN: a transaction pgcat opened for
+    /// it is then the client's (`take_round_outcome`).
     batch_begins: bool,
 
     /// What the buffered batch does to the transaction pgcat keeps on
@@ -366,19 +348,18 @@ pub struct Client<S, T> {
     /// The shard that the buffered batch's sharding keys map to.
     batch_shard: Option<usize>,
 
-    /// The portals bound since a reload changed the plan during the
-    /// transaction. The other portals were bound under the old plan, so an
-    /// Execute of one is refused, unless it runs an identity command, which is
-    /// verified again. None until such a reload.
+    /// The portals bound since a reload changed the plan in the transaction.
+    /// The others were bound under the old plan: an Execute of one is refused,
+    /// unless it runs an identity command, verified again. None until then.
     bound_since_reload: Option<FreshPortals>,
 
-    /// The plan for the simple Query about to be sent.
+    /// Plan for the simple Query about to be sent.
     query_plan: Option<Arc<StatementPlan>>,
 }
 
-/// The portals bound since a reload, in three sets: those the server has
-/// bound (`bound`), those the buffered batch binds (`batch`), and those the
-/// batch already sent binds (`sent`), until the server has answered it.
+/// The portals bound since a reload: those the server bound, those the
+/// buffered batch binds, and those the batch sent binds, until the server has
+/// answered it.
 #[derive(Default)]
 struct FreshPortals {
     bound: HashSet<String>,
@@ -387,15 +368,15 @@ struct FreshPortals {
 }
 
 impl FreshPortals {
-    /// The buffered batch is sent to the server.
+    /// The buffered batch goes to the server.
     fn send(&mut self) {
         self.sent.extend(self.batch.drain());
     }
 
-    /// Records the server's reply to what was sent. An error drops the sent
-    /// batch's Binds, because which of them ran isn't known. A ReadyForQuery
-    /// without an error before it keeps them. Binds still buffered wait for
-    /// their own batch's reply, because a simple Query is sent without them.
+    /// The server's reply to what was sent. An error drops the sent batch's
+    /// Binds, as which of them ran isn't known; a ReadyForQuery after none
+    /// keeps them. Binds still buffered wait for their batch's reply: a simple
+    /// Query is sent without them.
     fn answered(&mut self, error: bool, ready_for_query: bool) {
         if error {
             self.sent.clear();
@@ -405,7 +386,7 @@ impl FreshPortals {
         }
     }
 
-    /// Records that pgcat answered the buffered batch itself.
+    /// pgcat answered the buffered batch itself.
     fn answered_locally(&mut self) {
         self.bound.extend(self.batch.drain());
     }
@@ -456,43 +437,37 @@ const IDLE_IN_TRANSACTION: &str = "25P03";
 /// before sending it. The last piece may be smaller.
 const COPY_DATA: usize = 8192;
 
-/// A prepared statement, or a portal bound to one, that pgcat answers
-/// without a server.
+/// A statement pgcat answers without the server.
 #[derive(Clone, Debug, Default)]
 struct LocalStatement {
-    /// The columns an Execute returns, in text format, or None if it returns
-    /// no rows.
+    /// Columns returned by Execute (in text format), or None for no rows.
     row_description: Option<RowDescription>,
 
-    /// The DataRows, in text format, and the CommandComplete an Execute
-    /// returns.
+    /// DataRows (in text format) and CommandComplete returned by Execute.
     execute_response: BytesMut,
 
-    /// An identity command that an Execute runs, in place of returning
-    /// `execute_response`.
+    /// Identity command run on Execute, instead of returning `execute_response`.
     identity_command: Option<IdentityAction>,
 
     /// Set for `SELECT pgcat.next_id()`: each Execute returns a new id from
     /// these.
     ids: Option<&'static Ids>,
 
-    /// The pool's plan generation when a plugin answered the statement, or 0
-    /// when pgcat answers it. Once the plugin configuration has changed, its
-    /// portals are not executed, because the plugin might answer differently.
+    /// The pool's plan generation when a plugin answered it, 0 for pgcat's
+    /// own answers. Once the plugin configuration changed, its portals aren't
+    /// executed: the plugin might answer otherwise now.
     planned_with: u64,
 
-    /// The client's `verifier_generation` when the statement's `SET
-    /// PGCAT_IDENTITY` was verified.
+    /// The client's `verifier_generation` when its `SET` was verified.
     verified_with: u64,
 
-    /// The result format codes of the Bind, once bound to a portal.
+    /// Result format codes, once bound to a portal.
     result_formats: Vec<i16>,
 }
 
 impl LocalStatement {
-    /// Builds a statement from the reply to a simple Query (RowDescription,
-    /// DataRows, CommandComplete, ReadyForQuery), such as the reply the
-    /// intercept plugin returns.
+    /// Build from a simple query response (RowDescription, DataRows, CommandComplete,
+    /// ReadyForQuery), e.g. what the intercept plugin returns.
     fn from_simple_query_response(response: &BytesMut) -> Result<LocalStatement, Error> {
         let mut statement = LocalStatement::default();
 
@@ -542,7 +517,7 @@ impl LocalStatement {
         }
     }
 
-    /// A copy of the statement, bound to a portal with these result formats.
+    /// Copy of the statement bound to a portal with these result formats.
     fn bind(&self, result_formats: &[i16]) -> LocalStatement {
         LocalStatement {
             result_formats: result_formats.to_vec(),
@@ -550,9 +525,8 @@ impl LocalStatement {
         }
     }
 
-    /// The reply to a Describe: a RowDescription, or NoData. A statement is
-    /// described with text formats, and a portal with the formats it was bound
-    /// with.
+    /// RowDescription (or NoData) for a Describe. Statements are described with
+    /// text formats, portals with the formats they were bound with.
     fn describe(&self) -> BytesMut {
         match self.row_description {
             Some(ref description) => {
@@ -567,8 +541,7 @@ impl LocalStatement {
         }
     }
 
-    /// Converts DataRows from text format to the formats the portal was bound
-    /// with.
+    /// Convert DataRows produced in text format to the formats the portal was bound with.
     fn encode_rows(&self, response: BytesMut) -> Result<BytesMut, Error> {
         let description = match self.row_description {
             Some(ref description) if self.result_formats.iter().any(|f| *f != 0) => description,
@@ -604,8 +577,8 @@ where
     S: tokio::io::AsyncRead + std::marker::Unpin,
     T: tokio::io::AsyncWrite + std::marker::Unpin,
 {
-    /// Records a gap event in the SQL observer for the simple Query being
-    /// handled, unless it was already recorded (see `sql_observed`).
+    /// A gap event for the simple Query being handled, unless it was already
+    /// recorded (see `sql_observed`).
     fn observe_gap(&mut self, query_router: &QueryRouter, gap: Gap) {
         if !self.sql_observed {
             query_router
@@ -618,10 +591,9 @@ where
         }
     }
 
-    /// Tells the SQL observer and the trace that the server went back to the
-    /// pool. Its portals are gone, and a simple Query or batch it was running,
-    /// such as a COPY whose data it was still reading, gets no ReadyForQuery
-    /// from it. Every check-in calls this.
+    /// The server goes back to the pool: its portals are gone, and a simple
+    /// Query or batch it was running, such as a COPY whose data it was still
+    /// reading, gets no ReadyForQuery from it. Every check-in goes through here.
     fn detach_server(&mut self) {
         if let Some(observer) = self.observer.as_deref_mut() {
             observer.server_released();
@@ -636,8 +608,7 @@ where
         self.observer.is_none() && self.traces.is_none()
     }
 
-    /// Creates or drops the client's SQL observer state, to match whether the
-    /// pool's observer is enabled.
+    /// Keep the client's observer state only while the pool observes.
     fn refresh_observer(&mut self, query_router: &QueryRouter) {
         let enabled = query_router.pool_settings().sql_observer.enabled();
         match (enabled, self.observer.is_some()) {
@@ -665,8 +636,8 @@ fn stale_plan_error() -> String {
     )
 }
 
-/// The error Postgres sends, SQLSTATE 26000 (`invalid_sql_statement_name`),
-/// for a Bind or Describe that names a prepared statement that does not exist.
+/// Postgres SQLSTATE 26000 (`invalid_sql_statement_name`) for a Bind or
+/// Describe targeting a prepared statement name that does not exist.
 fn unknown_statement_error(name: &str) -> String {
     with_sqlstate(
         "26000",
@@ -674,8 +645,7 @@ fn unknown_statement_error(name: &str) -> String {
     )
 }
 
-/// The command tag of a CommandComplete ('C') message, which is a
-/// null-terminated string.
+/// Extract the null-terminated command tag from a `CommandComplete` (`'C'`) frame.
 fn command_complete_tag(frame: &[u8]) -> Option<&str> {
     let body = frame.get(5..)?;
     let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
@@ -687,8 +657,8 @@ impl<S, T> Drop for Client<S, T> {
         let mut guard = self.client_server_map.lock();
         guard.remove(&(self.process_id, self.secret_key));
 
-        // The client went away while it held a server, without a check-in,
-        // so the server's statistics are set to idle here.
+        // Dirty shutdown
+        // TODO: refactor, this is not the best way to handle state management.
         if self.connected_to_server {
             if let Some(stats) = self.last_server_stats.as_ref() {
                 stats.idle();
@@ -728,9 +698,10 @@ fn is_transaction_end(statement: &Statement) -> bool {
     )
 }
 
-/// What a session that keeps its server holds on to from the pool the server
-/// was checked out from: the tenant guard's session parameter, and whether
-/// the text of the server's errors and notices is withheld (`withholds`).
+/// The session parameter pgcat sets to the client's tenant.
+/// What a session holding its server keeps from the pool it was checked out
+/// from: its tenant guard's parameter, and whether the text of the server's
+/// replies is withheld (`withholds`).
 fn held_settings(settings: &PoolSettings, withholds: bool) -> (Option<&str>, bool) {
     (
         settings.tenant_guard.as_ref().map(TenantGuard::parameter),
@@ -746,7 +717,7 @@ fn idle_in_transaction() -> tokio::time::Duration {
     }
 }
 
-/// Whether the statement is BEGIN or START TRANSACTION.
+/// BEGIN and START TRANSACTION.
 fn is_transaction_begin(statement: &Statement) -> bool {
     matches!(
         transaction(statement),

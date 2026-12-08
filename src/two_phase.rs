@@ -33,7 +33,9 @@
 //! The decision becomes durable when the decider's `COMMIT` succeeds: from
 //! then on its row is in `DECISIONS`. If the decider's transaction rolls back
 //! for any reason, the row is never there. The id is random and is never used
-//! again, so a row can't be mistaken for another transaction's decision.
+//! again, so a row can't be mistaken for another transaction's decision. A
+//! transaction id wouldn't do: one is given again when a shard crashes before
+//! it commits.
 //!
 //! # Where the client runs these steps
 //!
@@ -46,27 +48,31 @@
 //!
 //! For a single statement that writes on several shards outside such a
 //! transaction, the steps are spread over `Client::ask` and `Client::scatter`
-//! (`src/client/scatter.rs`). `ask` sends every shard `BEGIN`, and sends the
+//! (`src/client/fan_out.rs`). `ask` sends every shard `BEGIN`, and sends the
 //! decider `decide` right after its BEGIN, before any shard's part. Once the
 //! first parts are sent, it reads the replies to the BEGINs and to `decide`
 //! (`decided`). It sends each participant `prepare` right behind its part,
 //! and counts the replies still to be read. For a COPY, `scatter` sends the
 //! PREPAREs after the end of the copy data instead. `scatter` then calls
 //! `Client::end`, which calls `commit`. If the pool's statement timeout
-//! expires after the decision was made but before `commit` runs, `scatter`
-//! calls `abort`, which reads the replies still in flight and rolls back the
-//! decider and the prepared participants.
+//! expires in `ask` after the decision was made, or, for a COPY, once the
+//! PREPAREs are being sent but before `commit` runs, `scatter` calls `abort`,
+//! which reads the replies still in flight and rolls back the decider and the
+//! prepared participants. If it expires while a COPY's data is being sent,
+//! after the decision was made, the servers are only marked bad: closing them
+//! rolls back their open transactions, and nothing is prepared.
 //!
 //! # Timeouts
 //!
 //! With the pool's statement timeout, `commit` gives up waiting for a
 //! participant's PREPARE reply: that server is closed and its query
 //! cancelled, the decider and the other participants roll back, and the
-//! client gets SQLSTATE `57014`. If that participant did prepare, recovery
-//! rolls it back. If the timeout expires while the decider's `COMMIT` is
-//! running, the decider is closed, the client gets SQLSTATE `40003` (the
-//! outcome is unknown), and the participants are sent nothing: recovery ends
-//! them as the decider's outcome says.
+//! client gets SQLSTATE `57014`, unless the client's write had failed, in
+//! which case it already has that error. If that participant did prepare,
+//! recovery rolls it back. If the timeout expires while the decider's
+//! `COMMIT` is running, the decider is closed, the client gets SQLSTATE
+//! `40003` (the outcome is unknown), and the participants are sent nothing:
+//! recovery ends them as the decider's outcome says.
 //!
 //! # Recovery
 //!

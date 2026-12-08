@@ -41,10 +41,10 @@ where
     }
 
     /// Whether pgcat runs the client's transaction `control` statement
-    /// itself. It does in a transaction pgcat keeps, and for a BEGIN that
-    /// starts one: in transaction mode, where a statement that no one shard
-    /// is found for runs on every shard. It doesn't when plugins are enabled, because their hooks run on
-    /// a server.
+    /// itself. It does in a transaction pgcat keeps, and for a BEGIN in
+    /// transaction mode on a pool that scatters (a statement for which no
+    /// single shard is found runs on every shard), unless plugins are
+    /// enabled, because their hooks run on a server.
     pub(super) fn keeps(&self, control: &Control, query_router: &QueryRouter) -> bool {
         let begins = matches!(control, Control::Begin(_))
             && self.transaction_mode

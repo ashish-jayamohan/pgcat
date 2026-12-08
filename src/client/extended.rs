@@ -23,20 +23,17 @@ where
     S: tokio::io::AsyncRead + std::marker::Unpin,
     T: tokio::io::AsyncWrite + std::marker::Unpin,
 {
-    /// Whether the current extended-protocol batch is being discarded because
-    /// of an error. Postgres ignores every message after an error until the
-    /// next Sync.
+    /// The current extended protocol batch is being discarded because of an error.
     pub(super) fn discarding_extended_messages(&self) -> bool {
         self.extended_protocol_error.is_some() || self.discard_until_sync
     }
 
-    /// Buffers a Parse that pgcat answers itself, for example one a plugin
-    /// intercepted under the pool's plan generation `planned_with` (0 for
-    /// pgcat's own answers, such as identity commands). A plugin's answer is
-    /// kept with an empty origin: it can't be planned again, because what the
-    /// client was told it returns might change. So once the plugin
-    /// configuration has changed, it and its portals are refused until the
-    /// client prepares the statement again.
+    /// Buffer a Parse answered by pgcat, e.g. intercepted by a plugin with
+    /// the pool's plan generation `planned_with` (0 for pgcat's own answers).
+    /// A plugin's answer is kept with an empty origin: it can't be planned
+    /// again, as what the client was told it returns might change, so once
+    /// the plugin configuration changed it's refused until prepared again,
+    /// as are its portals.
     pub(super) fn buffer_local_parse(
         &mut self,
         message: &BytesMut,
@@ -63,16 +60,14 @@ where
         Ok(())
     }
 
-    /// Buffers an Execute, answering it in pgcat if the portal belongs to a
-    /// statement pgcat answers itself.
+    /// Buffer an Execute, answering it locally if the portal belongs to a local statement.
     pub(super) async fn buffer_execute(
         &mut self,
         query_router: &QueryRouter,
         message: BytesMut,
     ) -> Result<(), Error> {
-        // A portal bound under the plan from before a reload makes the batch
-        // fail at Sync. An identity command's portal is verified again below
-        // instead.
+        // Bound under the plan before a reload: the batch is refused at Sync.
+        // An identity command is verified again below instead.
         if let Some(bound) = &self.bound_since_reload {
             let portal = Execute::get_portal(&message)?;
             let identity = |statement: &LocalStatement| statement.identity_command.is_some();
@@ -87,8 +82,7 @@ where
         }
 
         let pool_observer = &query_router.pool_settings().sql_observer;
-        // The portal's effects on the session are recorded now and take
-        // effect when the batch is sent, not if it is rejected.
+        // They take effect when the batch is sent, not if it's rejected.
         if !self.portal_effects.is_empty() {
             if let Some(effects) = self.portal_effects.get(&Execute::get_portal(&message)?) {
                 self.pending_session_reset |= effects.resets_session;
@@ -101,10 +95,9 @@ where
             let portal = Execute::get_portal(&message)?;
 
             if let Some(statement) = self.local_portals.get(&portal).cloned() {
-                // A plugin answered the statement under the plugin
-                // configuration from before a reload, in this batch or an
-                // earlier one. The batch is refused at Sync rather than given
-                // that answer.
+                // A plugin answered it under the plugin configuration before a
+                // reload, here or at an earlier message: the batch is refused at
+                // Sync rather than given that answer.
                 let planned_with = statement.planned_with;
                 if planned_with != 0 && planned_with != query_router.plan_generation() {
                     self.extended_protocol_error
@@ -113,15 +106,14 @@ where
                 }
 
                 if let Some(action) = statement.identity_command.clone() {
-                    // Checks that the SHOW PGCAT_IDENTITY row can be encoded
-                    // in the result formats the client asked for.
+                    // Can SHOW's row be encoded as the client asked?
                     if let Err(err) = statement.encode_rows(identity_show_row(None)) {
                         self.extended_protocol_error = Some(err.to_string());
                         return Ok(());
                     }
 
-                    // A token verified before a reload changed the plugins is
-                    // verified again, as a new SET of it would be.
+                    // A token verified before a reload changed the plugins
+                    // is verified again, as a SET of it would be now.
                     let action = match action {
                         IdentityAction::Set(identity)
                             if statement.verified_with != self.verifier_generation =>
@@ -129,8 +121,7 @@ where
                             let command = IdentityCommand::Set(identity.token().clone());
                             match self.verify_identity_command(query_router, command).await {
                                 Ok(action) => {
-                                    // The new verification applies to every
-                                    // statement and portal with the same token.
+                                    // Verified now for the token's every statement and portal.
                                     let generation = self.verifier_generation;
                                     for cached in self
                                         .local_statements
@@ -156,8 +147,7 @@ where
                         action => action,
                     };
 
-                    // The command runs when the batch is answered, not if it
-                    // is rejected.
+                    // Run when the batch is answered, not if it's rejected.
                     self.pending_identity.push((
                         self.extended_protocol_data_buffer.len(),
                         action,
@@ -194,8 +184,8 @@ where
         Ok(())
     }
 
-    /// Tells the SQL observer that a Parse was buffered, so it learns the
-    /// statement under the client's name.
+    /// The Parse was buffered: the observer learns the statement under the
+    /// client's name.
     fn stage_parse(&mut self, message: &BytesMut) {
         if let (Some(observer), Some(name)) = (
             self.observer.as_deref_mut(),
@@ -205,19 +195,16 @@ where
         }
     }
 
-    /// Tells the SQL observer that a Bind was buffered. `key` was read from the
-    /// client's frame.
+    /// The Bind was buffered (`key` was read from the client's frame).
     fn stage_bind(&mut self, key: Option<BindKey>) {
         if let (Some(observer), Some(key)) = (self.observer.as_deref_mut(), key) {
             observer.stage_bind_key(&key);
         }
     }
 
-    /// Tells the SQL observer of an Execute being buffered, which it counts, or
-    /// reports as a gap if it can't.
+    /// Count (or report the gap of) an Execute being buffered.
     fn admit_execute(&mut self, message: &BytesMut, pool_observer: &SqlObserver) {
-        // Built from the fields rather than with `caller()`, because the
-        // observer is borrowed mutably at the same time.
+        // From the fields, not `caller()`: the observer is borrowed mutably alongside.
         let caller = caller_of(
             &self.identity_lapse,
             self.identity.is_some(),
@@ -229,21 +216,19 @@ where
         }
     }
 
-    /// Buffers a Close, answering it in pgcat if it closes a statement or
-    /// portal that pgcat answers itself.
+    /// Buffer a Close, answering it locally if it closes a local statement or portal.
     pub(super) fn buffer_close(&mut self, message: BytesMut) -> Result<(), Error> {
         let close: Close = (&message).try_into()?;
 
-        // Nothing below can fail, so the statement can be closed first.
+        // Nothing below can fail.
         if close.is_prepared_statement() {
             self.statements.close(close.name.clone());
         }
 
         let local = if close.is_portal() {
             self.portal_effects.remove(&close.name);
-            // A closed portal needs a new Bind before it runs again, even
-            // though a Close answered in pgcat leaves the server's portal of
-            // that name open.
+            // Closed, it needs a new Bind to run: a local Close leaves the
+            // server's portal of that name open.
             if let Some(bound) = self.bound_since_reload.as_mut() {
                 bound.bound.remove(&close.name);
                 bound.batch.remove(&close.name);
@@ -275,22 +260,21 @@ where
         Ok(())
     }
 
-    /// Buffers a Parse. With the prepared statement cache, the statement is
-    /// registered in the pool's cache and the client's, and the Parse is
-    /// renamed to the cached statement's name. `text_rewritten` says a plugin
-    /// changed the client's SQL text.
+    /// Register and rewrite the parse statement to the clients statement cache
+    /// and also the pool's statement cache. Add it to extended protocol data.
+    /// `text_rewritten` if a plugin changed the client's SQL text.
     pub(super) fn buffer_parse(
         &mut self,
         message: BytesMut,
         pool: &ConnectionPool,
         text_rewritten: bool,
     ) -> Result<(), Error> {
-        // This statement replaces one of the same name that pgcat answered.
+        // A statement with the same name answered by pgcat is replaced by this one.
         if !self.local_statements.is_empty() {
             self.local_statements.remove(&Parse::get_name(&message)?);
         }
 
-        // Without the prepared statement cache, the message goes as it is.
+        // Avoid parsing if prepared statements not enabled
         if !self.prepared_statements_enabled {
             debug!("Anonymous parse message");
             self.stage_parse(&message);
@@ -301,7 +285,7 @@ where
 
         let client_given_name = Parse::get_name(&message)?;
 
-        // The pool's cache adds the statement, or finds it already there.
+        // Add the statement to the cache or check if we already have it
         let (new_parse, hash, lists) = match pool.register_parse_to_cache((&message).try_into()?) {
             Some(cached) => cached,
             None => {
@@ -321,9 +305,9 @@ where
         // IN lists rewritten as arrays change the client's SQL text too.
         let text_rewritten = text_rewritten || lists.is_some();
 
-        // The observer gets the client's name, from the client's own frame,
-        // not the cache's name. The observer's label is kept with the
-        // statement, so a batch that is dropped restores both.
+        // The client's name, from its own frame: not the rewritten one. The
+        // observer's label is kept with the statement, so a dropped batch
+        // puts both back.
         let label = match (
             self.observer.as_deref_mut(),
             sql_observer::parse_name(&message),
@@ -355,21 +339,18 @@ where
         Ok(())
     }
 
-    /// Buffers a Bind, renamed to the statement name in the prepared statement
-    /// cache when the cache is on, or answered in pgcat if it binds a
-    /// statement pgcat answers.
+    /// Rewrite the Bind (F) message to use the prepared statement name
+    /// saved in the client cache.
     pub(super) async fn buffer_bind(&mut self, message: BytesMut) -> Result<(), Error> {
-        // The portal counts as bound since the reload only once the server
-        // has bound it: a Bind the server refuses (because the name is in
-        // use) or skips after an error leaves the portal as it was.
+        // Fresh once the server has bound it: a Bind it refuses (the name is
+        // in use) or skips after an error leaves the portal as it was.
         if let Some(bound) = self.bound_since_reload.as_mut() {
             let portal = Bind::get_portal(&message)?;
             bound.bound.remove(&portal);
             bound.batch.insert(portal);
         }
 
-        // The key is read before the frame is renamed, and given to the
-        // observer where the Bind is buffered.
+        // Read before the frame is renamed; staged where the Bind is buffered.
         let key = match self.observer {
             Some(_) => BindKey::from_frame(&message),
             None => None,
@@ -381,8 +362,8 @@ where
             self.binds_default = true;
         }
 
-        // Whether the Bind ends the transaction is recorded now, because a
-        // later Parse in the batch may reuse the statement's name.
+        // Whether it ends the transaction is known now; a later Parse in the
+        // batch may reuse the statement's name.
         if !self.transaction_enders.is_empty()
             && self.transaction_enders.contains(&Bind::get_name(&message)?)
         {
@@ -425,7 +406,7 @@ where
 
         let plan = self.statement_plan(Bind::get_name, &message)?;
 
-        // Without the prepared statement cache, the message goes as it is.
+        // Avoid parsing if prepared statements not enabled
         if !self.prepared_statements_enabled {
             debug!("Anonymous bind message");
             self.stage_bind(key);
@@ -456,9 +437,8 @@ where
                         cached.label.as_deref().copied(),
                     );
                 }
-                // The statement as of the Bind, because a Close or Parse
-                // later in the batch may change what the name refers to
-                // before the batch is sent.
+                // The statement as of the Bind: a Close or Parse later in
+                // the batch may change what the name is before it's sent.
                 let statement = (client_given_name, rewritten_parse.clone(), cached.hash);
                 let lists = cached.lists.clone();
                 self.extended_protocol_data_buffer.push_back(
@@ -480,9 +460,8 @@ where
         }
     }
 
-    /// Buffers a Describe, renamed to the statement name in the prepared
-    /// statement cache when the cache is on, or answered in pgcat if it
-    /// describes a statement or portal pgcat answers.
+    /// Rewrite the Describe (F) message to use the prepared statement name
+    /// saved in the client cache.
     pub(super) async fn buffer_describe(&mut self, message: BytesMut) -> Result<(), Error> {
         if !self.local_statements.is_empty() || !self.local_portals.is_empty() {
             let describe: Describe = (&message).try_into()?;
@@ -513,7 +492,7 @@ where
             self.statements.plan(&describe.statement_name)
         };
 
-        // Without the prepared statement cache, the message goes as it is.
+        // Avoid parsing if prepared statements not enabled
         if !self.prepared_statements_enabled {
             debug!("Anonymous describe message");
             self.extended_protocol_data_buffer.push_back(

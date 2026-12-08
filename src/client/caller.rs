@@ -114,23 +114,22 @@ where
         }
     }
 
-    /// Sets the client's identity. Every change counts as a new authorization,
-    /// so portals bound under the old identity can't run under the new one.
+    /// Every change of the identity: portals bound under the old one can't run
+    /// under the new one.
     fn set_identity(&mut self, identity: Option<Identity>) {
         self.identity = identity;
         self.identity_recheck = false;
         self.authorization += 1;
     }
 
-    /// Forgets the identity after `DISCARD ALL` or `RESET ALL`, which reset
-    /// the session it belongs to.
+    /// `DISCARD ALL` or `RESET ALL`: the identity goes with the session.
     pub(super) fn reset_session(&mut self) {
         debug!("Session reset, forgetting the caller identity");
         self.set_identity(None);
         self.identity_lapse.clear();
     }
 
-    /// Forgets the identity once its token has expired.
+    /// Forget the identity once its token has expired.
     pub(super) fn expire_identity(&mut self) {
         let expired = self
             .identity
@@ -144,15 +143,14 @@ where
         }
     }
 
-    /// If a reload changed what verifies identities since the client's
-    /// identity was verified, verifies its token again before the statement
-    /// (message `code`) runs with it, once per reload. If the tenant and claims
-    /// are the same, the identity is kept, with the new verification's expiry.
-    /// Any other outcome ends the session, as a reload that changes the
-    /// pool's `held_settings` does. A verifier that timed out or got no hook
-    /// slot fails the statement with that error, so the statement never runs
-    /// with the old identity, and the next statement verifies again. Returns
-    /// whether the statement was refused.
+    /// A reload changed what verifies identities since the client's was
+    /// verified: verify its token again before the statement (`code`) runs with
+    /// it, once per reload. The same tenant and claims keep the identity, with
+    /// the new verification's expiry. Anything
+    /// else ends the session, as a reload changing the pool's `held_settings`
+    /// does. A verifier that timed out or got no hook slot fails the statement
+    /// with that error, never running it with the old identity, and the next
+    /// statement verifies again. Returns whether the statement was refused.
     pub(super) async fn recheck_identity(
         &mut self,
         query_router: &QueryRouter,
@@ -237,9 +235,8 @@ where
             IdentityCommand::Show => return Ok(IdentityAction::Show),
         };
 
-        // The key is 0 when nothing on the pool verifies identities, and
-        // `verify_identity` then accepts any token as sent. `recheck_identity`
-        // reads the key the same way.
+        // 0 when nothing on the pool verifies identities: `verify_identity`
+        // then keeps any token as sent. `recheck_identity` reads it alike.
         let by_plugin = query_router.verifier_key() != 0;
         let verified =
             query_router
@@ -348,11 +345,9 @@ where
         server.sync_tenant(parameter, tenant).await
     }
 
-    /// Runs right before statements are sent. If they may change the tenant
-    /// parameter, pgcat forgets the value it set, so it sets the parameter
-    /// again before the next statements. It must happen right before they go:
-    /// if `sync_tenant` ran after it, pgcat would again take the value as
-    /// known while the statements may change it.
+    /// Statements are about to be sent: if they may change the tenant parameter,
+    /// pgcat sets it again before the next ones. Only here, right before they
+    /// go, does nothing else set it in between.
     pub(super) fn sending_statements(&mut self, server: &mut Server) {
         if std::mem::take(&mut self.tenant_may_change) {
             server.forget_tenant();
