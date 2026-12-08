@@ -1,6 +1,7 @@
 use super::tests::parse_message;
 use super::*;
 use crate::messages::simple_query;
+use crate::plugins::{PluginContext, PluginOutput, PluginResult};
 use bytes::BufMut;
 
 #[test]

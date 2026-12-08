@@ -1,6 +1,8 @@
 use super::tests::{message_with, splitting};
 use super::*;
+use crate::config::DefaultShard;
 use crate::messages::simple_query;
+use crate::scatter::{self, Plan};
 use crate::sharding::{Sharder, ShardingFunction};
 use bytes::BufMut;
 
