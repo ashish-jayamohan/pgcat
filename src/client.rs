@@ -4534,7 +4534,7 @@ where
         let (statement, parse) = (statement.clone(), statement.1.clone());
         let mut bind = Bind::try_from(bound).map_err(|_| NOT_ONE_EXECUTE)?;
         let shards = query_router
-            .parts(&plan, Some(bound))
+            .parts(&plan, Some((bound, parse.param_types())))
             .ok_or(NOT_ROWS_WITH_KEYS)?;
 
         let combines = matches!(plan, Plan::Combine(_) | Plan::Sorted(_));
@@ -4777,6 +4777,9 @@ where
                             let _ = query_router.infer(&ast);
                         }
                         route = query_router.route_of(&ast);
+                        // A key the Parse gives another type is converted.
+                        let parse: Parse = (&message).try_into()?;
+                        route.types = parse.param_types().to_vec();
                     }
                 }
 

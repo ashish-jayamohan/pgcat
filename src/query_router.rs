@@ -239,6 +239,9 @@ pub struct Route {
     pub scatter: Option<Result<Plan, &'static str>>,
     /// The sharding keys written in the statement.
     pub keys: Vec<Key>,
+    /// The types its Parse gave its parameters: 0, or none, for one whose
+    /// type Postgres finds.
+    pub types: Vec<i32>,
     /// Whether it only reads.
     pub reads: bool,
     /// What it says about the client's transaction, if anything.
@@ -419,12 +422,13 @@ fn column(target: &ast::Node) -> Option<&str> {
 fn sharding_keys(
     condition: &Statement,
     is_key: &impl Fn(&[&str]) -> bool,
+    key_type: KeyType,
     keys: &mut Vec<ShardingKey>,
 ) {
     match condition {
         Statement::BoolExpr(all) if all.boolop() == ast::BoolExprType::AndExpr => {
             for condition in all.args.iter().filter_map(|arg| arg.node.as_ref()) {
-                sharding_keys(condition, is_key, keys);
+                sharding_keys(condition, is_key, key_type, keys);
             }
         }
         // A side of an OR without a key matches rows of any shard.
@@ -432,7 +436,7 @@ fn sharding_keys(
             let mut of_sides = Vec::new();
             for condition in any.args.iter().filter_map(|arg| arg.node.as_ref()) {
                 let found = of_sides.len();
-                sharding_keys(condition, is_key, &mut of_sides);
+                sharding_keys(condition, is_key, key_type, &mut of_sides);
                 if of_sides.len() == found {
                     return;
                 }
@@ -458,7 +462,7 @@ fn sharding_keys(
                 })
                 .collect();
             if name.is_some_and(|name| is_key(&name)) {
-                keys.extend(node(&equals.rexpr).and_then(sharding_key));
+                keys.extend(node(&equals.rexpr).and_then(|value| sharding_key(value, key_type)));
             }
         }
         _ => (),
@@ -466,25 +470,73 @@ fn sharding_keys(
 }
 
 /// A sharding key's value: a number or a string, or a placeholder (`$1`)
-/// for one.
-fn sharding_key(value: &Statement) -> Option<ShardingKey> {
+/// for one, as a key of `key_type`, also cast to a type of the key's. `None`
+/// for a value Postgres may read as another key than pgcat would: one cast
+/// to another type (`3.7::bigint` is 4), a NULL, a `DEFAULT`, or text the
+/// key's type doesn't read the same way (`' 3'` is 3 for a `bigint`).
+fn sharding_key(value: &Statement, key_type: KeyType) -> Option<ShardingKey> {
     use ast::a_const::Val;
 
     match value {
-        Statement::AConst(constant) => match constant.val.as_ref()? {
-            Val::Ival(number) => Some(ShardingKey::Value(number.ival.to_string())),
-            // A number too big for 32 bits.
-            Val::Fval(number) => Some(ShardingKey::Value(number.fval.clone())),
-            Val::Sval(string) => Some(ShardingKey::Value(string.sval.clone())),
-            _ => None,
-        },
+        Statement::AConst(constant) => {
+            let written = match constant.val.as_ref()? {
+                Val::Ival(number) => number.ival.to_string(),
+                // A number too big for 32 bits: as text it's written as
+                // Postgres writes it, without leading zeros.
+                Val::Fval(number) if key_type == KeyType::Text => {
+                    let number: i64 = number.fval.parse().ok()?;
+                    number.to_string()
+                }
+                Val::Fval(number) => number.fval.clone(),
+                Val::Sval(string) => string.sval.clone(),
+                _ => return None,
+            };
+            key_type.key(&written)?;
+            Some(ShardingKey::Value(written))
+        }
         Statement::ParamRef(placeholder) => placeholder
             .number
             .try_into()
             .ok()
             .map(ShardingKey::Placeholder),
+        Statement::TypeCast(cast) if casts_to(cast.type_name.as_ref()?, key_type) => {
+            match node(&cast.arg)? {
+                value @ (Statement::AConst(_) | Statement::ParamRef(_)) => {
+                    sharding_key(value, key_type)
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
+}
+
+/// Whether a cast is to a type of `key_type`'s, which keeps the value of a
+/// key of it: `int8` and `int4`, but not `numeric`, which rounds, nor
+/// `varchar(2)`, which cuts.
+pub(crate) fn casts_to(type_name: &ast::TypeName, key_type: KeyType) -> bool {
+    let names: Option<Vec<&str>> = type_name
+        .names
+        .iter()
+        .map(|part| match &part.node {
+            Some(Statement::String(part)) => Some(part.sval.as_str()),
+            _ => None,
+        })
+        .collect();
+    let name = match names.as_deref() {
+        Some([name] | ["pg_catalog", name]) => *name,
+        _ => return false,
+    };
+    let of_key = match key_type {
+        KeyType::Int => matches!(name, "int2" | "int4" | "int8"),
+        KeyType::Uuid => name == "uuid",
+        KeyType::Text => matches!(name, "text" | "varchar"),
+    };
+    of_key
+        && type_name.typmods.is_empty()
+        && type_name.array_bounds.is_empty()
+        && !type_name.setof
+        && !type_name.pct_type
 }
 
 /// Whether a statement only reads: a SELECT that neither writes nor locks.
@@ -1251,13 +1303,20 @@ impl QueryRouter {
             _ => false,
         };
 
+        let key_type = self.key_type();
         let mut keys = Vec::new();
         for condition in &touched.conditions {
-            sharding_keys(condition, &is_key, &mut keys);
+            sharding_keys(condition, &is_key, key_type, &mut keys);
         }
         for (column, value) in &touched.inserted {
             if is_key(&[column]) {
-                keys.extend(sharding_key(value));
+                // A row whose key pgcat can't read may be for another shard
+                // than the rows it can: a `DEFAULT` may be any key, and a
+                // NULL is taken where the column allows it.
+                keys.push(match sharding_key(value, key_type) {
+                    Some(key) => key,
+                    None => return none,
+                });
             }
         }
         // The keys are the query's literals.
@@ -1265,7 +1324,6 @@ impl QueryRouter {
             debug!("Sharding keys found: {:?}", keys);
         }
 
-        let key_type = self.key_type();
         let mut written = Vec::new();
         let mut placeholders = Vec::new();
         for key in keys {
@@ -1300,11 +1358,12 @@ impl QueryRouter {
 
     /// An INSERT's rows as an INSERT for each shard: of the rows whose
     /// sharding key, a value or a parameter of `bind`, is on that shard.
+    /// `bind` is a Bind and the types its Parse gave the parameters.
     /// `None` if a row doesn't say its key, or the INSERT isn't of rows.
     fn split(
         &self,
         insert: &ast::InsertStmt,
-        bind: Option<&BytesMut>,
+        bind: Option<(&BytesMut, &[i32])>,
     ) -> Option<BTreeMap<usize, Statement>> {
         let mut part = Statement::InsertStmt(Box::new(insert.clone()));
         let rows = mem::take(&mut values(&mut part)?.values_lists);
@@ -1323,7 +1382,7 @@ impl QueryRouter {
         for row in rows {
             values(&mut part)?.values_lists.push(row);
             let (shard, placeholders) = self.infer_shard(&part).ok()?;
-            let key = bind.and_then(|bind| self.shard_of_bind(&placeholders, bind));
+            let key = bind.and_then(|(bind, types)| self.shard_of_bind(&placeholders, types, bind));
             let of_shard: &mut Vec<_> = shards.entry(key.or(shard)?).or_default();
             of_shard.append(&mut values(&mut part)?.values_lists);
         }
@@ -1342,7 +1401,7 @@ impl QueryRouter {
     pub fn parts(
         &self,
         plan: &Plan,
-        bind: Option<&BytesMut>,
+        bind: Option<(&BytesMut, &[i32])>,
     ) -> Option<Vec<(usize, Option<Statement>)>> {
         match plan {
             Plan::Insert(insert) => {
@@ -1430,7 +1489,14 @@ impl QueryRouter {
 
     /// The one shard a Bind of a statement is for, if it has one.
     pub fn shard_of_bound(&self, route: &Route, message: &BytesMut) -> Option<usize> {
-        let key = self.shard_of_bind(&route.placeholders, message);
+        // A parameter pgcat can't read may be a key of any shard.
+        let bound = self.keys_of_bind(&route.placeholders, &route.types, message)?;
+        let key = self.one_shard(&bound);
+        // The parameters' keys are on several shards: the statement's
+        // written keys don't say which one.
+        if key.is_none() && !bound.is_empty() {
+            return None;
+        }
         // Found now, not when the statement was parsed: the pool's shards
         // may have changed since.
         let written = self.one_shard(&route.keys);
@@ -1455,14 +1521,28 @@ impl QueryRouter {
     }
 
     /// The shard of the sharding key among a Bind's parameters, of which
-    /// `placeholders` are the key's.
-    fn shard_of_bind(&self, placeholders: &[i16], message: &BytesMut) -> Option<usize> {
-        self.one_shard(&self.keys_of_bind(placeholders, message))
+    /// `placeholders` are the key's, and `types` the types the Parse gave.
+    fn shard_of_bind(
+        &self,
+        placeholders: &[i16],
+        types: &[i32],
+        message: &BytesMut,
+    ) -> Option<usize> {
+        self.one_shard(&self.keys_of_bind(placeholders, types, message)?)
     }
 
     /// The sharding key's values among a Bind's parameters, of which
-    /// `placeholders` are the key's.
-    fn keys_of_bind(&self, placeholders: &[i16], message: &BytesMut) -> Vec<Key> {
+    /// `placeholders` are the key's, and `types` the types the Parse gave
+    /// the parameters, 0 or none for a type Postgres finds. `None` if one of
+    /// them is NULL, isn't read as a key, or is of a type Postgres converts
+    /// to the key's (`numeric`, `text` for an `int8` key): it may be a key
+    /// of any shard.
+    fn keys_of_bind(
+        &self,
+        placeholders: &[i16],
+        types: &[i32],
+        message: &BytesMut,
+    ) -> Option<Vec<Key>> {
         debug!("Parsing bind message");
 
         let mut message_cursor = Cursor::new(message);
@@ -1472,7 +1552,7 @@ impl QueryRouter {
 
         if code != 'B' {
             debug!("Not a bind packet");
-            return Vec::new();
+            return Some(Vec::new());
         }
 
         // Check message length
@@ -1482,13 +1562,13 @@ impl QueryRouter {
                 len,
                 message.len()
             );
-            return Vec::new();
+            return Some(Vec::new());
         }
 
         // There are no shard keys in the prepared statement.
         if placeholders.is_empty() {
             debug!("There are no placeholders in the prepared statement that matched the automatic sharding key");
-            return Vec::new();
+            return Some(Vec::new());
         }
 
         let key_type = self.key_type();
@@ -1506,35 +1586,57 @@ impl QueryRouter {
         let num_parameters = message_cursor.get_i16();
 
         for i in 0..num_parameters {
+            // Postgres counts placeholders starting at 1
+            let is_key = placeholders.contains(&(i + 1));
             // -1 for NULL, which has no value.
             let Ok(len) = usize::try_from(message_cursor.get_i32()) else {
+                if is_key {
+                    debug!("Bind value of parameter {} is NULL", i + 1);
+                    return None;
+                }
                 continue;
             };
             if len > message_cursor.remaining() {
                 debug!("Parameter {} is longer than the message", i + 1);
-                break;
+                return None;
             }
             let value = message_cursor.copy_to_bytes(len);
 
-            // Postgres counts placeholders starting at 1
-            if !placeholders.contains(&(i + 1)) {
+            if !is_key {
                 continue;
             }
-
             let format = match formats[..] {
                 [format] => Some(format),
                 _ => formats.get(i as usize).copied(),
             };
-            let key = key_type.parameter(&value, format == Some(1));
-            if key.is_none() {
-                debug!("Bind value of parameter {} isn't a sharding key", i + 1);
+            let declared = types.get(i as usize).copied().unwrap_or(0);
+            // A numeric written as a whole number is that integer exactly;
+            // one with a fraction or an exponent Postgres may round.
+            let whole = |value: &[u8]| {
+                let digits = value.strip_prefix(b"-").or(value.strip_prefix(b"+"));
+                let digits = digits.unwrap_or(value);
+                !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+            };
+            const NUMERIC: i32 = 1700;
+            let numeric = declared == NUMERIC
+                && key_type == KeyType::Int
+                && format != Some(1)
+                && whole(&value);
+            if declared != 0 && !numeric && KeyType::of(&declared.to_string()) != Some(key_type) {
+                debug!("Parameter {} is of another type than the key", i + 1);
+                return None;
             }
-            keys.extend(key);
+
+            let Some(key) = key_type.parameter(&value, format == Some(1)) else {
+                debug!("Bind value of parameter {} isn't a sharding key", i + 1);
+                return None;
+            };
+            keys.push(key);
         }
         if keys.len() == 1 {
             debug!("Found one sharding key");
         }
-        keys
+        Some(keys)
     }
 
     /// Ask the plugins to verify an identity token the client set. With no
@@ -2250,8 +2352,11 @@ impl QueryRouter {
         let key = match self.tenant_shard {
             Some(_) => self.key_type().key(tenant?)?,
             None => {
-                let bound = bind.map(|bind| self.keys_of_bind(&route.placeholders, bind));
-                let mut keys = route.keys.iter().chain(bound.iter().flatten());
+                let bound = match bind {
+                    Some(bind) => self.keys_of_bind(&route.placeholders, &route.types, bind)?,
+                    None => Vec::new(),
+                };
+                let mut keys = route.keys.iter().chain(&bound);
                 let key = keys.next()?;
                 keys.all(|other| other == key).then(|| key.clone())?
             }
@@ -4140,7 +4245,9 @@ mod test {
             let Statement::InsertStmt(insert) = &ast[0] else {
                 panic!("{sql}");
             };
-            let parts = qr.split(insert, bind)?.into_iter();
+            let parts = qr
+                .split(insert, bind.map(|bind| (bind, &[][..])))?
+                .into_iter();
             let parts = parts.map(|(shard, rows)| (shard, sql::to_sql(&[rows]).unwrap()));
             Some(parts.collect::<Vec<_>>())
         };
@@ -4200,6 +4307,217 @@ mod test {
         ] {
             assert_eq!(split(sql, None), None, "{sql}");
         }
+    }
+
+    #[test]
+    fn test_a_key_is_read_through_a_cast_that_keeps_its_value() {
+        let three = shard_of(Key::Int(3));
+        let big = shard_of(Key::Int(5000000000));
+        let text = shard_of(Key::Text("3".into()));
+        let id = shard_of(Key::Uuid(ID.parse().unwrap()));
+        let uuid = format!("'{ID}'::uuid");
+
+        for (key_type, value, shard) in [
+            (KeyType::Int, "3::bigint", three),
+            (KeyType::Int, "3::int4", three),
+            (KeyType::Int, "CAST(3 AS smallint)", three),
+            (KeyType::Int, "'3'::pg_catalog.int8", three),
+            (KeyType::Int, "(-3)::bigint", shard_of(Key::Int(-3))),
+            (KeyType::Int, "5000000000::bigint", big),
+            // Postgres rounds 3.7 to 4, reads ' 3' as 3, and compares
+            // 3.0 as a numeric: pgcat reads none of them.
+            (KeyType::Int, "3.7::bigint", None),
+            (KeyType::Int, "'3.7'::bigint", None),
+            (KeyType::Int, "' 3'::bigint", None),
+            (KeyType::Int, "' 3'", None),
+            (KeyType::Int, "3.0", None),
+            (KeyType::Int, "3::numeric", None),
+            (KeyType::Int, "3::text", None),
+            (KeyType::Int, "'3'::text::bigint", None),
+            (KeyType::Int, "-3::bigint", None),
+            (KeyType::Text, "'3'::text", text),
+            (KeyType::Text, "'3'::varchar", text),
+            (KeyType::Text, "3::text", text),
+            (KeyType::Text, "3", text),
+            (
+                KeyType::Text,
+                "5000000000",
+                shard_of(Key::Text("5000000000".into())),
+            ),
+            (
+                KeyType::Text,
+                "05000000000",
+                shard_of(Key::Text("5000000000".into())),
+            ),
+            // As text, Postgres writes these 1000, '3', '3 ' and 3.
+            (KeyType::Text, "1e3", None),
+            (KeyType::Text, "'3  '::varchar(1)", None),
+            (KeyType::Text, "'3'::char(2)", None),
+            (KeyType::Text, "'3'::name", None),
+            (KeyType::Text, "true", None),
+            (KeyType::Uuid, &uuid, id),
+            (KeyType::Uuid, &format!("'{ID}'::text"), None),
+        ] {
+            let mut qr = sharded_by(key_type);
+            let sql = format!("SELECT * FROM data WHERE id = {value}");
+            assert_eq!(shard_for(&mut qr, &sql), shard, "{key_type:?} {sql}");
+            let sql = format!("INSERT INTO data (id, value) VALUES ({value}, 1)");
+            assert_eq!(shard_for(&mut qr, &sql), shard, "{key_type:?} {sql}");
+        }
+
+        // A key pgcat can't read is on any shard, as a side of an OR.
+        let mut qr = sharded_by(KeyType::Int);
+        let one = shard_of(Key::Int(1));
+        for (or, shard) in [
+            ("id = 1 OR id = 1::bigint", one),
+            ("id = 1 OR id = 3.0", None),
+            ("id = 1 OR id = ' 3'", None),
+            ("id = 1 OR id = 3.7::bigint", None),
+            // In an AND, the other side's key says where the rows are.
+            ("id = 1 AND id = 3.0", one),
+        ] {
+            let sql = format!("SELECT * FROM data WHERE {or}");
+            assert_eq!(shard_for(&mut qr, &sql), shard, "{sql}");
+            let sql = format!("DELETE FROM data WHERE {or}");
+            assert_eq!(shard_for(&mut qr, &sql), shard, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_an_insert_is_split_only_if_every_row_says_its_key() {
+        let qr = scattering();
+        let shards = |sql: &str, bind: Option<(&BytesMut, &[i32])>| {
+            let ast = qr.parse(&simple_query(sql)).unwrap();
+            let Statement::InsertStmt(insert) = &ast[0] else {
+                panic!("{sql}");
+            };
+            let parts = qr.split(insert, bind)?;
+            Some(parts.into_keys().collect::<Vec<_>>())
+        };
+        let other = (2..).find(|key| shard_of(Key::Int(*key)) != shard_of(Key::Int(1)));
+        let other = other.unwrap();
+        let mut both = vec![
+            shard_of(Key::Int(1)).unwrap(),
+            shard_of(Key::Int(other)).unwrap(),
+        ];
+        both.sort();
+
+        // A cast that keeps the key's value.
+        for cast in [
+            "{other}::bigint",
+            "'{other}'::int8",
+            "CAST({other} AS integer)",
+        ] {
+            let cast = cast.replace("{other}", &other.to_string());
+            let sql = format!("INSERT INTO data (id, value) VALUES (1, 10), ({cast}, 20)");
+            assert_eq!(shards(&sql, None), Some(both.clone()), "{sql}");
+        }
+        // Not one that may change it, nor a row whose key Postgres finds,
+        // or takes as NULL where the column allows it.
+        for key in [
+            "3.7::bigint",
+            "' 3'",
+            "3::numeric",
+            "$1::text",
+            "DEFAULT",
+            "NULL",
+            "NULL::bigint",
+        ] {
+            let sql = format!("INSERT INTO data (id, value) VALUES (1, 10), ({key}, 20)");
+            assert_eq!(shards(&sql, None), None, "{sql}");
+            let route = qr.route_of(&qr.parse(&simple_query(&sql)).unwrap());
+            assert!(
+                route.keys.is_empty() && route.placeholders.is_empty(),
+                "{sql}"
+            );
+        }
+
+        // A parameter is read as the type its Parse gave it, which Postgres
+        // converts to the key's: not if it's another.
+        let sql = "INSERT INTO data (id, value) VALUES ($1, 10), ($2::bigint, 20)";
+        let other_text = other.to_string();
+        let text = bind_message(&[(false, Some(b"1")), (false, Some(other_text.as_bytes()))]);
+        let binary = bind_message(&[
+            (true, Some(&1i64.to_be_bytes())),
+            (true, Some(&other.to_be_bytes())),
+        ]);
+        for types in [&[][..], &[0, 0][..], &[20, 23][..], &[20][..]] {
+            assert_eq!(shards(sql, Some((&text, types))), Some(both.clone()));
+            assert_eq!(shards(sql, Some((&binary, types))), Some(both.clone()));
+        }
+        // Eight bytes of text, or a numeric, aren't an int8.
+        for types in [&[20, 25][..], &[1700, 20][..], &[0, 701][..]] {
+            assert_eq!(shards(sql, Some((&binary, types))), None, "{types:?}");
+        }
+        // A parameter that's NULL, or that pgcat can't read, as a key.
+        for key in [None, Some(&b" 3"[..]), Some(&b"3.7"[..])] {
+            let bind = bind_message(&[(false, Some(b"1")), (false, key)]);
+            assert_eq!(shards(sql, Some((&bind, &[]))), None, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_bind_with_a_key_pgcat_cant_read_is_for_every_shard() {
+        let mut qr = scattering();
+        let route =
+            |qr: &QueryRouter, sql: &str| qr.route_of(&qr.parse(&simple_query(sql)).unwrap());
+        let other = (2..).find(|key| shard_of(Key::Int(*key)) != shard_of(Key::Int(1)));
+        let other = other.unwrap().to_string();
+        let one = shard_of(Key::Int(1));
+
+        let read = route(&qr, "SELECT count(*) FROM data WHERE id = $1 OR id = $2");
+        let delete = route(&qr, "DELETE FROM data WHERE id = $1 OR id = $2 OR id = 1");
+        let insert = route(&qr, "INSERT INTO data (id, value) VALUES ($1, 1), ($2, 2)");
+        let count = Some(Ok(Plan::Combine(vec![scatter::Aggregate::Count])));
+        let write = Some(Ok(Plan::Write("DELETE")));
+
+        // Both keys on one shard, then the second NULL, unread, or of
+        // another shard.
+        let same = bind_message(&[(false, Some(b"1")), (false, Some(b"1"))]);
+        assert_eq!(qr.shard_of_bound(&read, &same), one);
+        assert_eq!(qr.shard_of_bound(&delete, &same), one);
+        assert_eq!(qr.shard_of_bound(&insert, &same), one);
+        for second in [
+            None,
+            Some(&b" 1"[..]),
+            Some(&b"1.0"[..]),
+            Some(other.as_bytes()),
+        ] {
+            let bind = bind_message(&[(false, Some(b"1")), (false, second)]);
+            assert_eq!(qr.shard_of_bound(&read, &bind), None, "{second:?}");
+            assert_eq!(qr.bind(&read, &bind, false), count, "{second:?}");
+            assert_eq!(qr.bind(&delete, &bind, false), write, "{second:?}");
+            let plan = qr.bind(&insert, &bind, false);
+            assert!(matches!(plan, Some(Ok(Plan::Insert(_)))), "{second:?}");
+        }
+
+        // A parameter the Parse gave another type than the key's.
+        let mut numeric = route(&qr, "SELECT count(*) FROM data WHERE id = $1");
+        let eight = bind_message(&[(true, Some(&1i64.to_be_bytes()))]);
+        assert_eq!(qr.shard_of_bound(&numeric, &eight), one);
+        numeric.types = vec![701];
+        assert_eq!(qr.shard_of_bound(&numeric, &eight), None);
+        assert_eq!(qr.bind(&numeric, &eight, false), count);
+        qr.set_shard(one, Chose::Nothing);
+        assert_eq!(qr.read_key(&numeric, Some(&eight), None), None);
+
+        // A numeric is read only as text, and only if it's a whole number.
+        numeric.types = vec![1700];
+        for (value, shard) in [
+            (&b"1"[..], one),
+            (b"+1", one),
+            (b"-0001", shard_of(Key::Int(-1))),
+            (b"1.0", None),
+            (b"1e0", None),
+            (b" 1", None),
+            (b"NaN", None),
+            (b"-", None),
+        ] {
+            let bind = bind_message(&[(false, Some(value))]);
+            assert_eq!(qr.shard_of_bound(&numeric, &bind), shard, "{value:?}");
+        }
+        let binary = bind_message(&[(true, Some(b"1"))]);
+        assert_eq!(qr.shard_of_bound(&numeric, &binary), None);
     }
 
     /// A router with the table_access plugin forbidding `secrets`, and

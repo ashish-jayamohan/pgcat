@@ -341,6 +341,7 @@ impl Local {
                 let mut statement = state.sql_to_statement(&self.sql, &Dialect::PostgreSQL)?;
                 refuse_unconstrained_numeric_casts(&statement)?;
                 strip_c_collation(&mut statement);
+                checked::cut_varchar(&mut statement);
                 checked::refuse_char(&statement)?;
                 rewrite_outer_using(&mut statement);
                 let plan = match state.statement_to_plan(statement.clone()).await {

@@ -5,7 +5,8 @@
 //! and so does a float's `/`, and a division by zero with 22012. The `sum` of
 //! a `bigint` is a `numeric`, which doesn't overflow. A `real` next to an
 //! integer is a `double precision`, `round` of a float rounds half to even,
-//! and a float's text is Postgres's. A `char(n)` is refused.
+//! and a float's text is Postgres's. A `char(n)` is refused, and a cast to
+//! `varchar(n)` is cut to `n` characters.
 
 use std::ops::ControlFlow;
 
@@ -410,7 +411,8 @@ pub(super) fn named_apart(
 }
 
 /// Fails a statement with a cast to `char(n)` or a `char(n)` literal, which
-/// DataFusion reads as text, without the rules of its padding.
+/// DataFusion reads as text, without the rules of its padding, or a cast to
+/// `varchar(n)` that `cut_varchar` left, which it doesn't cut to `n` characters.
 pub(super) fn refuse_char(statement: &datafusion::sql::parser::Statement) -> Result<()> {
     use datafusion::sql::sqlparser::ast::{self, visit_expressions, TypedString};
     let datafusion::sql::parser::Statement::Statement(statement) = statement else {
@@ -418,7 +420,13 @@ pub(super) fn refuse_char(statement: &datafusion::sql::parser::Statement) -> Res
     };
     let is_char = |of: &ast::DataType| match of {
         ast::DataType::Char(_) | ast::DataType::Character(_) => true,
-        ast::DataType::Custom(name, _) => name.to_string().eq_ignore_ascii_case("bpchar"),
+        ast::DataType::Varchar(length)
+        | ast::DataType::CharacterVarying(length)
+        | ast::DataType::CharVarying(length) => length.is_some(),
+        ast::DataType::Custom(name, modifiers) => {
+            let name = name.to_string().to_lowercase();
+            name.ends_with("bpchar") || name.ends_with("varchar") && !modifiers.is_empty()
+        }
         _ => false,
     };
     let char = visit_expressions(statement.as_ref(), |expr| match expr {
@@ -431,9 +439,66 @@ pub(super) fn refuse_char(statement: &datafusion::sql::parser::Statement) -> Res
         _ => ControlFlow::Continue(()),
     });
     if char.is_break() {
-        return plan_err!("a char(n) isn't read across shards");
+        return plan_err!("a char(n) or varchar(n) isn't read across shards");
     }
     Ok(())
+}
+
+/// Writes a cast to `varchar(n)` as `left(CAST(x AS varchar), n)`: Postgres
+/// cuts an explicit cast to `n` characters, and DataFusion ignores the `n`.
+pub(super) fn cut_varchar(statement: &mut datafusion::sql::parser::Statement) {
+    use datafusion::sql::sqlparser::ast::{
+        self, visit_expressions_mut, CastKind, CharLengthUnits, CharacterLength,
+    };
+    use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+    let datafusion::sql::parser::Statement::Statement(statement) = statement else {
+        return;
+    };
+    let _ = visit_expressions_mut(statement.as_mut(), |expr| {
+        let ast::Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type:
+                ast::DataType::Varchar(length)
+                | ast::DataType::CharacterVarying(length)
+                | ast::DataType::CharVarying(length),
+            format: None,
+            ..
+        } = expr
+        else {
+            return ControlFlow::<()>::Continue(());
+        };
+        // A length of 0, or in octets, stays for refuse_char.
+        let Some(CharacterLength::IntegerLength {
+            length: n @ 1..,
+            unit: None | Some(CharLengthUnits::Characters),
+        }) = *length
+        else {
+            return ControlFlow::Continue(());
+        };
+        let Ok(mut left) = Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(&format!("left(NULL, {n})"))
+            .and_then(|mut parser| parser.parse_expr())
+        else {
+            return ControlFlow::Continue(());
+        };
+        if let ast::Expr::Function(ast::Function {
+            args: ast::FunctionArguments::List(list),
+            ..
+        }) = &mut left
+        {
+            if let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(first))) =
+                list.args.first_mut()
+            {
+                let ast::Expr::Cast { data_type, .. } = expr else {
+                    unreachable!()
+                };
+                *data_type = ast::DataType::Varchar(None);
+                *first = std::mem::replace(expr, ast::Expr::Value(ast::Value::Null.into()));
+                *expr = left;
+            }
+        }
+        ControlFlow::Continue(())
+    });
 }
 
 /// The plan, with a float's -0 made 0 where rows are sorted or grouped by

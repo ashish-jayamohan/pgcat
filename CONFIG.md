@@ -1465,6 +1465,13 @@ The type of the pool's sharding keys: how a key is read from a query, a bound pa
 With `pg_bigint_hash`, a key lands where Postgres puts it in a table partitioned by hash on a
 column of that type. Changing the type moves keys to other shards.
 
+A key is hashed from the bytes the client sent. With a `client_encoding` other than UTF8, or with
+`standard_conforming_strings` off, a text key can hash differently from the value Postgres stores.
+A `text` key written to a `varchar(n)` column with trailing spaces past `n` is hashed with them,
+but Postgres strips them, so the row lands on another shard than later reads of it look in. In a
+pool whose `default_shard` isn't `all`, a multi-row `INSERT` whose keys pgcat can't read goes to
+the default shard.
+
 ### auth_query
 ```
 path: pools.<pool_name>.auth_query

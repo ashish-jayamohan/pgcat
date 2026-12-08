@@ -9,6 +9,7 @@ prepared transaction left behind."""
 import threading
 import time
 from contextlib import contextmanager
+from decimal import Decimal
 
 import psycopg
 import pytest
@@ -18,6 +19,7 @@ from sharded import PROTOCOLS, _answer, SCHEMA, SHARDS, Sharded, rows, running
 NAME = "writes"
 PORT = 6580
 PORT_WITHOUT_2PC = 6581
+PORT_WITH_DEFAULTS = 6584
 
 # A statement for every shard that pgcat can't run so, and says so.
 NOT_FOR_SEVERAL_SHARDS = "0A000"
@@ -427,9 +429,131 @@ def test_an_insert_whose_rows_pgcat_cant_place_is_refused(cluster, sql):
 
 
 @pytest.mark.parametrize("key", ["DEFAULT", "NULL"])
-def test_an_insert_of_a_row_without_a_key_value_fails_as_on_the_reference(cluster, key):
-    fails_as_on_the_reference(
-        cluster, f"INSERT INTO customers (customer_id, name) VALUES (40001, 'a'), ({key}, 'b')"
+def test_an_insert_of_a_row_without_a_key_value_is_refused(cluster, key):
+    # Where the column has a default, or allows NULL, Postgres would take
+    # the row on whichever shard it went to.
+    sql = f"INSERT INTO customers (customer_id, name) VALUES (40001, 'a'), ({key}, 'b')"
+    assert refused(cluster, sql).sqlstate == NOT_FOR_SEVERAL_SHARDS
+    cluster.check_data()
+
+
+def keys_on_every_shard(cluster, first):
+    """A key from `first` on for each shard, in the shards' order."""
+    with cluster.ref() as ref:
+        shard_of = cluster._shards_of(ref, "customers", set(range(first, first + 100)))
+    return [min(key for key, shard in shard_of.items() if shard == on) for on in range(SHARDS)]
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_an_insert_of_rows_with_their_keys_cast_to_the_keys_type_is_split(cluster, protocol):
+    a, b, c = keys_on_every_shard(cluster, 41000 + 1000 * PROTOCOLS.index(protocol))
+    cluster.check_write(
+        "INSERT INTO customers (customer_id, name) VALUES"
+        f" ({a}, 'plain'), ({b}::bigint, 'cast'), ('{c}'::int8, 'text cast'),"
+        " (CAST(%s AS integer), 'parameter cast'), (%s::bigint, 'parameter')"
+        " RETURNING customer_id, name",
+        (a + 500, b + 500),
+        protocol=protocol,
+    )
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize(
+    "key",
+    [
+        # Each is the key {b} to Postgres, on another shard than {a}.
+        "{below}.7::bigint",
+        "{b}.0",
+        "' {b}'",
+        "{b}::numeric",
+        "'{b}'::text::bigint",
+    ],
+)
+def test_an_insert_of_a_row_whose_key_a_cast_may_change_is_refused(cluster, protocol, key):
+    a, b, _ = keys_on_every_shard(cluster, 44000 + 1000 * PROTOCOLS.index(protocol))
+    key = key.format(b=b, below=b - 1)
+    sql = f"INSERT INTO customers (customer_id, name) VALUES ({a}, 'a'), ({key}, 'b')"
+    assert refused(cluster, sql, protocol=protocol).sqlstate == NOT_FOR_SEVERAL_SHARDS
+    cluster.check_data()
+
+
+@pytest.mark.parametrize("protocol", ["extended", "prepared"])
+def test_an_insert_of_a_row_whose_key_parameter_is_of_another_type_is_refused(cluster, protocol):
+    # The second key is sent as text, in the binary format, which Postgres
+    # casts to a bigint and pgcat doesn't read as one.
+    a, b, _ = keys_on_every_shard(cluster, 47000 + 1000 * PROTOCOLS.index(protocol))
+    sql = "INSERT INTO customers (customer_id, name) VALUES (%s, 'a'), (%b::bigint, 'b')"
+    assert refused(cluster, sql, (a, str(b)), protocol=protocol).sqlstate == NOT_FOR_SEVERAL_SHARDS
+    cluster.check_data()
+
+
+@pytest.mark.parametrize("protocol", ["extended", "prepared"])
+def test_an_insert_of_rows_whose_keys_are_whole_numerics_is_split(cluster, protocol):
+    # psycopg sends a Decimal as a numeric, in the text format, as JDBC
+    # drivers send a BigDecimal.
+    a, b, c = keys_on_every_shard(cluster, 51000 + 1000 * PROTOCOLS.index(protocol))
+    cluster.check_write(
+        "INSERT INTO customers (customer_id, name) VALUES (%s, 'a') RETURNING customer_id",
+        (Decimal(a),),
+        protocol=protocol,
+    )
+    cluster.check_write(
+        "INSERT INTO customers (customer_id, name) VALUES (%s, 'b'), (%s, 'c')"
+        " RETURNING customer_id",
+        (Decimal(b), Decimal(c)),
+        protocol=protocol,
+    )
+
+
+# A key column with a default, and one that allows NULL.
+DEFAULTS = """
+CREATE TABLE customers (customer_id bigint PRIMARY KEY DEFAULT 3, name text);
+CREATE TABLE notes (customer_id bigint, body text);
+"""
+
+
+@pytest.fixture(scope="module")
+def cluster_with_defaults():
+    with running(Sharded(f"{NAME}_defaults", port=PORT_WITH_DEFAULTS).create(DEFAULTS)) as cluster:
+        yield cluster
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize(
+    "sql,params",
+    [
+        # 3, the default, is on another shard than 2.
+        ("INSERT INTO customers (customer_id, name) VALUES (%s, 'two'), (DEFAULT, 'three')", (2,)),
+        ("INSERT INTO customers (customer_id, name) VALUES (DEFAULT, 'three')", None),
+        ("INSERT INTO notes (customer_id, body) VALUES (%s, 'two'), (NULL, 'none')", (2,)),
+        ("INSERT INTO notes (customer_id, body) VALUES (%s, 'two'), (%s, 'none')", (2, None)),
+    ],
+)
+def test_an_insert_of_a_row_whose_key_postgres_fills_in_is_refused(
+    cluster_with_defaults, protocol, sql, params
+):
+    error = refused(cluster_with_defaults, sql, params, protocol=protocol)
+    assert error.sqlstate == NOT_FOR_SEVERAL_SHARDS
+    cluster_with_defaults.check_data()
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "customer_id = %s OR customer_id = %s OR customer_id = {c}",
+        "customer_id = {c} OR customer_id = %s OR customer_id = %s",
+        "customer_id = %s OR customer_id = %s",
+        "customer_id = %s OR customer_id = %s::bigint OR customer_id = {c}::bigint",
+    ],
+)
+def test_a_write_for_keys_of_several_shards_runs_on_all_of_them(cluster, protocol, condition):
+    a, b, c = (a_key_on(cluster, shard) for shard in range(SHARDS))
+    cluster.check_write(
+        f"UPDATE customers SET score = score + 1 WHERE {condition.format(c=c)}"
+        " RETURNING customer_id, score",
+        (a, b),
+        protocol=protocol,
     )
 
 

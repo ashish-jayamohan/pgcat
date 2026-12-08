@@ -528,6 +528,48 @@ def test_keyed_select_with_non_colocated_sharded_table_matches_reference(cluster
     cluster.check(sql, params)
 
 
+def a_key_on(cluster, shard):
+    with cluster.shard(shard) as conn:
+        return conn.execute("SELECT min(customer_id) FROM customers").fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    "condition,params",
+    [
+        ("customer_id = %s OR customer_id = %s OR customer_id = {c}", ("a", "b")),
+        ("customer_id = {c} OR customer_id = %s OR customer_id = %s", ("a", "b")),
+        ("customer_id = %s OR customer_id = {c} OR customer_id = %s", ("a", "b")),
+        ("customer_id = %s OR customer_id = %s::bigint OR customer_id = {c}::bigint", ("a", "b")),
+        ("customer_id IN (%s, %s, {c})", ("a", "b")),
+        # Keys Postgres reads and pgcat can't: they may be on any shard.
+        ("customer_id = %s OR customer_id = {c}.0", ("a",)),
+        ("customer_id = %s OR customer_id = ' {c}'", ("a",)),
+        ("customer_id = %s OR customer_id = %s OR customer_id = {c}", ("a", " b")),
+        ("customer_id = %s OR customer_id = %s OR customer_id = {c}", ("a", None)),
+    ],
+)
+def test_a_select_for_keys_of_several_shards_reads_all_of_them(cluster, condition, params):
+    keys = {"a": a_key_on(cluster, 0), "b": a_key_on(cluster, 1), " b": f" {a_key_on(cluster, 1)}"}
+    keys[None] = None
+    cluster.check(
+        f"SELECT customer_id, name FROM customers WHERE {condition.format(c=a_key_on(cluster, 2))}",
+        tuple(keys[param] for param in params),
+    )
+
+
+@pytest.mark.parametrize("protocol", ["extended", "prepared"])
+def test_a_statement_bound_again_with_keys_of_other_shards_reads_all_of_them(cluster, protocol):
+    a, b, c = (a_key_on(cluster, shard) for shard in range(SHARDS))
+    sql = (
+        "SELECT customer_id FROM customers"
+        f" WHERE customer_id = %s OR customer_id = %s OR customer_id = {c} ORDER BY 1"
+    )
+    with cluster.ref() as ref, cluster.connect(protocol) as conn:
+        for params in [(c, c), (a, c), (a, b), (b, b), (a, None), (a, b)]:
+            expected = ref.execute(sql, params).fetchall()
+            assert conn.execute(sql, params).fetchall() == expected, params
+
+
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 def test_keyed_select_unaliased_scalar_subquery_rows_match_reference(cluster, protocol):
     sql = "SELECT (SELECT count(*) FROM customers) FROM customers WHERE customer_id = 5"

@@ -8,8 +8,9 @@
 
 use std::collections::HashSet;
 
-use crate::query_router::node;
+use crate::query_router::{casts_to, node};
 use crate::schema::Schema;
+use crate::sharding::KeyType;
 use crate::sql::{ast, Statement};
 
 /// Sharded tables, by the name the statement calls each. The rows of a
@@ -19,6 +20,38 @@ type Groups<'a> = Vec<Vec<&'a str>>;
 /// The names of two tables whose sharding keys a condition says are equal:
 /// `a` and `b` of `a.key = b.key`.
 type Equal<'a> = Vec<(&'a str, &'a str)>;
+
+/// The sharding key's column, in lowercase, and the type of its values.
+struct KeyColumn<'a> {
+    column: &'a str,
+    of: KeyType,
+}
+
+impl<'a> KeyColumn<'a> {
+    /// The key's type is the one its columns have in `schema`: the pool's
+    /// key type, as pgcat refuses a sharded table with another.
+    fn of(schema: &Schema, column: &'a str) -> Self {
+        let of = schema.types.iter().find_map(|(name, of)| {
+            let (table, name) = name.rsplit_once('.')?;
+            let sharded = schema.sharded.get(table) == Some(&true);
+            (sharded && name.to_lowercase() == column)
+                .then(|| KeyType::of(&of.to_string()))
+                .flatten()
+        });
+        KeyColumn {
+            column,
+            of: of.unwrap_or_default(),
+        }
+    }
+}
+
+impl std::ops::Deref for KeyColumn<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.column
+    }
+}
 
 /// A literal or `$param` value compared to the sharding key in a `WHERE`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +73,7 @@ pub fn colocated(
     key: &str,
 ) -> Option<usize> {
     let empty = HashSet::new();
+    let key = &KeyColumn::of(schema, key);
     colocated_with(target, from, condition, &[], &empty, schema, key, false).map(|(n, _)| n)
 }
 
@@ -56,6 +90,7 @@ pub fn colocated_keyed(
     schema: &Schema,
     key: &str,
 ) -> Option<(usize, Option<KeyValue>)> {
+    let key = &KeyColumn::of(schema, key);
     colocated_with(target, from, condition, extra, ctes, schema, key, true)
 }
 
@@ -67,6 +102,7 @@ pub fn colocated_insert(
     schema: &Schema,
     key: &str,
 ) -> Option<usize> {
+    let key = &KeyColumn::of(schema, key);
     let target = insert.relation.as_ref()?;
     let groups = table(target, ctes, schema)?;
     let [tables] = groups.as_slice() else {
@@ -145,16 +181,16 @@ pub fn colocated_insert(
 
 /// The single literal or `$param` value for `key` if every row in `rows`
 /// inserts that exact same value for the column named `key`.
-fn insert_key(cols: &[ast::Node], rows: &[ast::Node], key: &str) -> Option<KeyValue> {
+fn insert_key(cols: &[ast::Node], rows: &[ast::Node], key: &KeyColumn) -> Option<KeyValue> {
     let col = cols.iter().position(
-        |c| matches!(&c.node, Some(Statement::ResTarget(t)) if t.name.to_lowercase() == key),
+        |c| matches!(&c.node, Some(Statement::ResTarget(t)) if t.name.to_lowercase() == **key),
     )?;
     let mut found: Option<KeyValue> = None;
     for row in rows {
         let Some(Statement::List(items)) = &row.node else {
             return None;
         };
-        let value = key_value(items.items.get(col).and_then(|n| n.node.as_ref()))?;
+        let value = key_value(items.items.get(col).and_then(|n| n.node.as_ref()), key.of)?;
         if found.as_ref().is_some_and(|prev| prev != &value) {
             return None;
         }
@@ -171,7 +207,7 @@ fn colocated_with(
     extra: &[&[ast::Node]],
     ctes: &HashSet<String>,
     schema: &Schema,
-    key: &str,
+    key: &KeyColumn,
     allow_keyed_sublinks: bool,
 ) -> Option<(usize, Option<KeyValue>)> {
     let mut groups = Groups::new();
@@ -246,7 +282,7 @@ fn joined<'a>(
     item: &'a ast::Node,
     ctes: &HashSet<String>,
     schema: &Schema,
-    key: &str,
+    key: &KeyColumn,
 ) -> Option<Groups<'a>> {
     use ast::JoinType::{JoinFull, JoinInner, JoinLeft, JoinRight};
 
@@ -326,7 +362,7 @@ fn merged<'a>(mut groups: Groups<'a>, equal: &Equal) -> Groups<'a> {
 }
 
 /// The tables of each `a.key = b.key` in a condition, through its ANDs.
-fn equalities<'a>(condition: Option<&'a Statement>, key: &str, equal: &mut Equal<'a>) {
+fn equalities<'a>(condition: Option<&'a Statement>, key: &KeyColumn, equal: &mut Equal<'a>) {
     equalities_with(condition, key, false, equal);
 }
 
@@ -334,7 +370,7 @@ fn equalities<'a>(condition: Option<&'a Statement>, key: &str, equal: &mut Equal
 /// (safe when the outer key is proven non-NULL by a `key = <val>` filter).
 fn equalities_with<'a>(
     condition: Option<&'a Statement>,
-    key: &str,
+    key: &KeyColumn,
     not_distinct: bool,
     equal: &mut Equal<'a>,
 ) {
@@ -361,32 +397,15 @@ fn equalities_with<'a>(
     }
 }
 
-/// Unwraps injective type casts (like `::int`, `::bigint`, `::text`, `::uuid`)
-/// around a key column reference.
-fn unwrap_key_cast(value: Option<&Statement>) -> Option<&Statement> {
+/// Unwraps type casts around a key column reference that keep its values
+/// apart: to a type of the key's, or to `text` or `varchar`, without a
+/// length. `varchar(1)`, `bpchar` (which ignores trailing spaces) or, for a
+/// text key, `int8` would make keys of several shards equal.
+fn unwrap_key_cast(value: Option<&Statement>, of: KeyType) -> Option<&Statement> {
     let mut current = value?;
     while let Statement::TypeCast(cast) = current {
-        let Some(ty) = &cast.type_name else {
-            return None;
-        };
-        if !ty.array_bounds.is_empty() {
-            return None;
-        }
-        let name = match ty.names.as_slice() {
-            [ast::Node {
-                node: Some(Statement::String(schema)),
-            }, ast::Node {
-                node: Some(Statement::String(name)),
-            }] if schema.sval == "pg_catalog" => name.sval.as_str(),
-            [ast::Node {
-                node: Some(Statement::String(name)),
-            }] => name.sval.as_str(),
-            _ => return None,
-        };
-        if !matches!(
-            name,
-            "int2" | "int4" | "int8" | "numeric" | "text" | "varchar" | "bpchar" | "uuid"
-        ) {
+        let to = cast.type_name.as_ref()?;
+        if !casts_to(to, of) && !casts_to(to, KeyType::Text) {
             return None;
         }
         current = node(&cast.arg)?;
@@ -395,8 +414,8 @@ fn unwrap_key_cast(value: Option<&Statement>) -> Option<&Statement> {
 }
 
 /// The table of `table.key` (possibly with an injective cast), if `value` is that.
-fn table_of<'a>(value: Option<&'a Statement>, key: &str) -> Option<&'a str> {
-    let Statement::ColumnRef(column) = unwrap_key_cast(value)? else {
+fn table_of<'a>(value: Option<&'a Statement>, key: &KeyColumn) -> Option<&'a str> {
+    let Statement::ColumnRef(column) = unwrap_key_cast(value, key.of)? else {
         return None;
     };
     match column.fields.as_slice() {
@@ -426,7 +445,7 @@ fn sublinks(
     outer_key: Option<&KeyValue>,
     ctes: &HashSet<String>,
     schema: &Schema,
-    key: &str,
+    key: &KeyColumn,
 ) -> usize {
     let walk = |child: Option<&Statement>, neg: bool| {
         sublinks(
@@ -495,7 +514,7 @@ fn sublink(
     outer_key: Option<&KeyValue>,
     ctes: &HashSet<String>,
     schema: &Schema,
-    key: &str,
+    key: &KeyColumn,
 ) -> Option<usize> {
     use ast::SubLinkType::{AnySublink, ExistsSublink, ExprSublink};
 
@@ -627,7 +646,7 @@ fn key_filter(
     condition: Option<&Statement>,
     tables: &[&str],
     all_sharded: bool,
-    key: &str,
+    key: &KeyColumn,
 ) -> Option<KeyValue> {
     match condition {
         Some(Statement::BoolExpr(all)) if all.boolop() == ast::BoolExprType::AndExpr => all
@@ -641,9 +660,9 @@ fn key_filter(
             let left = node(&eq.lexpr);
             let right = node(&eq.rexpr);
             if is_key_of(left, tables, all_sharded, key) {
-                key_value(right)
+                key_value(right, key.of)
             } else if is_key_of(right, tables, all_sharded, key) {
-                key_value(left)
+                key_value(left, key.of)
             } else {
                 None
             }
@@ -657,7 +676,7 @@ fn has_matching_key(
     condition: Option<&Statement>,
     tables: &[&str],
     all_sharded: bool,
-    key: &str,
+    key: &KeyColumn,
     expected: &KeyValue,
 ) -> bool {
     match condition {
@@ -672,16 +691,18 @@ fn has_matching_key(
             let left = node(&eq.lexpr);
             let right = node(&eq.rexpr);
             (is_key_of(left, tables, all_sharded, key)
-                && key_value(right).as_ref() == Some(expected))
+                && key_value(right, key.of).as_ref() == Some(expected))
                 || (is_key_of(right, tables, all_sharded, key)
-                    && key_value(left).as_ref() == Some(expected))
+                    && key_value(left, key.of).as_ref() == Some(expected))
         }
         _ => false,
     }
 }
 
-/// The literal or `$param` value of `value`, unwrapping type casts.
-fn key_value(value: Option<&Statement>) -> Option<KeyValue> {
+/// The literal or `$param` value of `value`, through a cast that keeps a
+/// value of the key's type as it is (as the router reads keys): of
+/// `'ab'::varchar(1)` Postgres compares `'a'`.
+fn key_value(value: Option<&Statement>, of: KeyType) -> Option<KeyValue> {
     use ast::a_const::Val;
 
     match value {
@@ -692,15 +713,35 @@ fn key_value(value: Option<&Statement>) -> Option<KeyValue> {
             _ => None,
         },
         Some(Statement::ParamRef(p)) if p.number > 0 => Some(KeyValue::Param(p.number)),
-        Some(Statement::TypeCast(cast)) => key_value(node(&cast.arg)),
+        // Not of a number with a fraction, which an integer cast rounds.
+        Some(Statement::TypeCast(cast)) if casts_to(cast.type_name.as_ref()?, of) => {
+            match node(&cast.arg) {
+                value @ Some(Statement::ParamRef(_)) => key_value(value, of),
+                // A whole number too big for 32 bits, as Postgres writes it.
+                Some(Statement::AConst(ast::AConst {
+                    val: Some(Val::Fval(number)),
+                    ..
+                })) => {
+                    let number: i64 = number.fval.parse().ok()?;
+                    Some(KeyValue::Literal(number.to_string()))
+                }
+                value @ Some(Statement::AConst(_)) => key_value(value, of),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
 
 /// Whether `value` is the sharding key of one of `tables` (either `table.key`
 /// or, when every table in scope is a plain sharded table, a bare `key`).
-fn is_key_of(value: Option<&Statement>, tables: &[&str], all_sharded: bool, key: &str) -> bool {
-    let Some(Statement::ColumnRef(column)) = unwrap_key_cast(value) else {
+fn is_key_of(
+    value: Option<&Statement>,
+    tables: &[&str],
+    all_sharded: bool,
+    key: &KeyColumn,
+) -> bool {
+    let Some(Statement::ColumnRef(column)) = unwrap_key_cast(value, key.of) else {
         return false;
     };
     match column.fields.as_slice() {
@@ -1011,6 +1052,102 @@ mod tests {
             ),
         ] {
             assert_eq!(colocated_in(sql), tables, "{sql}");
+        }
+    }
+
+    /// How many sharded tables a SELECT filtered on its key reads, co-located,
+    /// with `a` and `b` sharded on `key`, a column of type `of`.
+    fn colocated_keyed_in(sql: &str, of: i32) -> Option<usize> {
+        let schema = Schema {
+            sharded: [("public.a".into(), true), ("public.b".into(), true)].into(),
+            types: [("public.a.key".into(), of), ("public.b.key".into(), of)].into(),
+            ..Default::default()
+        };
+        let Statement::SelectStmt(select) = &sql::parse(sql).unwrap()[0] else {
+            panic!("{sql}");
+        };
+        let (from, condition) = (&select.from_clause, node(&select.where_clause));
+        let extra = [select.target_list.as_slice()];
+        colocated_keyed(
+            None,
+            from,
+            condition,
+            &extra,
+            &HashSet::new(),
+            &schema,
+            "key",
+        )
+        .map(|(tables, _)| tables)
+    }
+
+    #[test]
+    fn a_subquery_on_a_key_a_cast_changes_is_not_colocated() {
+        const BIGINT: i32 = 20;
+        const TEXT: i32 = 25;
+        let of_b = |condition: &str, outer: &str| {
+            format!(
+                "SELECT (SELECT count(*) FROM b WHERE {condition}) FROM a WHERE a.key = {outer}"
+            )
+        };
+        for (of, condition, outer, tables) in [
+            (BIGINT, "b.key = 1", "1", 2),
+            (BIGINT, "b.key = 1::bigint", "1", 2),
+            (BIGINT, "b.key::int = 1", "1", 2),
+            (BIGINT, "b.key::text = '1'", "'1'", 2),
+            (BIGINT, "b.key::text = a.key::text", "1", 2),
+            (BIGINT, "b.key::varchar(1) = '1'", "'1'", 1),
+            (BIGINT, "b.key::varchar(1) = a.key::text", "1", 1),
+            (BIGINT, "b.key::numeric = 1", "1", 1),
+            (BIGINT, "b.key = 1.7::bigint", "1.7", 1),
+            (BIGINT, "b.key = '1'::text::bigint", "'1'", 1),
+            (TEXT, "b.key = 'ab'::text", "'ab'", 2),
+            (TEXT, "b.key::varchar = 'ab'", "'ab'", 2),
+            (TEXT, "b.key = 'ab'::varchar(1)", "'ab'", 1),
+            (TEXT, "b.key = 'ab '::bpchar", "'ab '", 1),
+            (TEXT, "b.key::bpchar = 'ab'", "'ab'", 1),
+            (TEXT, "b.key::int8 = 1", "'1'", 1),
+            (TEXT, "b.key::int8 = a.key::int8", "'1'", 1),
+        ] {
+            let sql = of_b(condition, outer);
+            assert_eq!(colocated_keyed_in(&sql, of), Some(tables), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_subquery_on_a_key_a_whole_number_cast_to_it_is_colocated() {
+        let of_b = |value: &str| {
+            format!(
+                "SELECT (SELECT count(*) FROM b WHERE b.key = {value}) \
+                 FROM a WHERE a.key = 5000000000"
+            )
+        };
+        for (value, tables) in [
+            ("5000000000::bigint", 2),
+            ("5000000000::int8", 2),
+            ("5000000000.5::bigint", 1),
+            ("5e9::bigint", 1),
+            ("99999999999999999999::bigint", 1),
+            ("05000000000::bigint", 2),
+        ] {
+            let sql = of_b(value);
+            assert_eq!(colocated_keyed_in(&sql, 20), Some(tables), "{sql}");
+        }
+        // Postgres compares a text key with the number as it writes it.
+        let of_text = |value: &str, outer: &str| {
+            format!(
+                "SELECT (SELECT count(*) FROM b WHERE b.key = {value}) \
+                 FROM a WHERE a.key = {outer}"
+            )
+        };
+        for (value, outer, tables) in [
+            ("5000000000::text", "'5000000000'", 2),
+            ("05000000000::text", "'05000000000'", 1),
+            ("05000000000::text", "'5000000000'", 2),
+            ("(-05000000000)::text", "'-05000000000'", 1),
+            ("(-05000000000)::text", "'-5000000000'", 2),
+        ] {
+            let sql = of_text(value, outer);
+            assert_eq!(colocated_keyed_in(&sql, 25), Some(tables), "{sql}");
         }
     }
 }
