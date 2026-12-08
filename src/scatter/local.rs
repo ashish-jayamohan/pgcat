@@ -59,7 +59,7 @@ use parking_lot::Mutex;
 use super::avg::{read_as_numbers, Avg, Round};
 use super::checked;
 use super::zone::{arrow_zone, local_times, whole_minutes};
-use crate::codec::{convert, NUMERIC_OID, UUID_OID};
+use crate::codec::{convert, DATE_OID, NUMERIC_OID, TIMESTAMPTZ_OID, TIMESTAMP_OID, UUID_OID};
 use crate::messages::{
     column_formats, with_sqlstate, BindParams, DataRow, FieldDescription, RowDescription,
 };
@@ -82,9 +82,6 @@ use rewrite::{
 use spill::{spill_buffered, SpillableJoin};
 use values::{column_type, digits, written};
 
-const DATE_OID: i32 = 1082;
-const TIMESTAMP_OID: i32 = 1114;
-const TIMESTAMPTZ_OID: i32 = 1184;
 const TIME_OID: i32 = 1083;
 
 /// The offset between the Postgres epoch (2000-01-01), which binary dates
