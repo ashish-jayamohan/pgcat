@@ -2703,7 +2703,6 @@ where
                                 )
                                 .await?;
                             failed |= server.last_reply().0;
-                            // Must follow rewrite_response, which strips HiddenDescribe replies.
                             self.observe_deallocate_in_reply(
                                 &response,
                                 server.last_reply_deallocated_all(),
@@ -3583,9 +3582,10 @@ where
             let ahead = mem::take(&mut self.response_message_queue_buffer);
             sends.push((server, message, ahead, mem::take(&mut self.held_replies)));
         }
-        // The shards' replies are read without observe_deallocate_in_reply,
-        // and a scatter can't run DEALLOCATE ALL: what the batches left for
-        // it must not be counted against the client's next reply.
+        // The shards' replies are read without observe_deallocate_in_reply, so
+        // a DEALLOCATE ALL sent along with a scattered statement doesn't clear
+        // the client's statements. What these batches recorded must not be
+        // counted against the client's next reply either.
         self.batch_parses.clear();
         self.batch_answered = 0;
         self.batch_deallocated_at = None;
