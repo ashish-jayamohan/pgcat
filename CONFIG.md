@@ -1270,12 +1270,12 @@ key still goes to that key's shard, and so does every statement of a client that
   an inner or `LEFT JOIN` after a `RIGHT` or `FULL JOIN ... USING` in the same `FROM` item that
   is `NATURAL` or joins `USING` a column the earlier join merged (join with `ON` instead); and a
   uuid not written in lower case with hyphens compared with an expression of a uuid column other
-  than the column itself or the column cast to text, such as `COALESCE(u, v)`. A text literal
-  compared with a uuid column that isn't a uuid fails with error `22P02`, as in Postgres. Inside
-  a subquery, a
-  reference to the merged column of a `RIGHT` or `FULL JOIN ... USING` has to be qualified with a
-  table name (for a `FULL JOIN`, write `COALESCE(a.x, b.x)`): an unqualified one (that isn't a
-  column of the subquery's own tables) is an error.
+  than the column itself or the column cast to text, such as `COALESCE(u, v)`. A text literal or
+  parameter compared with a uuid column that isn't a uuid fails with error `22P02`, as in
+  Postgres. Inside a subquery, a reference to the merged column of a `RIGHT` or
+  `FULL JOIN ... USING` has to be qualified with a table name (for a `FULL JOIN`, write
+  `COALESCE(a.x, b.x)`): an unqualified one (that isn't a column of the subquery's own tables) is
+  an error.
   With more statements running than [`scatter_query_concurrency`](#scatter_query_concurrency)
   allows, one fails with `53000`.
 - An `INSERT ... VALUES` with a column list and a sharding key in every row is split: each shard
@@ -1444,8 +1444,9 @@ SQL isn't Postgres's in everything:
   positive scale; `round` or `trunc` of a `numeric` to a number of decimals that isn't a
   constant; `CASE`, `COALESCE`, `least` or `greatest` mixing `numeric` scales, or a `numeric`
   with another type; `stddev` or `variance` (in any form, also as a window function) of an
-  integer or a `numeric`; unconstrained `::numeric` casts; and `power`, `pow`, `sqrt`, `exp`,
-  `ln`, `log`, `log10` or `log2` of a `numeric`.
+  integer or a `numeric`; unconstrained `numeric` casts and typed literals (`x::numeric`,
+  `NUMERIC '1.5'`); and `power`, `pow`, `sqrt`, `exp`, `ln`, `log`, `log10` or `log2` of a
+  `numeric`.
 - A function that DataFusion doesn't have fails the statement.
 
 ### scatter_memory_limit
