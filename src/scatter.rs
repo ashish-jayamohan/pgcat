@@ -16,7 +16,7 @@
 //!   then asks shards for the rows of the tables it reads and runs it
 //!   itself ([`Local`], only with the `datafusion` feature).
 //!
-//! `Client::scatter` (`src/client.rs`) sends the parts and passes every
+//! `Client::scatter` (under `src/client/`) sends the parts and passes every
 //! reply to a [`Gather`], whose module doc describes how the replies are
 //! read and merged. `plan` refuses, with the message the client gets, a
 //! statement whose answer pgcat can't build from the shards' replies.
@@ -268,10 +268,10 @@ pub fn plan(
         },
         _ if tables.sharded == 0 => Ok(None),
         Statement::SelectStmt(select) if !writes(select) => {
-            // Unless every sharded table the SELECT names is co-located with
-            // its FROM (`joins::colocated` counts as many as `Tables` does),
-            // one is in a subquery that would see one shard's rows only.
-            // DataFusion then runs it.
+            // If the FROM isn't co-located, or a sharded table is named
+            // outside it (in a subquery, which would see one shard's rows
+            // only; `joins::colocated` counts as many as `Tables` does),
+            // DataFusion runs it.
             let sorted =
                 || sorted::plan(select, schema).map(|sorted| Plan::Sorted(Arc::new(sorted)));
             let merged = match colocated(&None, &select.from_clause, &select.where_clause) {
@@ -354,8 +354,9 @@ pub fn is_refused(statement: &Statement, schema: &Schema) -> bool {
 
 /// Why a statement is refused wherever it would run: it could touch
 /// `pgcat_decisions`, the table of pgcat's two-phase commit decisions. It
-/// reads or writes that table, or names it in another way that
-/// `listed_tables` finds (as an object it drops, renames or comments on);
+/// names that table anywhere a table is named, or in another way that
+/// `listed_tables` finds (as an object it drops, renames or comments on, or
+/// as part of another object's name);
 /// or it, or a statement it holds (`with_held`), reaches every table of a
 /// role or of the schema `public` (`reaches_every_table`).
 pub fn refused_anywhere(statement: &Statement, schema: &Schema) -> Option<&'static str> {
@@ -1206,8 +1207,10 @@ fn distinct_on_is_key(
 /// Whether Postgres may name the output column of `target` `name`: by its
 /// alias, or else by the name it gives an expression's column (a column's
 /// name, a function's). A star that `expr_is_key_or_sharded_star` accepts
-/// (`*`, or the star of a sharded table in `tables`) is taken not to; any
-/// other star may name a column anything.
+/// (`*`, or the star of a sharded table in `tables`) is taken not to: its
+/// columns are the FROM's own, so a bare name matching one is the same
+/// column (or ambiguous, which Postgres refuses). Any other star may name a
+/// column anything.
 fn may_be_named(
     target: &ast::Node,
     name: &str,

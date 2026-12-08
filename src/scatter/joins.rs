@@ -300,9 +300,9 @@ fn joined<'a>(
             let mut equal = Equal::new();
             equalities(node(&join.quals), key, &mut equal);
             // USING (key) is `left.key = right.key`. Postgres refuses it if
-            // two tables of a side have the column, unless they were joined
-            // on it, so each sharded table of a side is paired with each of
-            // the other.
+            // two tables of a side have the column, unless a USING merged
+            // them into one column, so each sharded table of a side is
+            // paired with each of the other.
             if join.using_clause.iter().any(|column| is_key(column, key)) {
                 let pairs = left.iter().flatten().flat_map(|left| {
                     let right = right.iter().flatten();
@@ -316,8 +316,9 @@ fn joined<'a>(
                 JoinInner => Some(merged(left.into_iter().chain(right).collect(), &equal)),
                 JoinLeft => outer(left, right, &equal),
                 JoinRight => outer(right, left, &equal),
-                // Both sides are kept, and both filled with NULLs: only one
-                // sharded table on each side, or none, is co-located.
+                // Both sides are kept, and both filled with NULLs: it is
+                // co-located only with one group on each side, joined on the
+                // key (`outer`), or no sharded table on either.
                 JoinFull => match (left.len(), right.len()) {
                     (0, 0) => Some(vec![]),
                     (1, 1) => outer(left, right, &equal),

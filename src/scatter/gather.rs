@@ -1,6 +1,6 @@
 //! The one reply the client gets to a statement that several shards ran.
 //!
-//! `Client::scatter` (`src/client.rs`) sends each shard its part, as a
+//! `Client::scatter` (under `src/client/`) sends each shard its part, as a
 //! simple query or as the client's batch ending in Sync. Shards that read,
 //! and the shards of a COPY, are all sent their parts before any reply is
 //! read; shards that write take turns, each reply read before the next
@@ -22,9 +22,9 @@
 //!
 //! The first ErrorResponse, a shard's or one pgcat makes when the replies
 //! don't combine, is sent, and nothing after it of any shard's reply, nor
-//! an `end`. The caller then rolls back the shards that write, and closes a
-//! reading shard's server rather than read the rest of its reply, unless
-//! the shards are in the client's transaction.
+//! an `end`. Unless the shards are in the client's transaction, the caller
+//! then rolls back the shards that write, and closes a reading shard's
+//! server whose reply isn't read to its end.
 //!
 //! A `Gather` holds no shard's rows but those of a sorted plan, in its
 //! [`Merge`], where `scatter_memory_limit` bounds the groups held to be
@@ -69,8 +69,9 @@ pub struct Gather {
     /// For `Combine`, the columns of its one row. Empty for other plans.
     columns: Vec<Column>,
     /// Whether the reply being read is the first shard's (for a sorted
-    /// plan, shard 0's). Messages that `reply` doesn't treat otherwise are
-    /// sent of the first shard's reply only, as every shard sends the same.
+    /// plan, shard 0's). Messages that `reply` doesn't treat otherwise
+    /// (ParseComplete, BindComplete, notices, COPY output) are sent of the
+    /// first shard's reply only; the other shards' are dropped.
     first: bool,
     /// Whether the client asked for the description of the rows. For
     /// `Combine` and sorted plans, `Client::scatter_batch` adds a Describe
@@ -339,9 +340,8 @@ impl Gather {
                     self.rows += u64::from(sent);
                     sent
                 }
-                // `end` says how many rows there are, or that there may be
-                // more, once for every shard: here a writing shard's rows
-                // are added up.
+                // `end` makes one CommandComplete or PortalSuspended for
+                // all the shards: here a writing shard's rows are added up.
                 b'C' | b's' => {
                     if let Some(Written::Rows(_, rows)) = &mut self.written {
                         *rows += rows_of(&message);
@@ -359,7 +359,8 @@ impl Gather {
                 b'T' => self.first && self.described,
                 // Only pgcat describes a statement (`Gather::local`): the
                 // client's batch can't (`Client::scatter_batch`). Neither
-                // the ParameterDescription nor what follows it is sent.
+                // the ParameterDescription nor what follows it is sent,
+                // but for an error.
                 b't' => {
                     self.first = false;
                     false
@@ -659,10 +660,10 @@ fn decimal_text(units: i128, decimals: usize) -> String {
 }
 
 /// A sum divided by how many values it is of, in text, as Postgres's avg
-/// makes it: a float8 for a float8 sum or a NaN or infinite one, or else a
-/// numeric of as many decimals as Postgres gives a quotient (its
-/// `select_div_scale`), rounded half away from zero. `None` if it isn't in
-/// range.
+/// writes it: computed as a float8 for a float8 sum or a NaN or infinite
+/// one, or else a numeric of as many decimals as Postgres gives a quotient
+/// (its `select_div_scale`), rounded half away from zero. `None` if it
+/// isn't in range.
 pub(super) fn quotient(type_oid: i32, sum: &str, count: &str) -> Option<String> {
     if type_oid == FLOAT8_OID || special(sum) {
         let (sum, count): (f64, f64) = (sum.parse().ok()?, count.parse().ok()?);

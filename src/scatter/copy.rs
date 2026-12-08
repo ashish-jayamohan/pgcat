@@ -4,7 +4,7 @@
 //! The client's CopyData messages may end anywhere in a row. [`Rows`]
 //! reads the data byte by byte, keeping track of quotes and escapes, and
 //! adds each whole row to the data of its key's shard, and the header row
-//! to every shard's. `Client::copy_in` (`src/client.rs`) sends each shard
+//! to every shard's. `Client::copy_in` (under `src/client/`) sends each shard
 //! its data. A row whose key pgcat can't read, a carriage return without a
 //! newline after it, or a row longer than `scatter_memory_limit` fails the
 //! COPY.
@@ -58,8 +58,8 @@ struct At {
 
 impl At {
     /// Reads a byte, and says whether it is bare: neither escaped nor in
-    /// quotes, nor a quote. A bare newline ends the row, and a bare
-    /// delimiter a value.
+    /// quotes, nor a quote or the escape itself. A bare newline ends the
+    /// row, and a bare delimiter a value.
     fn bare(&mut self, byte: u8, quote: Option<u8>, escape: u8) -> bool {
         if mem::take(&mut self.escaped) {
             return false;
