@@ -79,12 +79,10 @@ def postgres():
     )
 
 
-def replica_pool():
-    """A pool whose reads go to a replica: the same Postgres, reached by its
-    UNIX socket, where inet_server_addr() is NULL."""
-    with postgres() as conn:
-        socket = conn.execute("SHOW unix_socket_directories").fetchone()[0]
-    return f"""
+# A pool whose reads go to a replica: the same Postgres a second time. Each
+# server has its own connection (pool_size = 1), so the backend pid says which
+# of the two ran a statement.
+REPLICA_POOL = """
 [pools.call_replica]
 pool_mode = "transaction"
 query_parser_enabled = false
@@ -97,14 +95,14 @@ pool_size = 1
 statement_timeout = 0
 
 [pools.call_replica.shards.0]
-servers = [["127.0.0.1", 5432, "primary"], ["{socket.split(",")[0].strip()}", 5432, "replica"]]
+servers = [["127.0.0.1", 5432, "primary"], ["127.0.0.1", 5432, "replica"]]
 database = "shard0"
 """
 
 
 @pytest.fixture(scope="module")
 def pgcat():
-    config = CONFIG + replica_pool()
+    config = CONFIG + REPLICA_POOL
     process = utils.PgcatProcess(config, PORT).start()
     process.config = config
     yield process
@@ -208,20 +206,34 @@ def test_a_function_call_goes_to_the_default_shard(pgcat):
 
 def test_a_function_call_runs_on_the_primary(pgcat):
     sock, message = raw("call_replica")
+
+    def query_pid():
+        sock.sendall(query("SELECT pg_backend_pid()"))
+        rows = [body for code, body in reply(message) if code == b"D"]
+        assert len(rows) == 1
+        return rows[0][6:]
+
+    def call_pid():
+        sock.sendall(function_call(oid("pg_backend_pid")))
+        seen = reply(message)
+        assert [code for code, _ in seen] == [b"V", b"Z"]
+        return seen[0][1][4:]
+
     # A query is read on the replica.
-    sock.sendall(query("SELECT inet_server_addr() IS NULL"))
-    assert [body for code, body in reply(message) if code == b"D"] == [
-        struct.pack("!hi", 1, 1) + b"t"
-    ]
+    replica = query_pid()
+    assert query_pid() == replica
     # A function call may write.
-    sock.sendall(function_call(oid("inet_server_addr")))
-    assert reply(message) == text_result(b"127.0.0.1")
+    primary = call_pid()
+    assert primary != replica
+    assert call_pid() == primary
+    sock.sendall(query("SET SERVER ROLE TO 'primary'"))
+    reply(message)
+    assert query_pid() == primary
 
     # Unless the client chose the replica.
     sock.sendall(query("SET SERVER ROLE TO 'replica'"))
     reply(message)
-    sock.sendall(function_call(oid("inet_server_addr")))
-    assert reply(message) == [(b"V", struct.pack("!i", -1)), (b"Z", b"I")]
+    assert call_pid() == replica
     sock.close()
 
 
