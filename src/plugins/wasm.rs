@@ -67,7 +67,7 @@ fn build_plan(
         wanted: plan.hooks,
     };
     let appended = plan.appended_param_types.iter().map(|oid| *oid as i32);
-    let mut planned = StatementPlan::new(Arc::new(hooks), Box::new(plan.state))
+    let mut planned = StatementPlan::new(Arc::new(hooks), Box::new(Bytes::from(plan.state)))
         .with_client_params(client_params)
         .with_appended_params(appended.collect());
     planned.wants_response = plan.hooks.contains(wit::Hooks::ROWS);
@@ -154,8 +154,8 @@ struct Hooks {
 }
 
 impl Hooks {
-    fn state(plan: &StatementPlan) -> &[u8] {
-        plan.state::<Vec<u8>>().map_or(&[], Vec::as_slice)
+    fn state(plan: &StatementPlan) -> Bytes {
+        plan.state::<Bytes>().cloned().unwrap_or_default()
     }
 
     fn params(params: &BindParams) -> Vec<wit::Param> {
@@ -179,7 +179,7 @@ impl StatementHooks for Hooks {
             return Ok(());
         }
         let session = session(ctx.pool_settings, ctx.identity());
-        let state = Self::state(plan).to_vec();
+        let state = Self::state(plan);
         let params = Self::params(params);
         self.module
             .call_async(move |plugin, store| {
@@ -201,7 +201,7 @@ impl StatementHooks for Hooks {
             return Ok(());
         }
         let session = session(ctx.pool_settings, ctx.identity());
-        let state = Self::state(plan).to_vec();
+        let state = Self::state(plan);
         let sent = Self::params(params);
         let sent_len = sent.len();
         let Some(returned) = self
@@ -240,7 +240,7 @@ impl StatementHooks for Hooks {
             return Ok(rows);
         }
         let session = session(ctx.pool_settings, ctx.identity());
-        let state = Self::state(plan).to_vec();
+        let state = Self::state(plan);
         let column = |field: &crate::messages::FieldDescription| wit::Column {
             name: field.name.clone(),
             type_oid: field.type_oid as u32,
