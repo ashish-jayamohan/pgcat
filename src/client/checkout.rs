@@ -52,7 +52,7 @@ where
         };
         if let Some(held) = transaction.held.iter().position(of_shard) {
             let (mut server, address) = transaction.held.swap_remove(held);
-            self.attach(&mut server, &address);
+            self.attach(&mut server);
             // The tenant parameter is set as at checkout, because statements
             // sent to several shards at once go to the servers directly.
             self.sync_tenant(&mut server, pool).await?;
@@ -241,7 +241,7 @@ where
         }
 
         let server = &mut *reference;
-        self.attach(server, &address);
+        self.attach(server);
 
         debug!(
             "Client {:?} talking to server {:?}",
@@ -323,8 +323,8 @@ where
         })
     }
 
-    /// The client's message runs on `server`, at `address`.
-    fn attach(&mut self, server: &mut Server, address: &Address) {
+    /// The client's message runs on `server`.
+    fn attach(&mut self, server: &mut Server) {
         // Server is assigned to the client in case the client wants to
         // cancel a query later.
         server.claim(self.process_id, self.secret_key);
@@ -333,7 +333,6 @@ where
         // Update statistics
         self.stats.active();
 
-        self.last_address_id = Some(address.id);
         self.last_server_stats = Some(server.stats());
     }
 

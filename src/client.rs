@@ -159,9 +159,6 @@ pub struct Client<S, T> {
     /// Clients want to talk to admin database.
     admin: bool,
 
-    /// Last address the client talked to.
-    last_address_id: Option<usize>,
-
     /// Last server process stats we talked to.
     last_server_stats: Option<Arc<ServerStats>>,
 
