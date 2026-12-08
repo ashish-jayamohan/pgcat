@@ -1464,6 +1464,19 @@ when the statement ends, fails, or the client disconnects. A statement that need
 fails with error `54000`. Set to `0` to disable spilling so statements that exceed
 `scatter_memory_limit` fail immediately with error `54000` instead of writing to disk.
 
+### scatter_query_concurrency
+```
+path: general.scatter_query_concurrency
+default: 16
+```
+
+The most statements that pgcat runs on the rows of every shard (with the `datafusion` feature) at
+once, in the whole process and across all pools. Each may use its pool's `scatter_memory_limit` of
+memory and `scatter_disk_limit` of disk, so these limits times this number bound what they take in
+all: 1 GiB of memory and 16 GiB of disk with the defaults. A statement that finds this many already
+running fails at once with error `53000`, before any shard is asked for its rows; the client may retry
+it. Read when pgcat starts.
+
 ### sharding_function
 ```
 path: pools.<pool_name>.sharding_function

@@ -360,6 +360,12 @@ pub struct General {
     #[serde(default = "General::default_plugin_hook_concurrency")]
     pub plugin_hook_concurrency: usize,
 
+    /// Most statements that pgcat's query engine (the `datafusion` feature)
+    /// runs at once in the whole process. Each may take its pool's
+    /// `scatter_memory_limit` and `scatter_disk_limit`. Read at start.
+    #[serde(default = "General::default_scatter_query_concurrency")]
+    pub scatter_query_concurrency: usize,
+
     #[serde(default)] // None
     pub autoreload: Option<u64>,
 
@@ -480,6 +486,10 @@ impl General {
         256
     }
 
+    pub fn default_scatter_query_concurrency() -> usize {
+        16
+    }
+
     pub fn default_worker_threads() -> usize {
         4
     }
@@ -529,6 +539,7 @@ impl Default for General {
             worker_threads: Self::default_worker_threads(),
             node_id: 0,
             plugin_hook_concurrency: Self::default_plugin_hook_concurrency(),
+            scatter_query_concurrency: Self::default_scatter_query_concurrency(),
             autoreload: None,
             trace_sample_ratio: 0.0,
             trace_otlp_endpoint: None,

@@ -59,7 +59,7 @@ use datafusion::sql::unparser::Unparser;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use super::avg::{read_as_numbers, Avg, Round};
@@ -146,6 +146,10 @@ pub struct Local {
     /// The columns of its answer, as a shard describes the statement:
     /// Postgres says what DataFusion's answer has to be read as.
     columns: Vec<FieldDescription>,
+    /// The slots of the statements running at once, and the one it holds
+    /// from the first time it asks the shards until it's dropped.
+    slots: Arc<Semaphore>,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 /// A prepared statement as a client binds it, and as a shard describes it.
@@ -283,6 +287,8 @@ impl Local {
             failure: None,
             bound: None,
             columns: vec![],
+            slots: engine_slots(),
+            slot: None,
         })
     }
 
@@ -323,6 +329,22 @@ impl Local {
     /// to those before. None once it has its answer, or can't have one:
     /// `rows` returns either.
     pub async fn ask(&mut self) -> Vec<(usize, String)> {
+        // A statement that can't have a slot fails before any shard is asked
+        // for its rows, rather than wait for one with the client's
+        // connection to the shards held.
+        if self.slot.is_none() && self.failure.is_none() {
+            match self.slots.clone().try_acquire_owned() {
+                Ok(slot) => self.slot = Some(slot),
+                Err(_) => {
+                    self.failure = Some(with_sqlstate(
+                        ENGINE_BUSY,
+                        "too many statements are running in pgcat at once \
+                         (general.scatter_query_concurrency)",
+                    ));
+                    return vec![];
+                }
+            }
+        }
         self.plan().await.unwrap_or_else(|error| {
             self.failure = Some(failure(error));
             vec![]
@@ -560,6 +582,20 @@ impl Local {
             return Ok(());
         };
 
+        // The arrays the text becomes take memory before the text's is given
+        // back: as much as the text, or a fixed width a row.
+        let converted =
+            values
+                .iter()
+                .zip(columns_schema.fields())
+                .map(
+                    |(text, column)| match column.data_type().primitive_width() {
+                        Some(width) => width * rows,
+                        None => text.values_slice().len() + mem::size_of_val(text.offsets_slice()),
+                    },
+                );
+        self.memory.try_grow(converted.sum())?;
+
         // A value that isn't of its column's type fails the statement.
         let strict = CastOptions {
             safe: false,
@@ -781,6 +817,24 @@ fn engine() -> &'static Runtime {
             .expect("the query engine's runtime can't start")
     })
 }
+
+/// The statements the engine runs at once in the whole process, as
+/// `general.scatter_query_concurrency` says when it's first asked. With each
+/// one's `scatter_memory_limit` and `scatter_disk_limit`, they bound the
+/// memory and disk the engine takes in all.
+fn engine_slots() -> Arc<Semaphore> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let slots = SLOTS.get_or_init(|| {
+        let slots = crate::config::get_config()
+            .general
+            .scatter_query_concurrency;
+        Arc::new(Semaphore::new(slots.clamp(1, Semaphore::MAX_PERMITS)))
+    });
+    slots.clone()
+}
+
+/// Too many statements were running in the engine for one more to start.
+const ENGINE_BUSY: &str = "53000";
 
 /// The name of the engine runtime's threads.
 const ENGINE_THREAD: &str = "pgcat-engine";
@@ -3390,6 +3444,53 @@ mod tests {
         // Written as a shard writes it, it's compared as text.
         let sql = format!("SELECT id FROM t WHERE lower(u::text) = '{uuid}'");
         assert_eq!(ids(&sql, &[]).await, Ok(vec!["1".into()]));
+    }
+
+    #[tokio::test]
+    async fn no_more_statements_run_at_once_than_there_are_slots() {
+        let sql = "SELECT id FROM t ORDER BY id";
+        let slots = Arc::new(Semaphore::new(1));
+        let with_slots = |slots: &Arc<Semaphore>| {
+            let mut local = described(local(sql, MEMORY), &[("id", INT8_OID, -1)]);
+            local.slots = slots.clone();
+            local
+        };
+        let mut first = with_slots(&slots);
+        assert_eq!(first.ask().await.len(), 1);
+
+        // While the first runs, a second fails before a shard is asked.
+        let mut second = with_slots(&slots);
+        assert_eq!(second.ask().await, []);
+        let why = answer(&mut second).await.unwrap_err();
+        assert!(why.starts_with(&with_sqlstate(ENGINE_BUSY, "")), "{why}");
+        assert!(why.contains("scatter_query_concurrency"), "{why}");
+
+        // Once the first is done, another runs.
+        drop(first);
+        let mut third = with_slots(&slots);
+        assert_eq!(third.ask().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_memory_of_a_reply_counts_what_its_text_becomes() {
+        // The rows of a table that isn't sharded, from one shard: 1000 rows
+        // of 20 bytes, whose ids take 8 bytes each once they're numbers.
+        async fn read(memory: usize) -> Result<usize, String> {
+            let sql = "SELECT id FROM n";
+            let mut local = described(local(sql, memory), &[("id", INT8_OID, -1)]);
+            local.ask().await;
+            reply(&mut local, [columns(&[("id", INT8_OID, -1)])])?;
+            assert_eq!(local.ask().await.len(), 1);
+            reply(&mut local, (0..1000).map(|_| row("123456789")))?;
+            local.ask().await;
+            Ok(answer(&mut local).await?.1.len())
+        }
+        let too_much = with_sqlstate(
+            LIMIT_EXCEEDED,
+            "the statement takes more memory in pgcat than scatter_memory_limit allows",
+        );
+        assert_eq!(read(25_000).await, Err(too_much));
+        assert_eq!(read(30_000).await, Ok(1000));
     }
 
     #[test]
