@@ -1491,8 +1491,11 @@ impl Server {
             None => return,
         };
 
-        self.stats.prepared_cache_remove();
-        cache.pop(name);
+        // Only a statement that was cached counts as evicted: a name the
+        // cache doesn't have would wrap the size below zero.
+        if cache.pop(name).is_some() {
+            self.stats.prepared_cache_remove();
+        }
     }
 
     fn clear_prepared_statement_cache(&mut self) {
@@ -1521,7 +1524,9 @@ impl Server {
             // If we evict something, we need to close it on the server
             // We do this by adding it to the messages we're sending to the server before the sync
             if let Some(evicted_name) = self.add_prepared_statement_to_cache(&parse.name) {
-                self.remove_prepared_statement_from_cache(&evicted_name);
+                // The cache already dropped it to make room: only the stats
+                // are left to update.
+                self.stats.prepared_cache_remove();
                 let close_bytes: BytesMut = Close::new(&evicted_name).try_into()?;
                 bytes.extend_from_slice(&close_bytes);
             };

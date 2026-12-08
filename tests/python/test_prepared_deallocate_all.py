@@ -17,6 +17,7 @@ from utils import frontend
 PORT = 6472
 PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
 DB = "deallocate_all_db"
+EVICT_DB = "deallocate_all_evict_db"
 
 CONFIG = f"""
 [general]
@@ -38,6 +39,20 @@ statement_timeout = 0
 [pools.{DB}.shards.0]
 servers = [["127.0.0.1", {PG_PORT}, "primary"]]
 database = "shard0"
+
+[pools.{EVICT_DB}]
+pool_mode = "transaction"
+prepared_statements_cache_size = 1
+
+[pools.{EVICT_DB}.users.0]
+username = "sharding_user"
+password = "sharding_user"
+pool_size = 1
+statement_timeout = 0
+
+[pools.{EVICT_DB}.shards.0]
+servers = [["127.0.0.1", {PG_PORT}, "primary"]]
+database = "shard0"
 """
 
 
@@ -52,8 +67,8 @@ def dsn():
     return f"host=127.0.0.1 port={PORT} dbname={DB} user=sharding_user password=sharding_user"
 
 
-def raw_connect():
-    sock, message = utils.raw_connection(PORT, DB)
+def raw_connect(db=DB):
+    sock, message = utils.raw_connection(PORT, db)
     sock.settimeout(10)
     return sock, message
 
@@ -208,14 +223,14 @@ def test_pipelined_reset_followed_by_parse(pgcat, reset_sql):
 
 
 
-def server_cache_stats():
+def server_cache_stats(db=DB):
     """The pool's only server connection's prepared-statement eviction count
     and cache size, as SHOW SERVERS reports them."""
     admin = f"host=127.0.0.1 port={PORT} dbname=pgcat user=admin_user password=admin_pass"
     with psycopg.connect(admin, autocommit=True) as conn:
         cursor = conn.execute("SHOW SERVERS")
         columns = [column.name for column in cursor.description]
-        (row,) = [row for row in cursor.fetchall() if row[columns.index("database_name")] == DB]
+        (row,) = [row for row in cursor.fetchall() if row[columns.index("database_name")] == db]
     return (
         int(row[columns.index("prepare_cache_eviction")]),
         int(row[columns.index("prepare_cache_size")]),
@@ -244,6 +259,21 @@ def test_a_new_parse_after_a_pipelined_reset_evicts_nothing(pgcat):
         assert errors == []
         assert rows == ["never parsed before"]
         assert server_cache_stats() == (evictions, 1)
+    finally:
+        sock.close()
+
+
+def test_a_statement_the_cache_makes_room_for_counts_as_an_eviction(pgcat):
+    """With room for one statement, preparing a second evicts the first."""
+    sock, message = raw_connect(EVICT_DB)
+    try:
+        sock.sendall(parse("s_one", "SELECT 'evict one'::text") + SYNC)
+        assert answer(message)[0] == []
+        evictions, _ = server_cache_stats(EVICT_DB)
+
+        sock.sendall(parse("s_two", "SELECT 'evict two'::text") + SYNC)
+        assert answer(message)[0] == []
+        assert server_cache_stats(EVICT_DB) == (evictions + 1, 1)
     finally:
         sock.close()
 
