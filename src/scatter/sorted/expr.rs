@@ -197,8 +197,8 @@ fn safe_predicate(
 }
 
 /// Infers the Postgres type OID of an `ORDER BY` or `DISTINCT` expression.
-/// Returns `DYNAMIC_OID` (`0`) for integer or numeric expressions whose exact type is read
-/// from the shards' `RowDescription`, and `NULL_OID` (`-1`) for a bare `NULL` literal.
+/// Returns `DYNAMIC_OID` (`0`) when the concrete type is not known during planning and is
+/// taken from the shards' `RowDescription`, and `NULL_OID` (`-1`) for a bare `NULL` literal.
 pub(super) fn expr_type(
     expr: &Statement,
     tables: &[&ast::RangeVar],

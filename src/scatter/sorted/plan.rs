@@ -19,15 +19,19 @@ use crate::query_router::node;
 use crate::schema::Schema;
 use crate::sql::{self, ast, Statement};
 
-/// Builds a [`Sorted`] plan for a `SELECT` whose `FROM` tables are colocated per shard,
-/// or returns `None` if pgcat cannot merge the query's rows directly.
+/// Builds a [`Sorted`] plan for a `SELECT` whose `FROM` tables are colocated per shard
+/// (`joins::colocated`), or returns `None` if pgcat cannot merge the query's rows directly.
 ///
 /// Supported queries sort by mergeable columns or expressions, optionally with `WHERE`,
 /// `LIMIT`, `OFFSET`, `DISTINCT`, `DISTINCT ON`, `GROUP BY`, `HAVING`, and standard
 /// aggregates (`count`, `sum`, `min`, `max`, `avg`, and single-column `count(DISTINCT x)`).
+/// Without a `GROUP BY`, those aggregates form a single group over all rows.
 pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
-    // Strip `HAVING` and `DISTINCT`/`DISTINCT ON` before calling `plain`, because this
-    // planner handles them directly; reject `WITH TIES` since its row count is unbounded.
+    // Strip `HAVING`, `DISTINCT`, and `DISTINCT ON` before calling `plain`: pgcat applies
+    // `HAVING` to completed groups, runs plain `DISTINCT` by having each shard group on all
+    // output columns and deduplicating across shards, and runs `DISTINCT ON` by deduplicating
+    // per shard and keeping the winning row per key. Reject `WITH TIES` because it can return
+    // more rows than the `LIMIT`, so a `LIMIT` sent to a shard would cut off tied rows.
     let having = node(&select.having_clause);
     let distinct = select.distinct_clause.len() == 1 && select.distinct_clause[0].node.is_none();
     let distinct_on_exprs: Option<Vec<&Statement>> = (!select.distinct_clause.is_empty()
@@ -346,7 +350,8 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
         ));
     }
     for (idx, (name, type_oid, descending, nulls_first)) in sorted.into_iter().enumerate() {
-        // Grouped text keys must match the `COLLATE "C"` grouping expression in the target list.
+        // For plain `DISTINCT` or `count(DISTINCT x)`, apply `COLLATE "C"` to the text target
+        // expression too so it matches `GROUP BY`.
         let by_group = distinct || counted_by.is_some();
         let (by, value) = sort_key_sql(name, type_oid, by_group)?;
         if idx < distinct_on {
@@ -433,9 +438,12 @@ pub fn plan(select: &ast::SelectStmt, schema: &Schema) -> Option<Sorted> {
 
 /// Builds the shard `LIMIT` and `OFFSET` SQL suffix.
 ///
-/// Each shard receives `LIMIT (limit + offset)` with no `OFFSET` (or no `LIMIT` when
-/// `whole` is true because all groups must be materialized first). For parameterized or
-/// negative bounds, the generated `CASE` expressions preserve Postgres's negative
+/// When `whole` is false, each shard receives `LIMIT (limit + offset)` so enough rows arrive
+/// to cover skipped rows; when `whole` is true, shards receive no `LIMIT` because pgcat drops,
+/// re-sorts, or completes groups after the shards run, so a shard cannot know which of its
+/// rows count toward the `LIMIT`. Literal non-negative offsets are omitted on shards, while
+/// parameterized or negative bounds emit `CASE` expressions (including
+/// `OFFSET CASE WHEN $n >= 0 THEN 0 ELSE $n END`) so shards still report Postgres's negative
 /// `LIMIT`/`OFFSET` errors without overflowing `bigint`.
 fn ends(select: &ast::SelectStmt, whole: bool) -> Option<String> {
     use ast::a_const::Val;
@@ -450,7 +458,7 @@ fn ends(select: &ast::SelectStmt, whole: bool) -> Option<String> {
             String::new()
         });
     }
-    // Render a parameter or integer constant as SQL, returning `None` for omitted or `NULL` bounds.
+    // Render a parameter or numeric constant as SQL, returning `None` for omitted or unsupported nodes.
     let said = |count: &Option<Box<ast::Node>>| match count.as_ref()?.node.as_ref()? {
         Statement::ParamRef(param) => Some(format!("${}::int8", param.number)),
         Statement::AConst(ast::AConst {

@@ -1,44 +1,12 @@
 //! Streaming k-way merge and group combiner for sorted shard replies.
 //!
-//! Buffering and emission:
-//! Each shard has a `VecDeque<DataRow>` holding rows already read from that shard
-//! but not yet consumed, plus a flag set when `ReadyForQuery` (`'Z'`) arrives.
-//! `Merge::waits` reports the first unfinished shard whose buffer is empty so the
-//! caller reads from it next. A row can only be emitted once every unfinished shard
-//! has at least one row buffered; `Merge::grouped` then compares the front rows
-//! across all non-empty shards and pops the least one (ties go to the lower shard
-//! index). When merging `GROUP BY`, `DISTINCT`, or `DISTINCT ON`, rows sharing the
-//! same group key are folded into `self.group` (and into `self.counting` for
-//! `count(DISTINCT x)`) and emitted only when a different key arrives or every
-//! shard has finished. If a post-group `ORDER BY` (`plan.then`) is present, all
-//! completed groups are collected in `self.whole` (bounded by `self.memory`),
-//! sorted once every shard has finished, and drained from `self.sorted`.
-//!
-//! Ordering with `NULLS FIRST`/`LAST` and `DESC`:
-//! Both shard-key comparison (`order_n`) and post-group sorting (`then`) delegate
-//! to `order_option`. Two `NULL` values compare equal; a `NULL` and a non-`NULL`
-//! compare `Less` when `nulls_first` is true and `Greater` otherwise. `DESC`
-//! reverses only the comparison of two non-`NULL` values and does not change `NULL`
-//! placement.
-//!
-//! Handling `LIMIT` and `OFFSET`:
-//! Shards receive `LIMIT (limit + offset)` with no `OFFSET` (or no `LIMIT` when
-//! groups must be materialized whole). `Merge::cut` drops the first `self.skip`
-//! (`offset`) merged rows and truncates hidden columns from each emitted row; the
-//! caller stops after `limit` rows. When `self.whole` buffers groups for post-group
-//! sorting and a limit applies, once the buffer exceeds `2 * (offset + limit)` rows
-//! it is sorted and truncated to `offset + limit` to bound memory use.
-//!
-//! Types whose text order differs from value order:
-//! Integers and `numeric` are converted to text and compared in `decimals` by
-//! special-value rank (`-Infinity`, finite, `Infinity`, `NaN`), sign, integer digit
-//! length, integer digits, and trimmed fractional digits. Floats (`float4`,
-//! `float8`) and date/time types (`date`, `timestamp`, `timestamptz`) are requested
-//! from shards via `pg_catalog.*send` encoded as hex so `order` decodes IEEE-754
-//! bits (with `NaN` ordered greatest and equal to itself) or signed days/microseconds
-//! since 2000-01-01 independently of session formatting settings. Text and `varchar`
-//! are sorted on shards with `COLLATE "C"` and compared byte-by-byte, as are `bool`
-//! and `uuid`.
+//! Each shard's rows are buffered in a per-shard queue. A row may be emitted once every
+//! unfinished shard has at least one buffered row: the merge compares the front rows across
+//! all non-empty shards and pops the least one (breaking ties by lower shard index).
+//! `NULL` placement follows `nulls_first` (`NULL` equals `NULL`), and `DESC` reverses only
+//! comparisons between non-`NULL` values. Types whose text order differs from value order
+//! are compared numerically (`decimals`) or by decoded binary bytes (`order`), while text
+//! sorted under `COLLATE "C"`, `bool`, and `uuid` are compared by their raw bytes.
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -60,7 +28,7 @@ use crate::plugins::{LIMIT_EXCEEDED, OUT_OF_RANGE, PROTOCOL_VIOLATION, UNSUPPORT
 pub struct Merge {
     plan: Arc<Sorted>,
     /// Type OID and wire format (`0` text, `1` binary) for each column in the shard rows,
-    /// populated from the first `RowDescription`.
+    /// populated from the shards' `RowDescription`.
     columns: Vec<(i32, i16)>,
     /// Buffered unread rows per shard and whether that shard has sent `ReadyForQuery`.
     shards: Vec<(VecDeque<DataRow>, bool)>,
@@ -128,6 +96,7 @@ impl Merge {
     /// Consumes one wire message from the shard selected by `waits`.
     /// A `RowDescription` message is rewritten in place to expose only the
     /// client's columns with their final output types.
+    /// `Err` says why the shards' rows cannot be merged.
     pub fn read(&mut self, message: &mut BytesMut) -> Result<(), String> {
         let keys = &self.plan.keys;
         let shard = self.shards.get_mut(self.shard).ok_or_else(unreadable)?;
@@ -622,7 +591,7 @@ fn order(type_oid: i32, format: i16, a: &[u8], b: &[u8]) -> Option<Ordering> {
         // Dates are signed days since 2000-01-01; timestamps are signed microseconds since 2000-01-01.
         DATE_OID => (bytes(a)? as i32).cmp(&(bytes(b)? as i32)),
         TIMESTAMP_OID | TIMESTAMPTZ_OID => (bytes(a)? as i64).cmp(&(bytes(b)? as i64)),
-        // Text (sorted under `COLLATE "C"`), `uuid`, and `bool` sort directly in byte order.
+        // Compare text (sorted on shards under `COLLATE "C"`), `bool`, and `uuid` by their raw bytes.
         _ => a.cmp(b),
     })
 }

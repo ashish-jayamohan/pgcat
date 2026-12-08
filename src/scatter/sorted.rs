@@ -22,8 +22,8 @@ use crate::query_router::node;
 use crate::sql::{ast, Statement};
 use expr::last;
 
-/// Sentinel OID for an expression whose concrete numeric type is learned from
-/// the shards' `RowDescription`.
+/// Sentinel OID for an expression whose concrete type is not known when planning
+/// and is taken from the shards' `RowDescription`.
 const DYNAMIC_OID: i32 = 0;
 
 fn is_text_oid(type_oid: i32) -> bool {
@@ -48,8 +48,8 @@ fn avg_result_oid(type_oid: i32) -> i32 {
 /// Execution plan for a `SELECT` whose rows are sorted on each shard and merged by pgcat.
 #[derive(Debug, PartialEq, Clone)]
 pub struct Sorted {
-    /// Rewritten `SELECT` executed on every shard, with hidden merge columns appended
-    /// after the client's own target list.
+    /// Rewritten `SELECT` executed on every shard, sorted by `keys`, with hidden merge
+    /// columns appended after the client's own target list.
     pub statement: Statement,
     /// Sort keys appended at the very end of each shard row, in priority order.
     keys: Vec<Key>,
@@ -101,14 +101,16 @@ impl Sorted {
         !self.times.is_empty() || !self.texts.is_empty()
     }
 
-    /// Returns whether pgcat must materialize all groups before deciding which rows to emit.
+    /// Returns whether shards must send all rows without a row cap because pgcat filters,
+    /// re-sorts, or collapses groups after reading them.
     fn whole(&self) -> bool {
         !self.then.is_empty() || self.having.is_some() || !self.distinct_counts.is_empty()
     }
 
     /// Returns the portal fetch limit to request from each shard when the client fetches
     /// `rows` rows: `rows + offset` so enough rows arrive to cover skipped rows, or `0`
-    /// (fetch all) when `offset` is not yet bound or all groups are needed first.
+    /// (fetch all) when `offset` is not yet bound, `rows <= 0`, `rows + offset` overflows
+    /// `i32`, or `self.whole()` is true.
     pub fn fetch(&self, rows: i32) -> i32 {
         let Count::Rows(offset) = self.offset else {
             return 0;
