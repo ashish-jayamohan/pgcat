@@ -123,11 +123,12 @@ impl Pool {
     /// A connection, once the client has waited its turn for one.
     pub async fn get(&self) -> Result<PooledConnection, Error> {
         let pool = &self.0;
+        let mut last_error = None;
         let checkout = async {
             let slot = pool.slot().await;
             let (server, born) = match pool.take_idle() {
                 Some(idle) => (idle.server, idle.born),
-                None => (pool.connect().await, Instant::now()),
+                None => (pool.connect(&mut last_error).await, Instant::now()),
             };
             PooledConnection {
                 server: Some(server),
@@ -136,9 +137,18 @@ impl Pool {
                 _slot: slot,
             }
         };
-        timeout(pool.options.connect_timeout, checkout)
-            .await
-            .map_err(|_| Error::SocketError("no server connection within connect_timeout".into()))
+        match timeout(pool.options.connect_timeout, checkout).await {
+            Ok(connection) => Ok(connection),
+            Err(_) => {
+                let message = match last_error {
+                    Some(err) => {
+                        format!("no server connection within connect_timeout (last error: {err})")
+                    }
+                    None => "no server connection within connect_timeout".into(),
+                };
+                Err(Error::SocketError(message))
+            }
+        }
     }
 
     /// The slots taken: one by each client that has a connection or waits
@@ -219,11 +229,15 @@ impl Shared {
 
     /// Opens a connection, however many tries it takes: the client that
     /// waits for it gives up at its `connect_timeout`.
-    async fn connect(&self) -> Server {
+    async fn connect(&self, last_error: &mut Option<Error>) -> Server {
         let mut wait = Duration::from_millis(200);
         loop {
-            if let Ok(server) = self.open().await {
-                return server;
+            match self.open().await {
+                Ok(server) => return server,
+                Err(err) => {
+                    log::debug!("Server connection attempt failed, will retry: {}", err);
+                    *last_error = Some(err);
+                }
             }
             wait = (wait * 2).min(self.options.connect_timeout / 2);
             sleep(wait).await;
@@ -302,8 +316,9 @@ async fn maintain(pool: Weak<Shared>, low: Arc<Notify>) {
             return;
         };
         pool.reap();
-        // What failed is logged where it failed: the next round tries again.
-        let _ = pool.fill().await;
+        if let Err(err) = pool.fill().await {
+            log::debug!("Pool fill failed: {}", err);
+        }
     }
 }
 
@@ -645,5 +660,28 @@ pub(crate) mod tests {
         };
         let pool = pool(postgres(), options);
         eventually(|| connections(&pool) == (1, 1)).await;
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_keeps_the_last_connection_error() {
+        let down = Address {
+            host: "/nowhere".into(),
+            ..Address::default()
+        };
+        let pool = pool(down, options());
+
+        let err = pool.get().await.err().unwrap().to_string();
+        assert!(
+            err.contains("no server connection within connect_timeout"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("last error:"),
+            "expected underlying error in timeout message, got: {err}"
+        );
+        assert!(
+            err.contains("No such file") || err.contains("os error 2"),
+            "expected OS error from /nowhere in timeout message, got: {err}"
+        );
     }
 }
