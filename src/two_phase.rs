@@ -26,7 +26,6 @@ use log::{info, warn};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -344,72 +343,25 @@ async fn rows(pool: &ConnectionPool, shard: usize, query: &str) -> Result<Vec<St
     pool.primary(shard).await?.rows(query).await
 }
 
-/// Why recovery left a prepared transaction as it is. Two reasons of the
-/// same kind count as the same state, whatever their error says, so that a
-/// warning is not repeated only because an error message changed.
-#[derive(Debug, Clone)]
-enum Stuck {
-    /// The name does not say where the decision was made, so recovery
-    /// cannot look it up and an operator has to end it by hand.
-    Unnamed,
-    /// Every shard answered, and none of them is the database in which
-    /// the decision was made.
-    NotInPool,
-    /// A shard, which may be the one with the decision, could not be
-    /// reached.
-    Unreachable(String),
-    /// A shard, which may be the one with the decision, was reached but
-    /// the query failed. This is also what happens while the deciding
-    /// transaction is still open, because the query then waits for its
-    /// lock and times out.
-    QueryFailed(String),
-}
-
-impl Stuck {
-    fn same_kind(&self, other: &Stuck) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(other)
-    }
-}
-
-impl fmt::Display for Stuck {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Stuck::Unnamed => write!(
-                f,
-                "its name does not say where it was decided, so it has to be ended by hand"
-            ),
-            Stuck::NotInPool => write!(
-                f,
-                "the database its decision was made in is not a shard of this pool"
-            ),
-            Stuck::Unreachable(err) => {
-                write!(
-                    f,
-                    "a shard that may hold its decision is unreachable: {err}"
-                )
-            }
-            Stuck::QueryFailed(err) => {
-                write!(f, "asking a shard for its decision failed: {err}")
-            }
-        }
-    }
-}
+/// The reason given for a prepared transaction whose decision no shard of
+/// the pool has, although every shard answered.
+const NOT_IN_POOL: &str = "the database its decision was made in is not a shard of this pool";
 
 /// What the `deciding` query `status` says on the primary of `shard`, in a
 /// transaction that is rolled back: so nothing can write that decision
 /// later. It waits for the deciding transaction a second at most. The
 /// answer is `None` when this shard is not the database the decision was
-/// made in.
+/// made in, and the error says why the shard could not answer.
 async fn decision(
     pool: &ConnectionPool,
     shard: usize,
     status: &str,
-) -> Result<Option<String>, Stuck> {
-    let failed = |err: Error| Stuck::QueryFailed(format!("{err:?}"));
+) -> Result<Option<String>, String> {
+    let failed = |err: Error| format!("asking shard {shard} for its decision failed: {err:?}");
     let mut decider = pool
         .primary(shard)
         .await
-        .map_err(|err| Stuck::Unreachable(format!("{err:?}")))?;
+        .map_err(|err| format!("shard {shard} is unreachable: {err:?}"))?;
     decider
         .query("BEGIN; SET LOCAL lock_timeout = '1s'")
         .await
@@ -419,94 +371,116 @@ async fn decision(
     match decision.map_err(failed)?.as_slice() {
         [] => Ok(None),
         [said] => Ok(Some(said.clone())),
-        rows => Err(Stuck::QueryFailed(format!("unexpected answer {rows:?}"))),
+        rows => Err(format!("shard {shard} answered {rows:?}")),
     }
 }
 
 /// What the database a decision was made in says of it, `t` or `f`,
 /// whichever of the `shards` it is, asking each with `ask`. When no shard
 /// answers, the reason is the first shard that failed, since that shard may
-/// be the one with the decision; only if every shard answered without it is
-/// the decision outside the pool.
-async fn decided_in_any<F, Asked>(shards: usize, mut ask: F) -> Result<String, Stuck>
+/// be the one with the decision.
+async fn decided_in_any<F, Asked>(shards: usize, mut ask: F) -> Result<String, String>
 where
     F: FnMut(usize) -> Asked,
-    Asked: Future<Output = Result<Option<String>, Stuck>>,
+    Asked: Future<Output = Result<Option<String>, String>>,
 {
-    let mut stuck = Stuck::NotInPool;
+    let mut reason = None;
     for shard in 0..shards {
         match ask(shard).await {
             Ok(Some(said)) => return Ok(said),
             Ok(None) => {}
-            Err(reason) => {
-                if matches!(stuck, Stuck::NotInPool) {
-                    stuck = reason;
-                }
-            }
+            Err(failed) => reason = reason.or(Some(failed)),
         }
     }
-    Err(stuck)
+    Err(reason.unwrap_or_else(|| NOT_IN_POOL.into()))
+}
+
+/// Ends each of the prepared transactions `names` with `end`, as `decide`
+/// says its decision was. Returns those it left as they are, with the
+/// reason, and the first error of ending one. An error does not stop the
+/// others from being tried, so that every stuck one is still reported.
+async fn resolve<D, Decided, E, Ended>(
+    names: Vec<String>,
+    mut decide: D,
+    mut end: E,
+) -> (Vec<(String, String)>, Result<(), Error>)
+where
+    D: FnMut(String) -> Decided,
+    Decided: Future<Output = Result<String, String>>,
+    E: FnMut(String) -> Ended,
+    Ended: Future<Output = Result<(), Error>>,
+{
+    let mut stuck = Vec::new();
+    let mut result = Ok(());
+    for name in names {
+        let Some(status) = deciding(&name) else {
+            let why = "its name does not say where it was decided, so it has to be ended by hand";
+            stuck.push((name, why.into()));
+            continue;
+        };
+        let statement = match decide(status).await.as_deref() {
+            Ok("t") => format!("COMMIT PREPARED '{name}'"),
+            Ok("f") => format!("ROLLBACK PREPARED '{name}'"),
+            Ok(said) => {
+                stuck.push((name, format!("its decision was answered as {said:?}")));
+                continue;
+            }
+            Err(why) => {
+                stuck.push((name, why.into()));
+                continue;
+            }
+        };
+        if let Err(err) = end(statement.clone()).await {
+            stuck.push((name, format!("{statement} failed: {err:?}")));
+            result = result.and(Err(err));
+        }
+    }
+    (stuck, result)
 }
 
 /// A shard of a pool, as the pool's database, its user and the shard's
 /// number.
 type ShardKey = (String, String, usize);
 
-/// A prepared transaction that recovery left as it is, and whether that has
-/// been logged.
-struct Unresolved {
-    reason: Stuck,
-    warned: bool,
-}
-
-/// The prepared transactions that recovery left as they are, by shard and
-/// name, as of each shard's last recovery pass.
-static UNRESOLVED: Lazy<Mutex<HashMap<ShardKey, HashMap<String, Unresolved>>>> =
+/// The prepared transactions that the last completed recovery pass over
+/// each shard left as they are, by name, with whether that was warned about.
+static UNRESOLVED: Lazy<Mutex<HashMap<ShardKey, HashMap<String, bool>>>> =
     Lazy::new(Default::default);
 
-/// Records the prepared transactions that the last pass over `shard` left
-/// as they are, and returns those to warn about. A transaction is warned
-/// about once it was left by two passes in a row, because one that a live
-/// commit is still ending is seen by a single pass only, and again only if
-/// its reason changes kind. Warned ones that are gone are returned with no
-/// reason, so their end can be logged.
+/// Records the prepared transactions `found` that the last pass over
+/// `shard` left as they are, and returns those to log: once when one has
+/// been left by two passes in a row, because one that a live commit is
+/// still ending is seen by a single pass only, with its reason, and once
+/// when such a one is gone, with no reason.
 fn track(
-    unresolved: &mut HashMap<ShardKey, HashMap<String, Unresolved>>,
+    unresolved: &mut HashMap<ShardKey, HashMap<String, bool>>,
     shard: ShardKey,
-    found: Vec<(String, Stuck)>,
-) -> Vec<(String, Option<Stuck>)> {
+    found: Vec<(String, String)>,
+) -> Vec<(String, Option<String>)> {
     let mut previous = unresolved.remove(&shard).unwrap_or_default();
     let mut current = HashMap::new();
     let mut changes = Vec::new();
     for (name, reason) in found {
-        let warned = match previous.remove(&name) {
-            None => false,
-            Some(before) if before.warned && before.reason.same_kind(&reason) => true,
-            Some(_) => {
-                changes.push((name.clone(), Some(reason.clone())));
-                true
-            }
-        };
-        current.insert(name, Unresolved { reason, warned });
-    }
-    for (name, before) in previous {
-        if before.warned {
-            changes.push((name, None));
+        let seen = previous.remove(&name);
+        if seen == Some(false) {
+            changes.push((name.clone(), Some(reason)));
         }
+        current.insert(name, seen.is_some());
     }
+    let gone = previous.into_iter().filter(|(_, warned)| *warned);
+    changes.extend(gone.map(|(name, _)| (name, None)));
     unresolved.insert(shard, current);
     changes
 }
 
 /// The number of prepared transactions on each shard that recovery has left
-/// as they are for at least two passes in a row, for the shards of the pools
-/// with `two_phase_commit`, by pool, user and shard.
+/// as they are for at least two passes in a row, by pool, user and shard.
 pub fn unresolved_counts() -> Vec<(ShardKey, u64)> {
     let unresolved = UNRESOLVED.lock();
     let mut counts: Vec<_> = unresolved
         .iter()
         .map(|(shard, names)| {
-            let warned = names.values().filter(|name| name.warned).count();
+            let warned = names.values().filter(|warned| **warned).count();
             (shard.clone(), warned as u64)
         })
         .collect();
@@ -519,37 +493,19 @@ pub fn unresolved_counts() -> Vec<(ShardKey, u64)> {
 async fn recover(pool: &ConnectionPool, shard: usize) -> Result<(), Error> {
     let user = &pool.settings.user.username;
     pool.primary(shard).await?.query(DECISIONS_TABLE).await?;
-    let mut stuck = Vec::new();
-    for name in rows(pool, shard, PREPARED).await? {
-        let Some(status) = deciding(&name) else {
-            stuck.push((name, Stuck::Unnamed));
-            continue;
-        };
-        let decided = decided_in_any(pool.shards(), |shard| decision(pool, shard, &status)).await;
-        let end = match decided.as_deref() {
-            Ok("t") => "COMMIT PREPARED",
-            Ok("f") => "ROLLBACK PREPARED",
-            Ok(said) => {
-                stuck.push((
-                    name,
-                    Stuck::QueryFailed(format!("unexpected answer {said:?}")),
-                ));
-                continue;
-            }
-            Err(reason) => {
-                stuck.push((name, reason.clone()));
-                continue;
-            }
-        };
-
+    let names = rows(pool, shard, PREPARED).await?;
+    let decide = |status: String| async move {
+        decided_in_any(pool.shards(), |decider| decision(pool, decider, &status)).await
+    };
+    let end = |statement: String| async move {
         info!(
-            "[pool: {}][user: {}] shard {}: {} '{}'",
-            pool.settings.db, user, shard, end, name
+            "[pool: {}][user: {}] shard {}: {}",
+            pool.settings.db, user, shard, statement
         );
         // The pgcat that prepared it may end it first.
-        let prepared = format!("{end} '{name}'");
-        pool.primary(shard).await?.query(&prepared).await?;
-    }
+        pool.primary(shard).await?.query(&statement).await
+    };
+    let (stuck, result) = resolve(names, decide, end).await;
 
     let key = (pool.settings.db.clone(), user.clone(), shard);
     let changes = track(&mut UNRESOLVED.lock(), key, stuck);
@@ -565,7 +521,7 @@ async fn recover(pool: &ConnectionPool, shard: usize) -> Result<(), Error> {
             ),
         }
     }
-    Ok(())
+    result
 }
 
 /// Starts the task that ends the prepared transactions left on the shards
@@ -890,35 +846,24 @@ mod tests {
     /// What `decided_in_any` makes of the shards' `answers`, in order, and
     /// how many of them it asked.
     async fn decided_by(
-        answers: Vec<Result<Option<&str>, Stuck>>,
-    ) -> (Result<String, Stuck>, usize) {
+        answers: Vec<Result<Option<&str>, &str>>,
+    ) -> (Result<String, String>, usize) {
         let asked = Mutex::new(0);
         let decided = decided_in_any(answers.len(), |shard| {
             *asked.lock() += 1;
-            let answer = answers[shard].clone().map(|said| said.map(String::from));
+            let answer = answers[shard]
+                .map(|said| said.map(String::from))
+                .map_err(String::from);
             async move { answer }
         })
         .await;
         (decided, asked.into_inner())
     }
 
-    fn unreachable() -> Stuck {
-        Stuck::Unreachable("down".into())
-    }
-
-    fn failed() -> Stuck {
-        Stuck::QueryFailed("lock timeout".into())
-    }
-
     #[tokio::test]
     async fn the_first_shard_with_the_decision_answers_whatever_failed_before() {
-        let (decided, asked) = decided_by(vec![
-            Err(unreachable()),
-            Ok(None),
-            Ok(Some("t")),
-            Ok(Some("f")),
-        ])
-        .await;
+        let (decided, asked) =
+            decided_by(vec![Err("down"), Ok(None), Ok(Some("t")), Ok(Some("f"))]).await;
         assert_eq!(decided.unwrap(), "t");
         assert_eq!(asked, 3);
     }
@@ -926,104 +871,66 @@ mod tests {
     #[tokio::test]
     async fn a_decision_no_shard_has_is_outside_the_pool() {
         let (decided, _) = decided_by(vec![Ok(None), Ok(None)]).await;
-        assert!(matches!(decided, Err(Stuck::NotInPool)), "{decided:?}");
-    }
-
-    #[tokio::test]
-    async fn a_decision_on_a_shard_that_is_down_is_unreachable() {
-        let (decided, _) = decided_by(vec![Ok(None), Err(unreachable())]).await;
-        assert!(matches!(decided, Err(Stuck::Unreachable(_))), "{decided:?}");
+        assert_eq!(decided.unwrap_err(), NOT_IN_POOL);
     }
 
     #[tokio::test]
     async fn the_first_shard_that_failed_is_the_reason() {
-        let (decided, _) = decided_by(vec![Err(failed()), Err(unreachable()), Ok(None)]).await;
-        assert!(matches!(decided, Err(Stuck::QueryFailed(_))), "{decided:?}");
+        let (decided, _) = decided_by(vec![Ok(None), Err("timed out"), Err("down")]).await;
+        assert_eq!(decided.unwrap_err(), "timed out");
+    }
+
+    #[tokio::test]
+    async fn a_failed_end_is_reported_and_the_others_are_still_ended() {
+        let id = "0b6c7a4e-5d1f-4c2a-9e3b-7f8a9b0c1d2e";
+        let names: Vec<_> = (0..3).map(|n| format!("pgcat_2_7_5_{id}_{n}")).collect();
+        let ended = Mutex::new(Vec::new());
+        let (stuck, result) = resolve(
+            [&names[..], &["legacy".to_string()]].concat(),
+            |_| async { Ok("t".to_string()) },
+            |statement: String| {
+                ended.lock().push(statement.clone());
+                let failed = statement.ends_with("_0'");
+                async move {
+                    match failed {
+                        true => Err(Error::BadQuery("ended by another pgcat".into())),
+                        false => Ok(()),
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(ended.into_inner().len(), 3);
+        let stuck: Vec<_> = stuck.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(stuck, [names[0].clone(), "legacy".to_string()]);
     }
 
     #[test]
-    fn a_transaction_left_unresolved_is_warned_about_once_per_state() {
+    fn a_transaction_left_unresolved_is_warned_about_once() {
         let mut unresolved = HashMap::new();
         let shard = || ("db".to_string(), "user".to_string(), 1);
-        let left = |names: &[(&str, Stuck)]| {
-            names
-                .iter()
-                .map(|(name, reason)| (name.to_string(), reason.clone()))
-                .collect::<Vec<_>>()
+        let left = |names: &[&str]| {
+            let reason = |name: &&str| (name.to_string(), format!("{name} is stuck"));
+            names.iter().map(reason).collect::<Vec<_>>()
         };
-        let warned = |changes: Vec<(String, Option<Stuck>)>| {
-            changes
-                .into_iter()
-                .map(|(name, reason)| {
-                    format!(
-                        "{name}: {}",
-                        reason.map_or("gone".into(), |r| r.to_string())
-                    )
-                })
-                .collect::<Vec<_>>()
+        let mut pass = |names: &[&str]| {
+            let mut changes = track(&mut unresolved, shard(), left(names));
+            changes.sort();
+            let counted = unresolved[&shard()].values().filter(|w| **w).count();
+            (changes, counted)
         };
-        let counted = |unresolved: &HashMap<ShardKey, HashMap<String, Unresolved>>| {
-            unresolved[&shard()]
-                .values()
-                .filter(|name| name.warned)
-                .count()
-        };
+        let warned = |name: &str| (name.to_string(), Some(format!("{name} is stuck")));
+        let gone = |name: &str| (name.to_string(), None);
 
         // One pass may see a transaction that a live commit is ending.
-        let changes = track(
-            &mut unresolved,
-            shard(),
-            left(&[("a", failed()), ("b", Stuck::NotInPool)]),
-        );
-        assert!(changes.is_empty(), "{changes:?}");
-        assert_eq!(counted(&unresolved), 0);
-
-        // Left by two passes in a row: it is stuck.
-        let changes = track(
-            &mut unresolved,
-            shard(),
-            left(&[("a", failed()), ("b", Stuck::NotInPool)]),
-        );
-        let mut changes = warned(changes);
-        changes.sort();
-        assert_eq!(
-            changes,
-            [
-                format!("a: {}", failed()),
-                format!("b: {}", Stuck::NotInPool),
-            ]
-        );
-        assert_eq!(counted(&unresolved), 2);
-
-        // The same state again is not repeated, even with another message.
-        let again = Stuck::QueryFailed("another lock timeout".into());
-        let changes = track(
-            &mut unresolved,
-            shard(),
-            left(&[("a", again), ("b", Stuck::NotInPool)]),
-        );
-        assert!(changes.is_empty(), "{changes:?}");
-
-        // A new reason is, and one that ended is logged as gone.
-        let changes = track(&mut unresolved, shard(), left(&[("a", unreachable())]));
-        let mut changes = warned(changes);
-        changes.sort();
-        assert_eq!(
-            changes,
-            [format!("a: {}", unreachable()), "b: gone".to_string()]
-        );
-        assert_eq!(counted(&unresolved), 1);
-
-        // One that was seen once and ended is not logged at all.
-        let changes = track(
-            &mut unresolved,
-            shard(),
-            left(&[("a", unreachable()), ("c", failed())]),
-        );
-        assert!(changes.is_empty(), "{changes:?}");
-        let changes = track(&mut unresolved, shard(), left(&[]));
-        assert_eq!(warned(changes), ["a: gone"]);
-        assert_eq!(counted(&unresolved), 0);
+        assert_eq!(pass(&["a", "b"]), (vec![], 0));
+        // Left by two passes in a row, it is stuck, and said so once.
+        assert_eq!(pass(&["a", "b"]), (vec![warned("a"), warned("b")], 2));
+        assert_eq!(pass(&["a", "b", "c"]), (vec![], 2));
+        // One that is gone is said so once it was warned about.
+        assert_eq!(pass(&["a"]), (vec![gone("b")], 1));
+        assert_eq!(pass(&[]), (vec![gone("a")], 0));
     }
 
     #[test]
@@ -1035,7 +942,7 @@ mod tests {
                 .find(|(key, _)| *key == shard)
                 .map(|(_, count)| count)
         };
-        let left = || vec![("a".to_string(), Stuck::NotInPool)];
+        let left = || vec![("a".to_string(), NOT_IN_POOL.to_string())];
         track(&mut UNRESOLVED.lock(), shard.clone(), left());
         assert_eq!(count(), Some(0));
         track(&mut UNRESOLVED.lock(), shard.clone(), left());

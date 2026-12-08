@@ -610,15 +610,6 @@ def test_a_transaction_recovery_cannot_end_is_warned_about_once_and_counted(clus
     """A prepared transaction whose decision was made in a database that is no
     shard of the pool stays prepared, holding its locks: recovery says so once,
     not every pass, and counts it for Prometheus."""
-    cluster.stop()
-    one = Sharded(NAME, port=PORT_UNRESOLVED)
-    one.pgcat.write_config(
-        one.config.replace(
-            'admin_password = "admin_pass"',
-            f'admin_password = "admin_pass"\nenable_prometheus_exporter = true\n'
-            f"prometheus_exporter_port = {PROMETHEUS_UNRESOLVED}",
-        )
-    )
     id = "00000000-0000-0000-0000-00000000c2c2"
     name = None
 
@@ -629,6 +620,15 @@ def test_a_transaction_recovery_cannot_end_is_warned_about_once_and_counted(clus
         return [line for line in body.splitlines() if line.startswith("pgcat_two_phase_unresolved_prepared_transactions{")]
 
     try:
+        cluster.stop()
+        one = Sharded(NAME, port=PORT_UNRESOLVED)
+        one.pgcat.write_config(
+            one.config.replace(
+                'admin_password = "admin_pass"',
+                f'admin_password = "admin_pass"\nenable_prometheus_exporter = true\n'
+                f"prometheus_exporter_port = {PROMETHEUS_UNRESOLVED}",
+            )
+        )
         with cluster.shard(0, autocommit=True) as conn:
             system = conn.execute("SELECT system_identifier FROM pg_control_system()").fetchone()[0]
             # No database has the oid 1 but template1, which is no shard.

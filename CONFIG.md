@@ -690,12 +690,14 @@ crashes before the transaction commits, a decision's id is never given twice.
 A prepared transaction that recovery leaves as it is for two passes in a row (about 20 seconds)
 is logged once at warn level, with the pool, user, shard, name and reason: its name doesn't say
 where it was decided, the database its decision was made in is not a shard of the pool, a shard
-that may hold its decision is unreachable, or asking a shard for its decision failed. The warning
-is repeated only when the reason changes, and an info line says when the transaction is gone. The
-Prometheus gauge `pgcat_two_phase_unresolved_prepared_transactions`, with the labels `pool`, `user`
-and `shard`, counts such transactions on each primary of the pools with `two_phase_commit`, as of
-recovery's last pass over that shard. A shard whose primary recovery can't list keeps its last
-count, and the warning `prepared transactions not ended` is logged instead.
+that may hold its decision is unreachable or its query failed, or ending it failed. It is not
+logged again while it stays, and an info line says when it is gone. The Prometheus gauge
+`pgcat_two_phase_unresolved_prepared_transactions`, with the labels `pool`, `user` and `shard`,
+counts such transactions on a shard. A shard has a series once a recovery pass has listed its
+prepared transactions (`pg_prepared_xacts`) and tried to end each of them, including when ending
+one failed. A pass that can't list them, because the shard's primary is down or the query fails,
+leaves the shard's last count as it is and logs `prepared transactions not ended` instead. The
+series goes away when the pool is removed, loses `two_phase_commit`, or has fewer shards.
 
 Once every other shard has committed, pgcat deletes the decision. A decision whose transactions
 recovery ended stays: recovery can't tell that every shard that took part is among the pool's now.
