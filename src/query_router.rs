@@ -783,9 +783,10 @@ impl QueryRouter {
             Command::SetShard => {
                 let shard = match value.to_ascii_uppercase().as_ref() {
                     "ANY" => rand::random_range(0..self.pool_settings.shards),
-                    // A number too large to be a shard is left to the server,
-                    // which refuses the query.
-                    _ => value.parse::<usize>().ok()?,
+                    // The regex allows only digits, so a number that doesn't
+                    // parse is too large for any pool: the client is told the
+                    // shard is not configured.
+                    _ => value.parse::<usize>().unwrap_or(usize::MAX),
                 };
                 self.set_shard(Some(shard), Chose::Shard);
             }
@@ -1568,7 +1569,7 @@ impl QueryRouter {
                 len,
                 message.len()
             );
-            return Some(Vec::new());
+            return None;
         }
 
         // There are no shard keys in the prepared statement.
@@ -1584,19 +1585,20 @@ impl QueryRouter {
         let _name = message_cursor.read_string();
 
         // The parameters' formats, 1 for binary: none if all are text, one
-        // if all are the same, or one for each.
-        // A Bind whose counts don't match its bytes could hold a key of
-        // any shard.
-        let formats: Vec<i16> = (0..message_cursor.take_i16().ok()?)
+        // if all are the same, or one for each. Postgres reads the counts as
+        // unsigned, and a Bind whose counts don't match its bytes could hold
+        // a key of any shard.
+        let formats: Vec<i16> = (0..message_cursor.take_count().ok()?)
             .map(|_| message_cursor.take_i16())
             .collect::<Result<_, _>>()
             .ok()?;
 
-        let num_parameters = message_cursor.take_i16().ok()?;
+        let num_parameters = message_cursor.take_count().ok()?;
 
         for i in 0..num_parameters {
-            // Postgres counts placeholders starting at 1
-            let is_key = placeholders.contains(&(i + 1));
+            // Postgres counts placeholders starting at 1. A key's placeholder
+            // is never above what an i16 holds.
+            let is_key = i16::try_from(i + 1).is_ok_and(|p| placeholders.contains(&p));
             // -1 for NULL, which has no value.
             let Ok(len) = usize::try_from(message_cursor.take_i32().ok()?) else {
                 if is_key {
@@ -1616,9 +1618,9 @@ impl QueryRouter {
             }
             let format = match formats[..] {
                 [format] => Some(format),
-                _ => formats.get(i as usize).copied(),
+                _ => formats.get(i).copied(),
             };
-            let declared = types.get(i as usize).copied().unwrap_or(0);
+            let declared = types.get(i).copied().unwrap_or(0);
             // A numeric written as a whole number is that integer exactly;
             // one with a fraction or an exponent Postgres may round.
             let whole = |value: &[u8]| {
@@ -2272,9 +2274,12 @@ impl QueryRouter {
 
         let mut cursor = Cursor::new(message);
         // A message too short to have a header can't be parsed.
-        let (Ok(code), Ok(_len)) = (cursor.take_u8(), cursor.take_i32()) else {
+        let Ok(code) = cursor.take_u8() else {
             return true;
         };
+        if cursor.take_i32().is_err() {
+            return true;
+        }
         let code = code as char;
 
         if code == 'P' && cursor.read_string().is_err() {
@@ -5677,8 +5682,11 @@ mod test {
     #[test]
     fn test_a_bind_shorter_than_its_counts_is_for_every_shard() {
         let mut qr = scattering();
-        let sql = "SELECT count(*) FROM data WHERE id = $1";
+        // The written key would be the shard if the Bind were read as
+        // having no key among its parameters.
+        let sql = "SELECT count(*) FROM data WHERE id = 5 OR id = $1";
         let route = qr.route_of(&qr.parse(&simple_query(sql)).unwrap());
+        assert_eq!(route.placeholders, [1]);
         let count = Some(Ok(Plan::Combine(vec![scatter::Aggregate::Count])));
 
         let mut bodies: Vec<Vec<u8>> = vec![
@@ -5692,6 +5700,9 @@ mod test {
             b"\0\0\0\0\0\x01".to_vec(),
             // A parameter's length cut short.
             b"\0\0\0\0\0\x01\0\0".to_vec(),
+            // Counts Postgres reads as 65535, without the bytes for them.
+            b"\0\0\xff\xff\0\0".to_vec(),
+            b"\0\0\0\0\xff\xff".to_vec(),
         ];
         // A parameter longer than the message.
         let mut long = b"\0\0\0\0\0\x01".to_vec();
@@ -5705,13 +5716,36 @@ mod test {
             assert_eq!(qr.bind(&route, &bind, false), count, "{body:?}");
         }
 
-        // A negative length, or none at all, is not a Bind that is read.
+        // A length that is negative, wrong, or not there at all is not a
+        // Bind that is read.
         for bind in [
             message_with(b'B', b"\0\0\0\0\0\0\0\0", -100),
+            message_with(b'B', b"\0\0\0\0\0\0\0\0", 10),
             BytesMut::from(&b"B\0\0"[..]),
         ] {
             assert_eq!(qr.shard_of_bound(&route, &bind), None, "{bind:?}");
         }
+    }
+
+    #[test]
+    fn test_a_bind_with_more_than_32767_parameters_is_read() {
+        let mut qr = scattering();
+        let mut parameters = vec![(false, Some(&b"1"[..])); 40000];
+        parameters[29999] = (false, Some(&b"5"[..]));
+        let bind = bind_message(&parameters);
+
+        let sql = "SELECT count(*) FROM data WHERE id = $30000";
+        let route = qr.route_of(&qr.parse(&simple_query(sql)).unwrap());
+        assert_eq!(qr.shard_of_bound(&route, &bind), shard_of(Key::Int(5)));
+
+        // A placeholder above what an i16 holds isn't read as the key, so
+        // the statement is for every shard.
+        let sql = "SELECT count(*) FROM data WHERE id = $40000";
+        let route = qr.route_of(&qr.parse(&simple_query(sql)).unwrap());
+        assert!(route.placeholders.is_empty() && route.keys.is_empty());
+        assert_eq!(qr.shard_of_bound(&route, &bind), None);
+        let count = Some(Ok(Plan::Combine(vec![scatter::Aggregate::Count])));
+        assert_eq!(qr.bind(&route, &bind, false), count);
     }
 
     #[test]
@@ -5740,11 +5774,16 @@ mod test {
         assert_eq!(qr.try_execute_command(&comment), None);
         assert_eq!(qr.shard(), Some(1));
 
-        // A shard number too large to be one is left to the server.
+        // A shard number too large for any pool is a shard that is not
+        // configured, which the client is told.
         qr.pool_settings.shard_id_regex = None;
-        let huge = simple_query("SET SHARD TO 99999999999999999999999999");
-        assert_eq!(qr.try_execute_command(&huge), None);
-        assert_eq!(qr.shard(), Some(1));
+        let digits = "99999999999999999999999999";
+        let huge = simple_query(&format!("SET SHARD TO {digits}"));
+        assert_eq!(
+            qr.try_execute_command(&huge),
+            Some((Command::SetShard, digits.to_string()))
+        );
+        assert!(qr.shard().unwrap() >= qr.pool_settings.shards);
     }
 
     #[test]
