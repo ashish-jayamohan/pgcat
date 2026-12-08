@@ -3806,9 +3806,13 @@ mod tests {
         // compared with the bare column as a uuid: it's asked for no
         // comparison of the column with text that isn't a uuid as it
         // writes them, and none with LIKE.
-        async fn reads(sql: &str) -> Vec<String> {
+        async fn reads(sql: &str, params: &[(i16, Option<&[u8]>)]) -> Vec<String> {
             let table = [("id", INT8_OID, -1), ("u", UUID_OID, -1)];
-            let mut local = described(local(sql, MEMORY), &[("id", INT8_OID, -1)]);
+            let said = [("id", INT8_OID, -1)];
+            let mut local = match params.is_empty() {
+                true => described(local(sql, MEMORY), &said),
+                false => bound(sql, params, &[], &[UUID_OID], &said, 0),
+            };
             local.ask().await;
             reply(&mut local, [columns(&table)]).unwrap();
             local
@@ -3826,18 +3830,46 @@ mod tests {
             format!("SELECT id FROM t WHERE u::text = '{upper}'"),
             format!("SELECT id FROM t WHERE u::text IN ('{uuid}', 'zzz')"),
         ] {
-            let reads = reads(&sql).await;
+            let reads = reads(&sql, &[]).await;
             assert!(!reads.is_empty(), "{sql}");
             for read in reads {
                 assert!(!read.contains("WHERE"), "{sql}: {read}");
             }
         }
-        let sql = format!("SELECT id FROM t WHERE u::text = '{uuid}'");
-        for read in reads(&sql).await {
-            assert!(
-                read.contains(&format!("WHERE ((\"u\" = '{uuid}'))")),
-                "{read}"
-            );
+        // A uuid as a shard writes it is still asked of the shard, so that
+        // it sends only the rows that have it.
+        let other = "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        let param = [(0, Some(upper.as_bytes()))];
+        for (sql, params, uuids) in [
+            (
+                format!("SELECT id FROM t WHERE u::text = '{uuid}'"),
+                &[][..],
+                &[uuid][..],
+            ),
+            (format!("SELECT id FROM t WHERE u = '{uuid}'"), &[], &[uuid]),
+            (
+                format!("SELECT id FROM t WHERE u = '{upper}'"),
+                &[],
+                &[uuid],
+            ),
+            ("SELECT id FROM t WHERE u = $1".to_string(), &param, &[uuid]),
+            (
+                format!("SELECT id FROM t WHERE u IN ('{uuid}', '{other}')"),
+                &[],
+                &[uuid, other],
+            ),
+        ] {
+            let reads = reads(&sql, params).await;
+            assert!(!reads.is_empty(), "{sql}");
+            for read in reads {
+                assert!(
+                    read.contains(" WHERE (") && read.contains("(\"u\" "),
+                    "{sql}: {read}"
+                );
+                for uuid in uuids {
+                    assert!(read.contains(&format!("'{uuid}'")), "{sql}: {read}");
+                }
+            }
         }
 
         // An expression that keeps the uuid type, compared with a uuid not
