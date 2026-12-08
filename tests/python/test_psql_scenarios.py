@@ -32,7 +32,6 @@ import difflib
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 
 import psycopg2
@@ -82,32 +81,7 @@ admin_password = "admin_pass"
 )
 
 
-def psql_major(binary):
-    out = subprocess.run([binary, "--version"], capture_output=True, text=True)
-    match = re.search(r"(\d+)\.", out.stdout)
-    return int(match.group(1)) if match else 0
-
-
-def find_psql():
-    # An explicit choice (as in CI) must work; skipping would hide the suite.
-    chosen = os.environ.get("PGCAT_TEST_PSQL")
-    if chosen:
-        if psql_major(chosen) < MIN_PSQL_MAJOR:
-            raise RuntimeError(f"PGCAT_TEST_PSQL={chosen} is not psql {MIN_PSQL_MAJOR}+")
-        return chosen
-    candidates = sorted(
-        (str(p) for p in pathlib.Path("/usr/lib/postgresql").glob("*/bin/psql")),
-        key=lambda p: int(pathlib.Path(p).parts[-3]),
-        reverse=True,
-    )
-    candidates.append(shutil.which("psql"))
-    for candidate in filter(None, candidates):
-        if psql_major(candidate) >= MIN_PSQL_MAJOR:
-            return candidate
-    return None
-
-
-PSQL = find_psql()
+PSQL = utils.find_psql(min_major=MIN_PSQL_MAJOR)
 
 pytestmark = pytest.mark.skipif(
     PSQL is None, reason=f"needs psql {MIN_PSQL_MAJOR}+ (set PGCAT_TEST_PSQL)"

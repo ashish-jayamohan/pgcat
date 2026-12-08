@@ -1,6 +1,5 @@
 import json
 import os
-import socket
 import subprocess
 
 import psycopg2
@@ -10,12 +9,6 @@ import utils
 
 CERTIFICATE = os.path.abspath(".circleci/server.cert")
 KEY = os.path.abspath(".circleci/server.key")
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def config(port, certificate=CERTIFICATE, key=KEY):
@@ -60,7 +53,7 @@ def start_fails(toml):
 
 @pytest.mark.parametrize("sslmode", ["require", "prefer"])
 def test_a_client_gets_tls_with_the_test_certificate(sslmode):
-    port = free_port()
+    port = utils.free_port()
     process = utils.PgcatProcess(config(port), port).start()
     try:
         conn = psycopg2.connect(
@@ -85,12 +78,12 @@ def test_pgcat_refuses_to_start_with_a_key_rustls_cannot_read(tmp_path):
         mislabelled = f.read().replace("PRIVATE KEY", "RSA PRIVATE KEY")
     key = tmp_path / "server.key"
     key.write_text(mislabelled)
-    output = start_fails(config(free_port(), key=str(key)))
+    output = start_fails(config(utils.free_port(), key=str(key)))
     assert "TLS is incorrectly configured" in output, output
 
 
 def test_pgcat_refuses_to_start_with_a_key_file_without_a_key():
-    output = start_fails(config(free_port(), key=CERTIFICATE))
+    output = start_fails(config(utils.free_port(), key=CERTIFICATE))
     assert "no private key found" in output, output
 
 
@@ -100,7 +93,7 @@ def test_a_key_replaced_with_one_rustls_cannot_read_is_logged(tmp_path):
     with open(KEY) as f:
         good = f.read()
     key.write_text(good)
-    port = free_port()
+    port = utils.free_port()
     process = utils.PgcatProcess(config(port, key=str(key)), port).start()
     try:
         key.write_text(good.replace("PRIVATE KEY", "RSA PRIVATE KEY"))

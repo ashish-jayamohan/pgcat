@@ -16,7 +16,7 @@ from psycopg import pq
 
 import utils
 # no_inherited_otel is autouse: no pgcat started here inherits OTEL_ variables.
-from test_trace_context import (  # noqa: F401
+from otlp import (  # noqa: F401
     ENV,
     STATUS_ERROR,
     Collector,

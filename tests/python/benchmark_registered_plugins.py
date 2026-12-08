@@ -3,18 +3,42 @@ import subprocess
 import sys
 
 import utils
-from test_registered_plugins import CONFIG, PORT
+
+
+def benchmark_config(port: int) -> str:
+    return f"""
+[general]
+host = "127.0.0.1"
+port = {port}
+admin_username = "admin_user"
+admin_password = "admin_pass"
+
+[pools.registration]
+pool_mode = "transaction"
+query_parser_enabled = true
+prepared_statements_cache_size = 100
+plugin_hook_timeout = 1000
+
+[pools.registration.users.0]
+username = "sharding_user"
+password = "sharding_user"
+pool_size = 1
+
+[pools.registration.shards.0]
+servers = [["127.0.0.1", {utils.PG_PORT}, "primary"]]
+database = "shard0"
+"""
 
 
 def main():
     binaries = sys.argv[1:]
     if not binaries:
         raise SystemExit("pass baseline and candidate pgcat binaries")
-    # Keep parser configuration identical between baseline and candidate.
-    config = CONFIG.replace("query_parser_enabled = false", "query_parser_enabled = true")
+    port = utils.free_port()
+    config = benchmark_config(port)
     for round_number in range(3):
         for binary in binaries:
-            process = utils.PgcatProcess(config, PORT, binary=binary)
+            process = utils.PgcatProcess(config, port, binary=binary)
             try:
                 process.start()
                 for protocol in ("simple", "extended"):
@@ -22,7 +46,7 @@ def main():
                         [
                             "docker", "run", "--rm", "-i", "--network", "host",
                             "-e", "PGPASSWORD=sharding_user", "postgres:14",
-                            "pgbench", "-h", "127.0.0.1", "-p", str(PORT),
+                            "pgbench", "-h", "127.0.0.1", "-p", str(port),
                             "-U", "sharding_user", "-n", "-c", "8", "-j", "2",
                             "-T", "3", "-M", protocol, "-f", "/dev/stdin", "registration",
                         ],

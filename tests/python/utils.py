@@ -1,5 +1,9 @@
+import glob
 import hashlib
 import os
+import pathlib
+import re
+import shutil
 import signal
 import socket
 import struct
@@ -10,9 +14,15 @@ import tempfile
 
 import psutil
 import psycopg2
+import pytest
 
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 PGCAT_HOST = "127.0.0.1"
 PGCAT_PORT = "6432"
+PG_HOST = "127.0.0.1"
+PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
+PG_SUPERUSER = os.environ.get("PGCAT_TEST_PG_SUPERUSER", "postgres")
+PG_SUPERUSER_PASSWORD = os.environ.get("PGCAT_TEST_PG_SUPERUSER_PASSWORD", "postgres")
 
 
 def _pgcat_start(config_path: str):
@@ -298,3 +308,157 @@ def error_fields(body):
 def closed(sock):
     """Whether the peer closed `sock`, waiting at most the socket's timeout."""
     return sock.recv(1) == b""
+
+
+def free_port(host: str = PGCAT_HOST) -> int:
+    """Return an unused TCP port on `host`."""
+    with socket.socket() as sock:
+        sock.bind((host, 0))
+        return sock.getsockname()[1]
+
+
+def pg_bin() -> str:
+    """Locate the Postgres server binary directory containing initdb, pg_ctl, and postgres."""
+    found = [os.environ.get("PG_BIN"), os.path.dirname(shutil.which("pg_ctl") or "")]
+    if pg_config := shutil.which("pg_config"):
+        found.append(
+            subprocess.run([pg_config, "--bindir"], capture_output=True, text=True).stdout.strip()
+        )
+    found += sorted(glob.glob("/usr/lib/postgresql/*/bin")) + sorted(
+        glob.glob("/opt/homebrew/opt/postgresql@*/bin")
+    )
+    for directory in filter(None, found):
+        if all(
+            os.path.exists(os.path.join(directory, tool))
+            for tool in ("initdb", "pg_ctl", "postgres")
+        ):
+            return directory
+    pytest.fail(
+        "needs the Postgres server (initdb, pg_ctl, postgres): set PG_BIN to its bin directory"
+    )
+
+
+def wait_for(condition, seconds: float = 10):
+    """Poll `condition()` until it returns a truthy value or `seconds` elapse."""
+    deadline = time.time() + seconds
+    while not (found := condition()):
+        assert time.time() < deadline, "timed out"
+        time.sleep(0.05)
+    return found
+
+
+def psql_major(binary: str) -> int:
+    out = subprocess.run([binary, "--version"], capture_output=True, text=True)
+    match = re.search(r"(\d+)\.", out.stdout)
+    return int(match.group(1)) if match else 0
+
+
+def find_psql(min_major: int = 0) -> str | None:
+    """Find a psql binary, honoring PGCAT_TEST_PSQL and an optional minimum major version."""
+    # An explicit choice (as in CI) must satisfy min_major; skipping would hide the suite.
+    chosen = os.environ.get("PGCAT_TEST_PSQL")
+    if chosen:
+        if min_major and psql_major(chosen) < min_major:
+            raise RuntimeError(f"PGCAT_TEST_PSQL={chosen} is not psql {min_major}+")
+        return chosen
+    candidates = sorted(
+        (str(p) for p in pathlib.Path("/usr/lib/postgresql").glob("*/bin/psql")),
+        key=lambda p: int(pathlib.Path(p).parts[-3]),
+        reverse=True,
+    )
+    if pg_bin_env := os.environ.get("PG_BIN"):
+        candidates.append(os.path.join(pg_bin_env, "psql"))
+    candidates.append(shutil.which("psql"))
+    for candidate in filter(None, candidates):
+        if os.path.exists(candidate) and psql_major(candidate) >= min_major:
+            return candidate
+    return None
+
+
+class TempPostgres:
+    """A standalone Postgres cluster in a temporary directory for isolated tests."""
+
+    def __init__(
+        self,
+        conf: str = "",
+        prefix: str = "pgcat-pg-",
+        superuser: str = PG_SUPERUSER,
+        user: str = "sharding_user",
+        init_sql=None,
+    ):
+        self.bin = pg_bin()
+        self.data = tempfile.mkdtemp(prefix=prefix)
+        self.port = free_port()
+        self.superuser = superuser
+        self.user = user
+        try:
+            self.pg(
+                "initdb",
+                "-D",
+                self.data,
+                "-U",
+                superuser,
+                "--auth=trust",
+                "--locale=C",
+                "-E",
+                "UTF8",
+            )
+            with open(os.path.join(self.data, "postgresql.conf"), "a") as conf_file:
+                conf_file.write(
+                    f"listen_addresses = '{PG_HOST}'\n"
+                    f"port = {self.port}\n"
+                    "unix_socket_directories = ''\n"
+                )
+                if conf:
+                    conf_file.write(conf.format(port=self.port, host=PG_HOST))
+            self.start()
+            with self.connect("postgres", user=superuser) as admin:
+                self.version = admin.info.server_version
+                for sql in init_sql or ():
+                    admin.execute(sql)
+        except BaseException:
+            self.remove()
+            raise
+
+    def pg(self, tool: str, *args: str):
+        done = subprocess.run(
+            [os.path.join(self.bin, tool), *args], capture_output=True, text=True
+        )
+        assert done.returncode == 0, (
+            f"{tool} failed ({done.returncode}):\n{done.stdout}{done.stderr}"
+        )
+
+    def start(self):
+        self.pg("pg_ctl", "-D", self.data, "-l", os.path.join(self.data, "log"), "-w", "start")
+
+    def crash(self):
+        """Forcefully kill the postmaster and its child processes with SIGKILL."""
+        with open(os.path.join(self.data, "postmaster.pid")) as pid_file:
+            postmaster = int(pid_file.readline())
+        subprocess.run(["pkill", "-9", "-P", str(postmaster)])
+        os.kill(postmaster, signal.SIGKILL)
+        wait_for(
+            lambda: subprocess.run(["kill", "-0", str(postmaster)], capture_output=True).returncode
+        )
+
+    def connect(self, dbname: str, user: str | None = None, password: str | None = None, **kwargs):
+        import psycopg
+
+        user = self.user if user is None else user
+        password = user if password is None else password
+        kwargs.setdefault("autocommit", True)
+        return psycopg.connect(
+            host=PG_HOST,
+            port=self.port,
+            user=user,
+            password=password,
+            dbname=dbname,
+            **kwargs,
+        )
+
+    def remove(self):
+        subprocess.run(
+            [os.path.join(self.bin, "pg_ctl"), "-D", self.data, "-m", "immediate", "stop"],
+            capture_output=True,
+        )
+        shutil.rmtree(self.data, ignore_errors=True)

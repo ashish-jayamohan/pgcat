@@ -8,21 +8,15 @@ shard has a trigger, checked at COMMIT (so as the shard prepares, or
 commits), that waits for an advisory lock the test holds on that shard.
 """
 
-import glob
-import os
-import shutil
 import signal
-import socket
-import subprocess
-import tempfile
 import threading
 import time
 
 import psycopg
 import pytest
 
-from sharded import PG_HOST, PG_PORT, SCHEMA, SUPERUSER, USER, Sharded, _connect, rows
-from utils import frontend, raw_connection
+from sharded import PG_HOST, PG_PORT, SCHEMA, SUPERUSER, USER, Sharded, rows
+from utils import TempPostgres, frontend, raw_connection, wait_for
 
 PORT = 6596
 SECOND_PORT = 6597
@@ -88,14 +82,6 @@ def waiting(cluster, shard, statement):
             (statement,),
         ).fetchone()
     return row and row[0]
-
-
-def wait_for(condition, seconds=10):
-    deadline = time.time() + seconds
-    while not (found := condition()):
-        assert time.time() < deadline, "timed out"
-        time.sleep(0.05)
-    return found
 
 
 def begin_commit(cluster):
@@ -444,9 +430,6 @@ def test_two_pgcats_sweep_while_both_commit(cluster):
 # Nothing but a COMMIT writes this Postgres's WAL out, for a while: a
 # transaction that dies before its COMMIT leaves no trace of its id.
 QUIET_WAL = """
-listen_addresses = '127.0.0.1'
-port = {port}
-unix_socket_directories = ''
 max_prepared_transactions = 10
 wal_writer_delay = '10s'
 full_page_writes = off
@@ -455,64 +438,14 @@ checkpoint_timeout = '1d'
 """
 
 
-def pg_bin():
-    """The directory of the Postgres server's binaries."""
-    found = [os.environ.get("PG_BIN"), os.path.dirname(shutil.which("pg_ctl") or "")]
-    if pg_config := shutil.which("pg_config"):
-        found.append(subprocess.run([pg_config, "--bindir"], capture_output=True, text=True).stdout.strip())
-    found += sorted(glob.glob("/usr/lib/postgresql/*/bin")) + sorted(glob.glob("/opt/homebrew/opt/postgresql@*/bin"))
-    for directory in filter(None, found):
-        if all(os.path.exists(os.path.join(directory, tool)) for tool in ("initdb", "pg_ctl", "postgres")):
-            return directory
-    pytest.fail("needs the Postgres server (initdb, pg_ctl, postgres): set PG_BIN to its bin directory")
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind((PG_HOST, 0))
-        return sock.getsockname()[1]
-
-
-class Postgres:
-    """A Postgres of its own, made for the test in a temporary directory."""
-
-    def __init__(self):
-        self.bin = pg_bin()
-        self.data = tempfile.mkdtemp(prefix="pgcat-decider-")
-        self.port = free_port()
-        try:
-            self.pg("initdb", "-D", self.data, "-U", SUPERUSER, "--auth=trust", "--locale=C", "-E", "UTF8")
-            with open(os.path.join(self.data, "postgresql.conf"), "a") as conf:
-                conf.write(QUIET_WAL.format(port=self.port))
-            self.start()
-            with self.connect("postgres", user=SUPERUSER) as admin:
-                admin.execute(f"CREATE ROLE {USER} LOGIN PASSWORD '{USER}'")
-        except BaseException:
-            self.remove()
-            raise
-
-    def pg(self, tool, *args):
-        done = subprocess.run([os.path.join(self.bin, tool), *args], capture_output=True, text=True)
-        assert done.returncode == 0, f"{tool} failed ({done.returncode}):\n{done.stdout}{done.stderr}"
-
-    def start(self):
-        self.pg("pg_ctl", "-D", self.data, "-l", os.path.join(self.data, "log"), "-w", "start")
-
-    def crash(self):
-        """kill -9 of all its processes."""
-        with open(os.path.join(self.data, "postmaster.pid")) as pid_file:
-            postmaster = int(pid_file.readline())
-        subprocess.run(["pkill", "-9", "-P", str(postmaster)])
-        os.kill(postmaster, signal.SIGKILL)
-        wait_for(lambda: subprocess.run(["kill", "-0", str(postmaster)], capture_output=True).returncode)
-
-    def connect(self, dbname, **kwargs):
-        return _connect(dbname, port=self.port, **kwargs)
-
-    def remove(self):
-        subprocess.run([os.path.join(self.bin, "pg_ctl"), "-D", self.data, "-m", "immediate", "stop"],
-                       capture_output=True)
-        shutil.rmtree(self.data, ignore_errors=True)
+def decider_postgres():
+    return TempPostgres(
+        conf=QUIET_WAL,
+        prefix="pgcat-decider-",
+        superuser=SUPERUSER,
+        user=USER,
+        init_sql=[f"CREATE ROLE {USER} LOGIN PASSWORD '{USER}'"],
+    )
 
 
 class DeciderApart(Sharded):
@@ -543,7 +476,7 @@ class DeciderApart(Sharded):
 
 
 def apart(shard):
-    postgres = Postgres()
+    postgres = decider_postgres()
     try:
         cluster = DeciderApart("crash_apart", PORT, postgres, shard).create(SCHEMA).load(rows())
         for shard in range(3):

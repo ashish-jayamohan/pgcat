@@ -18,12 +18,14 @@ from contextlib import contextmanager
 
 import psycopg
 
-from utils import PgcatProcess
+from utils import (
+    PG_HOST,
+    PG_PORT,
+    PG_SUPERUSER as SUPERUSER,
+    PG_SUPERUSER_PASSWORD as SUPERUSER_PASSWORD,
+    PgcatProcess,
+)
 
-PG_HOST = "127.0.0.1"
-PG_PORT = int(os.environ.get("PGCAT_TEST_PG_PORT", "5432"))
-SUPERUSER = os.environ.get("PGCAT_TEST_PG_SUPERUSER", "postgres")
-SUPERUSER_PASSWORD = os.environ.get("PGCAT_TEST_PG_SUPERUSER_PASSWORD", "postgres")
 USER = "sharding_user"
 SHARDS = 3
 

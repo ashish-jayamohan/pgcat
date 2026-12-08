@@ -9,21 +9,15 @@ Each test moves the rows of two shards to two others, on a Postgres of its
 own: a resharding needs `wal_level = logical`.
 """
 
-import os
-import shutil
-import socket
-import subprocess
-import tempfile
 import threading
 import time
 
 import psycopg
 import pytest
 
-from utils import PgcatProcess
+from utils import PG_HOST as HOST, PgcatProcess, TempPostgres
 
 PORT = 6611
-HOST = "127.0.0.1"
 USER = "sharding_user"
 POOL = "cutover"
 OLD = ["cutover_old0", "cutover_old1"]
@@ -35,9 +29,6 @@ KEYS = range(1, 9)
 QUICK = 2.0
 
 CONF = """
-listen_addresses = '127.0.0.1'
-port = {port}
-unix_socket_directories = ''
 wal_level = logical
 max_replication_slots = 10
 max_wal_senders = 10
@@ -46,48 +37,26 @@ fsync = off
 """
 
 
-def pg_bin():
-    for directory in [os.environ.get("PG_BIN"), os.path.dirname(shutil.which("pg_ctl") or "")]:
-        if directory and all(os.path.exists(os.path.join(directory, tool)) for tool in ("initdb", "pg_ctl")):
-            return directory
-    pytest.fail("needs the Postgres server (initdb, pg_ctl, postgres): set PG_BIN to its bin directory")
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind((HOST, 0))
-        return sock.getsockname()[1]
-
-
-class Postgres:
+class Postgres(TempPostgres):
     """A Postgres of its own, in a temporary directory, that can replicate."""
 
     def __init__(self):
-        self.bin = pg_bin()
-        self.data = tempfile.mkdtemp(prefix="pgcat-cutover-")
-        self.port = free_port()
+        super().__init__(
+            conf=CONF,
+            prefix="pgcat-cutover-",
+            user=USER,
+            init_sql=[
+                f"CREATE ROLE {USER} LOGIN REPLICATION PASSWORD '{USER}'",
+                *[f'CREATE DATABASE "{db}" OWNER {USER}' for db in OLD + NEW],
+            ],
+        )
         try:
-            self.pg("initdb", "-D", self.data, "-U", "postgres", "--auth=trust", "--locale=C", "-E", "UTF8")
-            with open(os.path.join(self.data, "postgresql.conf"), "a") as conf:
-                conf.write(CONF.format(port=self.port))
-            self.pg("pg_ctl", "-D", self.data, "-l", os.path.join(self.data, "log"), "-w", "start")
-            with self.connect("postgres", user="postgres") as admin:
-                admin.execute(f"CREATE ROLE {USER} LOGIN REPLICATION PASSWORD '{USER}'")
-                for db in OLD + NEW:
-                    admin.execute(f'CREATE DATABASE "{db}" OWNER {USER}')
             for db in OLD + NEW:
                 with self.connect(db) as conn:
                     conn.execute(SCHEMA)
         except BaseException:
             self.remove()
             raise
-
-    def pg(self, tool, *args):
-        done = subprocess.run([os.path.join(self.bin, tool), *args], capture_output=True, text=True)
-        assert done.returncode == 0, f"{tool} failed ({done.returncode}):\n{done.stdout}{done.stderr}"
-
-    def connect(self, dbname, user=USER):
-        return psycopg.connect(host=HOST, port=self.port, user=user, dbname=dbname, autocommit=True)
 
     def rows(self, dbs):
         found = {}
@@ -101,11 +70,6 @@ class Postgres:
             with self.connect(db) as conn:
                 if conn.execute("SELECT 1 FROM accounts WHERE customer_id = %s", (key,)).fetchone():
                     return shard
-
-    def remove(self):
-        subprocess.run([os.path.join(self.bin, "pg_ctl"), "-D", self.data, "-m", "immediate", "stop"],
-                       capture_output=True)
-        shutil.rmtree(self.data, ignore_errors=True)
 
 
 def shards(port, dbs, section):

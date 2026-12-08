@@ -10,17 +10,11 @@ The old shards need `wal_level = logical`: the test runs a Postgres of its
 own (PG_BIN), whose superuser is trusted.
 """
 
-import os
-import shutil
-import subprocess
-import tempfile
-
 import psycopg
 import pytest
 
-from sharded import PG_HOST, SUPERUSER, USER, _connect
-from test_sharded_crash_recovery import free_port, pg_bin, wait_for
-from utils import PgcatProcess
+from sharded import PG_HOST, SUPERUSER, USER
+from utils import PgcatProcess, TempPostgres, wait_for
 
 PORT = 6598
 
@@ -54,46 +48,26 @@ CREATE RULE events_rule AS ON INSERT TO events
 ORIGINAL = "timestamptz '2020-01-01 00:00:00+00' + customer_id * interval '1 day'"
 
 
-class Postgres:
-    """A Postgres of its own, with logical replication."""
-
-    def __init__(self):
-        self.bin = pg_bin()
-        self.data = tempfile.mkdtemp(prefix="pgcat-reshard-")
-        self.port = free_port()
-        try:
-            self.pg("initdb", "-D", self.data, "-U", SUPERUSER, "--auth=trust", "--locale=C", "-E", "UTF8")
-            with open(os.path.join(self.data, "postgresql.conf"), "a") as conf:
-                conf.write(
-                    f"listen_addresses = '{PG_HOST}'\nport = {self.port}\n"
-                    "unix_socket_directories = ''\nwal_level = logical\n"
-                    "max_replication_slots = 10\nmax_wal_senders = 10\nfsync = off\n"
-                )
-            self.pg("pg_ctl", "-D", self.data, "-l", os.path.join(self.data, "log"), "-w", "start")
-            with self.connect("postgres", user=SUPERUSER) as admin:
-                admin.execute(f"CREATE ROLE {USER} LOGIN REPLICATION PASSWORD '{USER}'")
-                admin.execute(f"CREATE ROLE {OWNER} LOGIN SUPERUSER PASSWORD '{OWNER}'")
-                self.version = admin.info.server_version
-        except BaseException:
-            self.remove()
-            raise
-
-    def pg(self, tool, *args):
-        done = subprocess.run([os.path.join(self.bin, tool), *args], capture_output=True, text=True)
-        assert done.returncode == 0, f"{tool} failed ({done.returncode}):\n{done.stdout}{done.stderr}"
-
-    def connect(self, dbname, **kwargs):
-        return _connect(dbname, port=self.port, **kwargs)
-
-    def remove(self):
-        subprocess.run([os.path.join(self.bin, "pg_ctl"), "-D", self.data, "-m", "immediate", "stop"],
-                       capture_output=True)
-        shutil.rmtree(self.data, ignore_errors=True)
+LOGICAL_CONF = """
+wal_level = logical
+max_replication_slots = 10
+max_wal_senders = 10
+fsync = off
+"""
 
 
 @pytest.fixture(scope="module")
 def postgres():
-    postgres = Postgres()
+    postgres = TempPostgres(
+        conf=LOGICAL_CONF,
+        prefix="pgcat-reshard-",
+        superuser=SUPERUSER,
+        user=USER,
+        init_sql=[
+            f"CREATE ROLE {USER} LOGIN REPLICATION PASSWORD '{USER}'",
+            f"CREATE ROLE {OWNER} LOGIN SUPERUSER PASSWORD '{OWNER}'",
+        ],
+    )
     yield postgres
     postgres.remove()
 

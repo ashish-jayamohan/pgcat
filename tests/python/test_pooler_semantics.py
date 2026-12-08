@@ -22,7 +22,8 @@ import psycopg2
 import pytest
 
 import utils
-from test_psql_scenarios import PSQL
+
+PSQL = utils.find_psql()
 
 PORT = 6451
 PG = "postgres://postgres:postgres@127.0.0.1:5432/shard0"

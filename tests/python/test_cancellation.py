@@ -20,9 +20,7 @@ def cancel_listener(request, tmp_path):
     binary = utils.PGCAT_BINARY
     backend_port = int(os.environ.get("PGCAT_TEST_POSTGRES_PORT", "5432"))
     backend_password = os.environ.get("PGCAT_TEST_POSTGRES_PASSWORD", "postgres")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = utils.free_port()
 
     tls_config = ""
     context = None
