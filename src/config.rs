@@ -1200,15 +1200,38 @@ impl Reshard {
     }
 }
 
+/// Marker for a removed TOML setting that accepts any value during
+/// deserialization so validation can reject it with a clear error instead of
+/// serde ignoring the unknown key silently.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct RemovedSetting;
+
+impl<'de> serde::Deserialize<'de> for RemovedSetting {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(RemovedSetting)
+    }
+}
+
 /// Shard configuration.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Hash, Eq)]
 pub struct Shard {
     pub database: String,
     pub servers: Vec<ServerConfig>,
+    #[serde(default, skip_serializing)]
+    pub mirrors: Option<RemovedSetting>,
 }
 
 impl Shard {
     pub fn validate(&self) -> Result<(), Error> {
+        if self.mirrors.is_some() {
+            error!(
+                "mirrors is no longer supported: remove it from shard '{}'",
+                self.database
+            );
+            return Err(Error::BadConfig);
+        }
+
         // We use addresses as unique identifiers,
         // let's make sure they are unique in the config as well.
         let mut dup_check = HashSet::new();
@@ -1254,6 +1277,7 @@ impl Default for Shard {
                 port: 5432,
                 role: Role::Primary,
             }],
+            mirrors: None,
         }
     }
 }
@@ -2109,6 +2133,17 @@ impl Config {
                 }
             }
 
+            let new_shards = pool.reshard.iter().flat_map(|reshard| &reshard.shards);
+            for (shard_idx, shard) in pool.shards.iter().chain(new_shards) {
+                if shard.mirrors.is_some() {
+                    error!(
+                        "mirrors is no longer supported: remove it from shard {} of pool {}",
+                        shard_idx, name
+                    );
+                    return Err(Error::BadConfig);
+                }
+            }
+
             if let Err(err) = pool.validate_with_plugins(self.plugins.as_ref(), plugins) {
                 error!("Error in pool {{ {} }}", name);
                 return Err(err);
@@ -2643,6 +2678,7 @@ mod test {
         let shard = Shard {
             database: "test".to_string(),
             servers: vec![],
+            mirrors: None,
         };
         assert!(shard.validate().is_err());
     }
@@ -2663,6 +2699,7 @@ mod test {
                     role: Role::Primary,
                 },
             ],
+            mirrors: None,
         };
         assert!(shard.validate().is_err());
     }
@@ -2683,8 +2720,36 @@ mod test {
                     role: Role::Primary,
                 },
             ],
+            mirrors: None,
         };
         assert!(shard.validate().is_err());
+    }
+
+    #[test]
+    fn test_config_rejects_removed_shard_mirrors() {
+        let base = r#"
+[general]
+admin_username = "admin"
+admin_password = "admin"
+
+[pools.test_db.users.0]
+username = "postgres"
+password = "postgres"
+pool_size = 5
+
+[pools.test_db.shards.0]
+database = "postgres"
+servers = [["127.0.0.1", 5432, "primary"]]
+"#;
+
+        let mut valid: Config = toml::from_str(base).unwrap();
+        assert!(valid.validate().is_ok());
+
+        for mirrors_line in [r#"mirrors = [["127.0.0.1", 5433, 0]]"#, "mirrors = []"] {
+            let mut with_mirrors: Config =
+                toml::from_str(&format!("{base}{mirrors_line}\n")).unwrap();
+            assert_eq!(with_mirrors.validate(), Err(Error::BadConfig));
+        }
     }
 
     // ==================== Pool Tests ====================
