@@ -7,7 +7,6 @@ expects no span for, then a sampled one, waits for the sampled one's span and
 checks that nothing else came before it: no fixed sleeps."""
 
 import os
-import socket
 import struct
 import time
 

@@ -16,8 +16,9 @@ from contextlib import contextmanager
 
 import pytest
 
+import utils
 from sharded import SCHEMA, SHARDS, Sharded, rows, running
-from utils import frontend, raw_connection, wait_for
+from utils import frontend, raw_connection
 
 
 HELD = 4242
@@ -33,6 +34,11 @@ CREATE CONSTRAINT TRIGGER held_back AFTER UPDATE ON customers
 
 UPDATE = "UPDATE customers SET balance = balance + 1"
 LAST = SHARDS - 1
+
+
+def wait_for(condition, seconds=5):
+    """`utils.wait_for` with the five second limit these tests were written with."""
+    return utils.wait_for(condition, seconds)
 
 
 def started(statement_timeout=0):
