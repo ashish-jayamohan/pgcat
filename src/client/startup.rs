@@ -6,7 +6,6 @@ use crate::errors::{ClientIdentifier, Error};
 use crate::held_replies::HeldReplies;
 use crate::identity::unreadable_session;
 use bytes::{Buf, BufMut, BytesMut};
-use futures::future::join_all;
 use futures::FutureExt;
 use log::{debug, error, info, trace, warn};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -27,7 +26,7 @@ use crate::plugins::response::ResponseRewriter;
 use crate::plugins::statement_plans::StatementPlans;
 use crate::plugins::{BatchState, UNSUPPORTED};
 use crate::pool::{get_pool, ClientServerMap};
-use crate::server::{Server, ServerParameters};
+use crate::server::ServerParameters;
 use crate::sql_observer::Snap;
 use crate::startup_settings::{self, StartupSettings};
 use crate::stats::ClientStats;
@@ -948,40 +947,5 @@ where
             batch_shard: None,
             query_plan: None,
         })
-    }
-
-    /// Sends a CancelRequest to every server that the client with this
-    /// client's process ID and secret key holds. That is the client itself
-    /// after a statement timeout, or the client named by a cancel request.
-    pub(super) async fn cancel_claimed(&self) -> Result<(), Error> {
-        let servers = {
-            let guard = self.client_server_map.lock();
-
-            // The servers are copied so the lock is held only briefly.
-            match guard.get(&(self.process_id, self.secret_key)) {
-                Some(servers) if !servers.is_empty() => servers.clone(),
-
-                // No client has this key, or it holds no server. As in
-                // Postgres, nothing is sent back.
-                _ => return Ok(()),
-            }
-        };
-
-        // As the protocol requires, each CancelRequest goes on a new
-        // connection to the server, with the server's own process ID and
-        // secret key, and nothing else is sent on it.
-        let cancels =
-            servers
-                .into_iter()
-                .map(|(process_id, secret_key, address, port)| async move {
-                    Server::cancel(&address, port, process_id, secret_key).await
-                });
-        let mut result = Ok(());
-        for outcome in join_all(cancels).await {
-            if let Err(err) = outcome {
-                result = Err(err);
-            }
-        }
-        result
     }
 }

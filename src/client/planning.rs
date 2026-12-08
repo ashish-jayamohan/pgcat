@@ -27,8 +27,8 @@ use crate::sql_observer::{self, Gap, QueryAdmission, Snap};
 use crate::startup_settings;
 use crate::trace_context;
 
-use super::identity::tenant_parameter_error;
-use super::scatter::{Copied, Part, Scatter};
+use super::caller::tenant_parameter_error;
+use super::fan_out::{Copied, Part, Scatter};
 use super::{
     is_lock_release, is_transaction_begin, is_transaction_end, stale_plan_error, Client,
     LocalStatement, ANOTHER_SHARD, NEEDS_EVERY_ROW, NOT_ALONE, NOT_COPY_ROWS, NOT_ROWS_WITH_KEYS,

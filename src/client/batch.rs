@@ -462,4 +462,32 @@ where
         self.response_message_queue_buffer.clear();
         self.response_rewriter.reset();
     }
+
+    /// Packs the IN-list values of the batch's Binds into arrays, for Binds
+    /// whose statements the server has with their IN lists rewritten as
+    /// arrays (`in_lists`). This runs last, because whatever reads a Bind
+    /// before it is sent must read the client's own values. Returns why a
+    /// Bind's values can't be packed.
+    pub(super) fn pack_in_lists(&mut self) -> Result<Option<&'static str>, Error> {
+        for data in self.extended_protocol_data_buffer.iter_mut() {
+            let ExtendedProtocolData::Bind {
+                data,
+                metadata: Some((_, parse, _)),
+                lists,
+                ..
+            } = data
+            else {
+                continue;
+            };
+            let Some(lists) = lists.take() else {
+                continue;
+            };
+            let bind: Bind = (&*data).try_into()?;
+            match lists.pack(&bind.params(), &parse.types()) {
+                Ok(params) => *data = bind.with_params(params).try_into()?,
+                Err(why) => return Ok(Some(why)),
+            }
+        }
+        Ok(None)
+    }
 }

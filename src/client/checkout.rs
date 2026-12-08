@@ -4,6 +4,7 @@
 use crate::errors::Error;
 use crate::identity::Identity;
 use bytes::BytesMut;
+use futures::future::join_all;
 use log::{debug, error, warn};
 
 use crate::config::{Address, Role};
@@ -384,5 +385,40 @@ where
     pub fn release(&self) {
         let mut guard = self.client_server_map.lock();
         guard.remove(&(self.process_id, self.secret_key));
+    }
+
+    /// Sends a CancelRequest to every server that the client with this
+    /// client's process ID and secret key holds. That is the client itself
+    /// after a statement timeout, or the client named by a cancel request.
+    pub(super) async fn cancel_claimed(&self) -> Result<(), Error> {
+        let servers = {
+            let guard = self.client_server_map.lock();
+
+            // The servers are copied so the lock is held only briefly.
+            match guard.get(&(self.process_id, self.secret_key)) {
+                Some(servers) if !servers.is_empty() => servers.clone(),
+
+                // No client has this key, or it holds no server. As in
+                // Postgres, nothing is sent back.
+                _ => return Ok(()),
+            }
+        };
+
+        // As the protocol requires, each CancelRequest goes on a new
+        // connection to the server, with the server's own process ID and
+        // secret key, and nothing else is sent on it.
+        let cancels =
+            servers
+                .into_iter()
+                .map(|(process_id, secret_key, address, port)| async move {
+                    Server::cancel(&address, port, process_id, secret_key).await
+                });
+        let mut result = Ok(());
+        for outcome in join_all(cancels).await {
+            if let Err(err) = outcome {
+                result = Err(err);
+            }
+        }
+        result
     }
 }

@@ -57,21 +57,21 @@ use crate::stats::{ClientStats, ServerStats};
 use crate::trace_context;
 
 mod batch;
+mod caller;
 mod checkout;
 mod cross_shard;
 mod extended;
+mod fan_out;
 mod hooks;
-mod identity;
 mod message_loop;
 mod planning;
 mod refuse;
-mod scatter;
 mod server_io;
 mod startup;
 #[cfg(test)]
 mod tests;
 
-use identity::{identity_row_description, next_id_row_description, IdentityAction};
+use caller::{identity_row_description, next_id_row_description, IdentityAction};
 pub use startup::{client_entrypoint, startup_tls};
 
 /// Numbers the names pgcat gives the prepared statements it creates on

@@ -15,7 +15,7 @@ use crate::pool::ConnectionPool;
 use crate::query_router::{QueryRouter, Route};
 use crate::sql_observer::{self, BindKey, SqlObserver};
 
-use super::identity::{caller_of, identity_show_row, next_id_rows, IdentityAction};
+use super::caller::{caller_of, identity_show_row, next_id_rows, IdentityAction};
 use super::{stale_plan_error, unknown_statement_error, Client, LocalStatement};
 
 impl<S, T> Client<S, T>

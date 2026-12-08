@@ -18,7 +18,7 @@ use crate::query_router::{Command, QueryRouter, Route};
 use crate::sql_observer::Gap;
 use crate::trace_context;
 
-use super::identity::span_caller;
+use super::caller::span_caller;
 use super::{
     held_settings, idle_in_transaction, Client, FreshPortals, ABORTED, IDLE_IN_TRANSACTION,
     IN_FAILED_TRANSACTION, NOT_ON_EVERY_SHARD, NO_SHARD, READY_FOR_QUERY_SIZE, SYNC_BYTES,
