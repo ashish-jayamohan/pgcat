@@ -388,6 +388,7 @@ impl Local {
                     checked::cut_varchar(&mut statement);
                     checked::refuse_char(&statement)?;
                     rewrite_outer_using(&mut statement)?;
+                    refuse_outer_using(&statement)?;
                     let plan = match state.statement_to_plan(statement.clone()).await {
                         // Two columns of one name, which only DataFusion minds.
                         Err(error) if error.to_string().contains("unique expression names") => {
@@ -1385,6 +1386,69 @@ fn strip_c_collation(statement: &mut datafusion::sql::parser::Statement) {
 ///
 /// `SELECT *` over such a join is refused: its columns would have to be
 /// listed to merge them, and DataFusion's would be wrong.
+/// Refuses a RIGHT or FULL join with USING or NATURAL that is still one
+/// after `rewrite_outer_using`, as in parentheses, in a set operation inside
+/// another, or in a subquery of an expression. DataFusion's answer would
+/// have the left side's columns, which are NULL where only the right side
+/// has the row.
+fn refuse_outer_using(statement: &datafusion::sql::parser::Statement) -> Result<()> {
+    use datafusion::sql::sqlparser::ast::{self as sqla, Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    fn outer(joins: &[sqla::Join]) -> bool {
+        joins.iter().any(|join| match &join.join_operator {
+            sqla::JoinOperator::RightOuter(constraint)
+            | sqla::JoinOperator::Right(constraint)
+            | sqla::JoinOperator::FullOuter(constraint) => matches!(
+                constraint,
+                sqla::JoinConstraint::Using(_) | sqla::JoinConstraint::Natural
+            ),
+            _ => false,
+        })
+    }
+    // A set operation's sides aren't queries of their own, which the
+    // visitor would see: they're looked into here.
+    fn in_body(body: &sqla::SetExpr) -> bool {
+        match body {
+            sqla::SetExpr::Select(select) => select.from.iter().any(|from| outer(&from.joins)),
+            sqla::SetExpr::SetOperation { left, right, .. } => in_body(left) || in_body(right),
+            _ => false,
+        }
+    }
+    struct Joins;
+    impl Visitor for Joins {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &sqla::Query) -> ControlFlow<()> {
+            match in_body(&query.body) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &sqla::TableFactor) -> ControlFlow<()> {
+            match factor {
+                sqla::TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } if outer(&table_with_joins.joins) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    let datafusion::sql::parser::Statement::Statement(statement) = statement else {
+        return Ok(());
+    };
+    if statement.visit(&mut Joins).is_break() {
+        return plan_err!(
+            "a RIGHT or FULL JOIN with USING or NATURAL is not supported across shards in \
+             parentheses, in a set operation of more than two queries or in a subquery of an \
+             expression: join with ON"
+        );
+    }
+    Ok(())
+}
+
 fn rewrite_outer_using(statement: &mut datafusion::sql::parser::Statement) -> Result<()> {
     use datafusion::sql::sqlparser::ast as sqla;
 
@@ -3452,6 +3516,31 @@ mod tests {
                 assert!(why.starts_with(&with_sqlstate(UNSUPPORTED, "")), "{why}");
                 assert!(why.contains("NATURAL"), "{why}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outer_join_using_that_isnt_rewritten_is_refused() {
+        // Each of these had the left side's NULL where only the right side
+        // has the row: DataFusion answered [both, NULL] for the first, where
+        // Postgres answers [both, right_only].
+        let cols = [("tag", TEXT_OID, -1)];
+        for sql in [
+            "SELECT tag FROM (a RIGHT JOIN b USING (tag)) ORDER BY 1",
+            "SELECT tag FROM (a NATURAL FULL JOIN b) ORDER BY 1",
+            "SELECT tag FROM a RIGHT JOIN b USING (tag) UNION ALL SELECT 'x' UNION ALL SELECT 'y'",
+            "SELECT 'x' AS tag WHERE 'right_only' IN (SELECT tag FROM a RIGHT JOIN b USING (tag))",
+            "SELECT (SELECT max(tag) FROM a FULL JOIN b USING (tag)) AS tag",
+            "SELECT 'x' AS tag WHERE EXISTS (SELECT 1 FROM a NATURAL RIGHT JOIN b)",
+        ] {
+            let said = [("tag", TEXT_OID, -1)];
+            let mut local = described(local(sql, MEMORY), &said);
+            local.ask().await;
+            reply(&mut local, [columns(&cols), columns(&cols)]).unwrap();
+            assert_eq!(local.ask().await, [], "{sql}");
+            let why = answer(&mut local).await.unwrap_err();
+            assert!(why.starts_with(&with_sqlstate(UNSUPPORTED, "")), "{why}");
+            assert!(why.contains("join with ON"), "{sql}: {why}");
         }
     }
 
