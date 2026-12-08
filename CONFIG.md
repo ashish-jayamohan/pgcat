@@ -824,10 +824,10 @@ default: 5000 # milliseconds
 ```
 
 Longest a plugin may take on one statement, waiting for a free hook slot (see
-`plugin_hook_concurrency`) included. Must be greater than 0. A plugin that takes longer fails the statement with `PH001`
+`plugin_hook_concurrency`) included. A plugin that takes longer fails the statement with `PH001`
 (`PH002` if it never got a slot), instead of holding the client's connection. The same bound
 applies to a configured plugin verifying a `SET PGCAT_IDENTITY` token: the `SET` fails with
-`PH001` or `PH002`, and the previous identity is cleared.
+`PH001` or `PH002`, and the previous identity is cleared. Must be greater than 0.
 
 ### identity_required_for_plugins
 ```
@@ -1578,7 +1578,7 @@ path: pools.<pool_name>.idle_timeout
 default: 40000
 ```
 
-Idle timeout can be overwritten in the pool
+Idle timeout can be overwritten in the pool. Must be greater than 0.
 
 ### connect_timeout
 ```
@@ -1586,7 +1586,7 @@ path: pools.<pool_name>.connect_timeout
 default: 3000
 ```
 
-Connect timeout can be overwritten in the pool
+Connect timeout can be overwritten in the pool. Must be greater than 0.
 
 ## `pools.<pool_name>.users.<user_index>` Section
 
@@ -1679,6 +1679,8 @@ If unset, uses the `connect_timeout` defined globally.
 
 ## `pools.<pool_name>.shards.<shard_index>` Section
 
+Each pool must define at least one shard.
+
 ### servers
 ```
 path: pools.<pool_name>.shards.<shard_index>.servers
@@ -1769,7 +1771,7 @@ path: pools.<pool_name>.reshard.shards.<shard_index>
 ```
 
 The new shards, written like the pool's [`shards`](#poolspool_nameshardsshard_index-section):
-`servers` and `database` for each.
+`servers` and `database` for each. Must define at least one shard.
 
 ### Moving a pool to new shards
 

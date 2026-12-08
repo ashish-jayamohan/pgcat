@@ -245,7 +245,12 @@ impl User {
         AuthType::MD5
     }
 
+    #[cfg(test)]
     fn validate(&self) -> Result<(), Error> {
+        self.validate_in_pool(None)
+    }
+
+    fn validate_in_pool(&self, pool_name: Option<&str>) -> Result<(), Error> {
         if let Some(min_pool_size) = self.min_pool_size {
             if min_pool_size > self.pool_size {
                 error!(
@@ -262,7 +267,13 @@ impl User {
             (self.server_lifetime, "server_lifetime"),
         ] {
             if value == Some(0) {
-                error!("user '{}' {} must be greater than 0", self.username, name);
+                match pool_name {
+                    Some(pool) => error!(
+                        "pool '{}' user '{}' {} must be greater than 0",
+                        pool, self.username, name
+                    ),
+                    None => error!("user '{}' {} must be greater than 0", self.username, name),
+                }
                 return Err(Error::BadConfig);
             }
         }
@@ -891,6 +902,15 @@ impl Pool {
         global_plugins: Option<&Plugins>,
         plugins: &PluginRegistry,
     ) -> Result<(), Error> {
+        self.validate_inner(None, global_plugins, plugins)
+    }
+
+    fn validate_inner(
+        &mut self,
+        pool_name: Option<&str>,
+        global_plugins: Option<&Plugins>,
+        plugins: &PluginRegistry,
+    ) -> Result<(), Error> {
         if let Some(ref mut own) = self.plugins {
             plugins.load_sections(own)?;
             if let Some(ref access) = own.table_access {
@@ -950,13 +970,19 @@ impl Pool {
             (self.server_lifetime, "server_lifetime"),
         ] {
             if value == Some(0) {
-                error!("{} must be greater than 0", name);
+                match pool_name {
+                    Some(pool) => error!("pool '{}' {} must be greater than 0", pool, name),
+                    None => error!("{} must be greater than 0", name),
+                }
                 return Err(Error::BadConfig);
             }
         }
 
         if self.plugin_hook_timeout == 0 {
-            error!("plugin_hook_timeout must be greater than 0");
+            match pool_name {
+                Some(pool) => error!("pool '{}' plugin_hook_timeout must be greater than 0", pool),
+                None => error!("plugin_hook_timeout must be greater than 0"),
+            }
             return Err(Error::BadConfig);
         }
 
@@ -1041,7 +1067,7 @@ impl Pool {
         }
 
         for user in self.users.values() {
-            user.validate()?;
+            user.validate_in_pool(pool_name)?;
         }
 
         if self.db_activity_based_routing {
@@ -2133,18 +2159,7 @@ impl Config {
                 }
             }
 
-            let new_shards = pool.reshard.iter().flat_map(|reshard| &reshard.shards);
-            for (shard_idx, shard) in pool.shards.iter().chain(new_shards) {
-                if shard.mirrors.is_some() {
-                    error!(
-                        "mirrors is no longer supported: remove it from shard {} of pool {}",
-                        shard_idx, name
-                    );
-                    return Err(Error::BadConfig);
-                }
-            }
-
-            if let Err(err) = pool.validate_with_plugins(self.plugins.as_ref(), plugins) {
+            if let Err(err) = pool.validate_inner(Some(name), self.plugins.as_ref(), plugins) {
                 error!("Error in pool {{ {} }}", name);
                 return Err(err);
             }
@@ -3053,11 +3068,9 @@ servers = [["127.0.0.1", 5432, "primary"]]
 
     #[test]
     fn test_pool_rejects_zero_shards() {
-        for default_shard in [
-            DefaultShard::Shard(0),
-            DefaultShard::Random,
-            DefaultShard::RandomHealthy,
-        ] {
+        // DefaultShard::Shard(0) is already caught by the shard-index bounds
+        // check, so test the non-indexed modes and reshard.shards directly.
+        for default_shard in [DefaultShard::Random, DefaultShard::RandomHealthy] {
             let mut pool = Pool {
                 default_shard,
                 shards: BTreeMap::new(),
