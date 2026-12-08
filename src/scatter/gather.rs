@@ -440,8 +440,12 @@ impl Gather {
 /// Why a statement that writes the same rows on every shard fails: two
 /// shards' ends of their replies to it say they didn't.
 fn differ(one: &[u8], other: &[u8]) -> String {
-    let did = |end: &[u8]| match end[0] {
-        b'C' => String::from_utf8_lossy(&end[5..end.len() - 1]).to_string(),
+    // A shard's CommandComplete may lack its tag or its terminator.
+    let did = |end: &[u8]| match end.first() {
+        Some(b'C') => {
+            let tag = end.get(5..).unwrap_or_default();
+            String::from_utf8_lossy(tag.strip_suffix(b"\0").unwrap_or(tag)).to_string()
+        }
         _ => "more rows".to_string(),
     };
     format!(
@@ -1440,5 +1444,14 @@ pub(super) mod tests {
                 Some(special)
             );
         }
+    }
+
+    #[test]
+    fn a_short_command_complete_says_what_it_can() {
+        let short = b"C\0\0\0\x04";
+        let unterminated = b"C\0\0\0\x0aINSERT 0 1";
+        let why = differ(short, unterminated);
+        assert!(why.ends_with("one did  and another INSERT 0 1"), "{why}");
+        assert!(differ(b"", b"").ends_with("more rows and another more rows"));
     }
 }

@@ -479,7 +479,7 @@ impl Local {
     }
 
     fn take(&mut self, message: &[u8]) -> Result<()> {
-        match message[0] {
+        match *message.first().ok_or_else(|| unreadable(()))? {
             // A shard describes the prepared statement.
             b't' => {
                 if let Some(bound) = &mut self.bound {
