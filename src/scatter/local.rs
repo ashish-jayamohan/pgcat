@@ -5,10 +5,11 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -57,6 +58,9 @@ use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 use datafusion::sql::unparser::Unparser;
 use futures::StreamExt;
 use parking_lot::Mutex;
+use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use super::avg::{read_as_numbers, Avg, Round};
 use super::checked;
@@ -132,7 +136,7 @@ pub struct Local {
     /// Whether any result batch has already been returned to the client.
     sent_rows: bool,
     /// Its answer, once every read has its rows.
-    answer: Option<SendableRecordBatchStream>,
+    answer: Option<Answer>,
     /// What the client gets ahead of the answer's next rows.
     description: BytesMut,
     /// Why it has no answer, until the client is told.
@@ -349,58 +353,76 @@ impl Local {
                 if self.zone.is_none() {
                     return plan_err!("pgcat doesn't read the session's TimeZone");
                 }
-                let mut statement = state.sql_to_statement(&self.sql, &Dialect::PostgreSQL)?;
-                refuse_unconstrained_numeric_casts(&statement)?;
-                strip_c_collation(&mut statement);
-                checked::cut_varchar(&mut statement);
-                checked::refuse_char(&statement)?;
-                rewrite_outer_using(&mut statement);
-                let plan = match state.statement_to_plan(statement.clone()).await {
-                    // Two columns of one name, which only DataFusion minds.
-                    Err(error) if error.to_string().contains("unique expression names") => {
-                        state
-                            .statement_to_plan(checked::named_apart(statement))
-                            .await?
+                // Planning takes time and CPU for a large statement, so it
+                // runs on the engine's runtime and not on the one that serves
+                // every client's socket.
+                let (sql, state) = (self.sql.clone(), state.clone());
+                let params = self.params()?;
+                let fetch = self.bound.as_ref().and_then(|bound| bound.fetch);
+                let planned = on_engine(async move {
+                    let mut statement = state.sql_to_statement(&sql, &Dialect::PostgreSQL)?;
+                    refuse_unconstrained_numeric_casts(&statement)?;
+                    strip_c_collation(&mut statement);
+                    checked::cut_varchar(&mut statement);
+                    checked::refuse_char(&statement)?;
+                    rewrite_outer_using(&mut statement);
+                    let plan = match state.statement_to_plan(statement.clone()).await {
+                        // Two columns of one name, which only DataFusion minds.
+                        Err(error) if error.to_string().contains("unique expression names") => {
+                            state
+                                .statement_to_plan(checked::named_apart(statement))
+                                .await?
+                        }
+                        plan => plan?,
+                    };
+                    let plan = checked::literals(plan)?;
+                    let mut plan = plan.with_param_values(params)?;
+                    plan = read_as_numbers(plan)?;
+                    plan = round_int_casts(plan)?;
+                    plan = guard_unconstrained_numeric(plan)?;
+                    plan = checked::arithmetic(plan)?;
+                    plan = guard_numeric_arithmetic(plan)?;
+                    plan = guard_intervals_and_numeric_scale(plan)?;
+                    plan = local_times(plan, state.config_options())?;
+                    if let Some(rows) = fetch {
+                        plan = LogicalPlanBuilder::from(plan)
+                            .limit(0, Some(rows))?
+                            .build()?;
                     }
-                    plan => plan?,
-                };
-                let plan = checked::literals(plan)?;
-                let mut plan = plan.with_param_values(self.params()?)?;
-                plan = read_as_numbers(plan)?;
-                plan = round_int_casts(plan)?;
-                plan = guard_unconstrained_numeric(plan)?;
-                plan = checked::arithmetic(plan)?;
-                plan = guard_numeric_arithmetic(plan)?;
-                plan = guard_intervals_and_numeric_scale(plan)?;
-                plan = local_times(plan, state.config_options())?;
-                if let Some(rows) = self.bound.as_ref().and_then(|bound| bound.fetch) {
-                    plan = LogicalPlanBuilder::from(plan)
-                        .limit(0, Some(rows))?
-                        .build()?;
-                }
-                SQLOptions::new()
-                    .with_allow_ddl(false)
-                    .with_allow_dml(false)
-                    .with_allow_statements(false)
-                    .verify_plan(&plan)?;
-                self.plan.insert(state.optimize(&plan)?)
+                    SQLOptions::new()
+                        .with_allow_ddl(false)
+                        .with_allow_dml(false)
+                        .with_allow_statements(false)
+                        .verify_plan(&plan)?;
+                    state.optimize(&plan)
+                })
+                .await?;
+                self.plan.insert(planned)
             }
         };
         // Before DataFusion runs, spill any leftover in-memory batches once
         // spilling has started so operators get the full memory budget, and
         // switch equijoins to SortMergeJoin so they can spill too.
+        // Spilling writes files, so it runs on a thread that may block.
         if self.asked.is_empty() && self.disk_limit > 0 {
-            let mut reads = self.reads.lock();
-            if reads.values().any(|read| !read.spilled.is_empty()) {
-                spill_buffered(self.context.runtime_env(), &mut reads)?;
+            let (reads, env) = (self.reads.clone(), self.context.runtime_env());
+            let spilled = on_engine_blocking(move || {
+                let mut reads = reads.lock();
+                let spilling = reads.values().any(|read| !read.spilled.is_empty());
+                if spilling {
+                    spill_buffered(env, &mut reads)?;
+                }
+                Ok(spilling)
+            })
+            .await?;
+            if spilled {
                 self.kept = 0;
                 self.memory.try_resize(0)?;
                 self.spill_joins.store(true, Ordering::Relaxed);
             }
         }
         // Planning how it runs finds the reads it makes (`Remote::scan`).
-        let planner = state.query_planner();
-        let plan = planner.create_physical_plan(plan, &state).await?;
+        let plan = physical_plan(plan.clone(), state).await?;
 
         let mut asked = vec![];
         for (sql, read) in self.reads.lock().iter_mut() {
@@ -422,7 +444,7 @@ impl Local {
                 self.description = BytesMut::from(&RowDescription { fields });
             }
             tracing::debug!("datafusion execute");
-            self.answer = Some(execute_stream(plan, self.context.task_ctx())?);
+            self.answer = Some(Answer::start(plan, self.context.task_ctx()));
         }
         Ok(asked)
     }
@@ -550,7 +572,10 @@ impl Local {
         // when spilling is enabled, leaving the rest for DataFusion operators.
         if self.disk_limit > 0 && self.kept + size > self.memory_limit / 4 {
             reads.get_mut(sql).unwrap().rows.push(batch);
-            spill_buffered(self.context.runtime_env(), &mut reads)?;
+            // A shard's reply is read synchronously, so the files are
+            // written here, but not on a thread that other clients wait for.
+            let env = self.context.runtime_env();
+            blocking(|| spill_buffered(env, &mut reads))?;
             self.kept = 0;
             self.memory.try_resize(0)?;
         } else {
@@ -591,7 +616,6 @@ impl Local {
                 // The first batch failed with OOM before any row went to the
                 // client: drop the hash-join plan, spill buffered shard rows,
                 // and retry once with SortMergeJoin enabled.
-                self.answer = None;
                 let Some(batch) = self.retry_spilling().await.map_err(failure)? else {
                     self.answer = None;
                     return Ok(Some((reply, 0)));
@@ -613,23 +637,21 @@ impl Local {
     }
 
     async fn retry_spilling(&mut self) -> Result<Option<RecordBatch>> {
-        {
-            let mut reads = self.reads.lock();
-            spill_buffered(self.context.runtime_env(), &mut reads)?;
+        // The failed answer gives back its memory once its task has ended.
+        if let Some(answer) = self.answer.take() {
+            answer.stop().await;
         }
+        let (reads, env) = (self.reads.clone(), self.context.runtime_env());
+        on_engine_blocking(move || spill_buffered(env, &mut reads.lock())).await?;
         self.kept = 0;
         self.memory.try_resize(0)?;
         let Some(logical) = &self.plan else {
             return Ok(None);
         };
-        let state = self.context.state();
-        let physical = state
-            .query_planner()
-            .create_physical_plan(logical, &state)
-            .await?;
-        let mut stream = execute_stream(physical, self.context.task_ctx())?;
-        let batch = stream.next().await.transpose()?;
-        self.answer = Some(stream);
+        let physical = physical_plan(logical.clone(), self.context.state()).await?;
+        let mut answer = Answer::start(physical, self.context.task_ctx());
+        let batch = answer.next().await.transpose()?;
+        self.answer = Some(answer);
         Ok(batch)
     }
 
@@ -720,6 +742,146 @@ impl Local {
             written(&column, said.type_oid, format)
         });
         columns.collect()
+    }
+}
+
+/// The runtime that plans and runs the statements DataFusion answers. It is
+/// apart from the runtime that serves every client's and server's socket, so
+/// that a statement that takes long to plan, sort or join doesn't keep that
+/// runtime's threads from other clients.
+fn engine() -> &'static Runtime {
+    static ENGINE: OnceLock<Runtime> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(2, |threads| threads.get());
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name(ENGINE_THREAD)
+            // As much stack as the threads of pgcat's own runtime have: a
+            // statement that nests its subqueries takes much of it.
+            .thread_stack_size(if cfg!(debug_assertions) {
+                8 << 20
+            } else {
+                2 << 20
+            })
+            .enable_all()
+            .build()
+            .expect("the query engine's runtime can't start")
+    })
+}
+
+/// The name of the engine runtime's threads.
+const ENGINE_THREAD: &str = "pgcat-engine";
+
+/// A task on another runtime, which ends if what waits for it is dropped,
+/// as when the client goes away.
+struct Task<T>(JoinHandle<T>);
+
+impl<T> Drop for Task<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// What a task's end was, as an error if it panicked.
+fn ended<T>(result: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
+    result.map_err(|error| DataFusionError::External(Box::new(error)))?
+}
+
+/// Runs `work` on the engine's runtime, and waits for it without blocking
+/// the caller's.
+async fn on_engine<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let mut task = Task(engine().spawn(work));
+    ended((&mut task.0).await)
+}
+
+/// Runs `work`, which blocks, on the engine's threads for blocking work, and
+/// waits for it without blocking the caller's runtime.
+async fn on_engine_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let mut task = Task(engine().spawn_blocking(work));
+    ended((&mut task.0).await)
+}
+
+/// Runs `work`, which blocks, from synchronous code on the caller's runtime.
+/// On a runtime of several threads, the thread hands its other tasks to
+/// another one first, so they don't wait. A runtime of one thread (as in a
+/// test) can't, and just runs it.
+fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
+/// How `plan` runs, planned on the engine's runtime.
+async fn physical_plan(
+    plan: LogicalPlan,
+    state: datafusion::execution::SessionState,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    on_engine(async move {
+        let planner = state.query_planner();
+        planner.create_physical_plan(&plan, &state).await
+    })
+    .await
+}
+
+/// The batches of an answer, as a task on the engine's runtime computes
+/// them. The task computes one batch ahead of what the client was sent, and
+/// ends when the answer is dropped.
+struct Answer {
+    batches: mpsc::Receiver<Result<RecordBatch>>,
+    task: Option<Task<()>>,
+}
+
+impl Answer {
+    fn start(plan: Arc<dyn ExecutionPlan>, context: Arc<TaskContext>) -> Answer {
+        let (sender, batches) = mpsc::channel(1);
+        let task = engine().spawn(async move {
+            let mut stream = match execute_stream(plan, context) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    let _ = sender.send(Err(error)).await;
+                    return;
+                }
+            };
+            // After an error there is no next batch: the stream is dropped
+            // at once, and gives back its memory.
+            while let Some(batch) = stream.next().await {
+                let failed = batch.is_err();
+                if sender.send(batch).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Answer {
+            batches,
+            task: Some(Task(task)),
+        }
+    }
+
+    /// The next batch. `None` after the last.
+    async fn next(&mut self) -> Option<Result<RecordBatch>> {
+        if let Some(batch) = self.batches.recv().await {
+            return Some(batch);
+        }
+        // The task ended without another batch: it had sent the last, or
+        // it panicked, which isn't the end of the rows.
+        let mut task = self.task.take()?;
+        match (&mut task.0).await {
+            Err(error) if error.is_panic() => Some(Err(DataFusionError::External(Box::new(error)))),
+            _ => None,
+        }
+    }
+
+    /// Ends the task, and waits until it has dropped what it held.
+    async fn stop(mut self) {
+        if let Some(mut task) = self.task.take() {
+            task.0.abort();
+            let _ = (&mut task.0).await;
+        }
     }
 }
 
@@ -2920,6 +3082,71 @@ mod tests {
         assert!(local.ask().await.is_empty());
         let (_, rows) = answer(&mut local).await.unwrap();
         assert_eq!(rows, vec!["both", "right_only"]);
+    }
+
+    /// A function that takes a while, and keeps the names of the threads
+    /// that plan and run it.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Slow {
+        signature: Signature,
+    }
+
+    static SLOW_THREADS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn this_thread() -> String {
+        std::thread::current().name().unwrap_or_default().to_string()
+    }
+
+    impl ScalarUDFImpl for Slow {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+        fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+            SLOW_THREADS.lock().push(this_thread());
+            Ok(arg_types[0].clone())
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            SLOW_THREADS.lock().push(this_thread());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(args.args[0].clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_statement_runs_apart_from_the_clients_runtime() {
+        let sql = "SELECT slow(id) AS id FROM t";
+        let mut local = described(local(sql, MEMORY), &[("id", INT8_OID, -1)]);
+        let slow = Slow {
+            signature: Signature::any(1, Volatility::Volatile),
+        };
+        local.context.register_udf(ScalarUDF::from(slow));
+        local.ask().await;
+        reply(&mut local, [columns(&T)]).unwrap();
+        for _ in local.ask().await {
+            reply(&mut local, [row("1")]).unwrap();
+        }
+
+        // This test's runtime has one thread: another task of it goes on
+        // while the statement runs, as it couldn't if the statement ran on it.
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticking = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                ticking.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        assert_eq!(local.ask().await, []);
+        let (_, rows) = answer(&mut local).await.unwrap();
+        ticker.abort();
+        assert_eq!(rows, ["1", "1", "1"]);
+        assert!(ticks.load(Ordering::Relaxed) > 10, "{ticks:?}");
+        let threads = SLOW_THREADS.lock().clone();
+        assert!(threads.len() >= 2, "{threads:?}");
+        assert!(threads.iter().all(|name| name == ENGINE_THREAD), "{threads:?}");
     }
 
     #[test]
