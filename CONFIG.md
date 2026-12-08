@@ -712,10 +712,8 @@ What to know:
   while `two_phase_commit` is on. Before turning it off, or changing which cluster a shard number
   is, see that `pg_prepared_xacts` has none left whose name starts with `pgcat_`: one that is left
   has to be ended by hand (`COMMIT PREPARED`, `ROLLBACK PREPARED`).
-- Earlier pgcat versions named a prepared transaction after the last shard's transaction id
-  (`pgcat_<shard>_<cluster>_<transaction id>_<its shard>`), or without its database
-  (`pgcat_<shard>_<cluster>_<id>_<its shard>`). This one leaves those alone, and logs that they are to be ended by hand, as it can't tell how they were
-  decided: see that none are left before upgrading.
+- A prepared transaction whose name starts with `pgcat_` but isn't in the form above is left
+  alone, and pgcat logs that it has to be ended by hand, as it can't tell how it was decided.
 - The pool's user has to be able to write `public.pgcat_decisions` on every primary. pgcat makes
   it (`CREATE TABLE public.pgcat_decisions (id uuid PRIMARY KEY, pool text NOT NULL)`) where it
   isn't, also in the deciding transaction itself, if the user may create tables in `public`;
@@ -1700,6 +1698,17 @@ default: "shard0"
 ```
 
 Database name (e.g. "postgres")
+
+### mirrors
+```
+path: pools.<pool_name>.shards.<shard_index>.mirrors
+```
+
+Removed. Earlier versions of PgCat sent a copy of a server's traffic to the mirrors listed here.
+This version doesn't mirror traffic, and refuses a config that still sets `mirrors`: remove the
+setting before upgrading. To try a pool's reads on other servers, see
+[`shadow_reads`](#shadow_reads), which repeats a sample of the reads on the shards a pool is being
+resharded to.
 
 ## `pools.<pool_name>.reshard` Section
 
