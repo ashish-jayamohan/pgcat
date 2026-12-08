@@ -245,12 +245,7 @@ impl User {
         AuthType::MD5
     }
 
-    #[cfg(test)]
     fn validate(&self) -> Result<(), Error> {
-        self.validate_in_pool(None)
-    }
-
-    fn validate_in_pool(&self, pool_name: Option<&str>) -> Result<(), Error> {
         if let Some(min_pool_size) = self.min_pool_size {
             if min_pool_size > self.pool_size {
                 error!(
@@ -267,13 +262,7 @@ impl User {
             (self.server_lifetime, "server_lifetime"),
         ] {
             if value == Some(0) {
-                match pool_name {
-                    Some(pool) => error!(
-                        "pool '{}' user '{}' {} must be greater than 0",
-                        pool, self.username, name
-                    ),
-                    None => error!("user '{}' {} must be greater than 0", self.username, name),
-                }
+                error!("user '{}' {} must be greater than 0", self.username, name);
                 return Err(Error::BadConfig);
             }
         }
@@ -913,15 +902,6 @@ impl Pool {
         global_plugins: Option<&Plugins>,
         plugins: &PluginRegistry,
     ) -> Result<(), Error> {
-        self.validate_inner(None, global_plugins, plugins)
-    }
-
-    fn validate_inner(
-        &mut self,
-        pool_name: Option<&str>,
-        global_plugins: Option<&Plugins>,
-        plugins: &PluginRegistry,
-    ) -> Result<(), Error> {
         if let Some(ref mut own) = self.plugins {
             plugins.load_sections(own)?;
             if let Some(ref access) = own.table_access {
@@ -981,19 +961,13 @@ impl Pool {
             (self.server_lifetime, "server_lifetime"),
         ] {
             if value == Some(0) {
-                match pool_name {
-                    Some(pool) => error!("pool '{}' {} must be greater than 0", pool, name),
-                    None => error!("{} must be greater than 0", name),
-                }
+                error!("{} must be greater than 0", name);
                 return Err(Error::BadConfig);
             }
         }
 
         if self.plugin_hook_timeout == 0 {
-            match pool_name {
-                Some(pool) => error!("pool '{}' plugin_hook_timeout must be greater than 0", pool),
-                None => error!("plugin_hook_timeout must be greater than 0"),
-            }
+            error!("plugin_hook_timeout must be greater than 0");
             return Err(Error::BadConfig);
         }
 
@@ -1078,7 +1052,7 @@ impl Pool {
         }
 
         for user in self.users.values() {
-            user.validate_in_pool(pool_name)?;
+            user.validate()?;
         }
 
         if self.db_activity_based_routing {
@@ -2024,19 +1998,16 @@ impl Config {
     /// `validate`, with the configured plugins of `plugins` parsing and checking
     /// the `[plugins.<name>]` sections.
     pub fn validate_with_plugins(&mut self, plugins: &PluginRegistry) -> Result<(), Error> {
-        #[cfg(any(test, feature = "test-plugins"))]
-        let test_plugins_env = std::env::var(crate::plugins::testing::ENABLE_ENV).ok();
-        #[cfg(any(test, feature = "test-plugins"))]
-        return self.validate_with_plugins_and_test_env(plugins, test_plugins_env.as_deref());
-        #[cfg(not(any(test, feature = "test-plugins")))]
-        self.validate_with_plugins_and_test_env(plugins)
+        let test_plugins_env = std::env::var("PGCAT_TEST_PLUGINS").ok();
+        self.validate_with_plugins_and_test_env(plugins, test_plugins_env.as_deref())
     }
 
     fn validate_with_plugins_and_test_env(
         &mut self,
         plugins: &PluginRegistry,
-        #[cfg(any(test, feature = "test-plugins"))] test_plugins_env: Option<&str>,
+        test_plugins_env: Option<&str>,
     ) -> Result<(), Error> {
+        let _ = test_plugins_env;
         // Validation for auth_query feature
         if self.general.auth_query.is_some()
             && (self.general.auth_query_user.is_none()
@@ -2189,7 +2160,7 @@ impl Config {
                 }
             }
 
-            if let Err(err) = pool.validate_inner(Some(name), self.plugins.as_ref(), plugins) {
+            if let Err(err) = pool.validate_with_plugins(self.plugins.as_ref(), plugins) {
                 error!("Error in pool {{ {} }}", name);
                 return Err(err);
             }

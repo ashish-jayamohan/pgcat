@@ -14,23 +14,8 @@ use log::{error, warn};
 /// or `--all-features` from activating the test-only plugin in production.
 pub const ENABLE_ENV: &str = "PGCAT_TEST_PLUGINS";
 
-/// Whether the process environment explicitly allows the test-only plugin.
-pub fn allowed_by_env() -> bool {
-    allowed_by_env_value(std::env::var(ENABLE_ENV).ok().as_deref())
-}
-
-/// Whether a given `PGCAT_TEST_PLUGINS` value explicitly allows the test-only plugin.
-pub fn allowed_by_env_value(value: Option<&str>) -> bool {
-    value == Some("1")
-}
-
 /// Refuse an enabled `[plugins.testing]` unless `PGCAT_TEST_PLUGINS=1` is set,
 /// and log a prominent warning once per process when active.
-pub fn validate_config(enabled: bool) -> Result<(), Error> {
-    let env_value = std::env::var(ENABLE_ENV).ok();
-    validate_config_with_env(enabled, env_value.as_deref())
-}
-
 pub(crate) fn validate_config_with_env(
     enabled: bool,
     env_value: Option<&str>,
@@ -39,7 +24,7 @@ pub(crate) fn validate_config_with_env(
         return Ok(());
     }
 
-    if !allowed_by_env_value(env_value) {
+    if env_value != Some("1") {
         error!(
             "plugins.testing is compiled in for tests only and refuses to load unless {}=1 is set in the environment",
             ENABLE_ENV
