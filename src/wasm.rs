@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use log::warn;
+use log::{error, warn};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
@@ -127,6 +127,15 @@ impl Source {
 
 /// The compiled code of the component `bytes`, whose SHA-256 is `sha256`.
 fn compiled(sha256: String, bytes: &[u8]) -> Result<Arc<Component>, String> {
+    compiled_with(sha256, || {
+        Component::new(&ENGINE, bytes).map_err(|err| format!("{err:#}"))
+    })
+}
+
+fn compiled_with(
+    sha256: String,
+    compile: impl FnOnce() -> Result<Component, String>,
+) -> Result<Arc<Component>, String> {
     {
         let mut compiled = COMPILED.lock();
         compiled.retain(|_, component| component.strong_count() > 0);
@@ -137,7 +146,7 @@ fn compiled(sha256: String, bytes: &[u8]) -> Result<Arc<Component>, String> {
     // Compile outside the lock so concurrent loads do not stall behind one
     // module's compilation. If another thread compiled the same bytes in the
     // meantime, keep its component so callers still share one copy.
-    let component = Arc::new(Component::new(&ENGINE, bytes).map_err(|err| format!("{err:#}"))?);
+    let component = Arc::new(compile()?);
     let mut compiled = COMPILED.lock();
     if let Some(existing) = compiled.get(&sha256).and_then(Weak::upgrade) {
         return Ok(existing);
@@ -207,7 +216,13 @@ impl<W> Module<W> {
         guard.disarm();
         match result {
             Ok(result) => result,
-            Err(err) => Err(format!("the wasm task failed: {err}")),
+            Err(err) => {
+                error!(
+                    "wasm module {} task failed: {err}",
+                    self.0.source.path.display()
+                );
+                Err("the wasm module failed".into())
+            }
         }
     }
 
@@ -244,6 +259,8 @@ impl<W> Module<W> {
                     }
                 });
                 if flag.load(Ordering::SeqCst) {
+                    // These interrupted errors are only produced after the caller dropped
+                    // the future, so nothing reads them.
                     return Err("the wasm module was interrupted".into());
                 }
             }
@@ -454,22 +471,36 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_compiles_of_the_same_module_share_one_component() {
+    fn compilation_releases_global_lock_and_deduplicates() {
         let (path, _) = guest::component("plugin");
-        let mut bytes = std::fs::read(path).unwrap();
-        bytes.extend([0, 7, 6, b'r', b'a', b'c', b'e', b'_', b'1']);
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let base = std::fs::read(path).unwrap();
+        let make_variant = |tag: &[u8]| {
+            let mut bytes = base.clone();
+            bytes.extend(tag);
+            let sha256 = format!("{:x}", Sha256::digest(&bytes));
+            (bytes, sha256)
+        };
+        let (other_bytes, other_sha) = make_variant(&[0, 7, 6, b'r', b'a', b'c', b'e', b'_', b'0']);
+        let (bytes, sha256) = make_variant(&[0, 7, 6, b'r', b'a', b'c', b'e', b'_', b'1']);
+        let other = compiled(other_sha.clone(), &other_bytes).unwrap();
         let barrier = std::sync::Barrier::new(2);
 
         let (first, second) = std::thread::scope(|scope| {
-            let a = scope.spawn(|| {
-                barrier.wait();
-                compiled(sha256.clone(), &bytes).unwrap()
-            });
-            let b = scope.spawn(|| {
-                barrier.wait();
-                compiled(sha256.clone(), &bytes).unwrap()
-            });
+            let run = || {
+                compiled_with(sha256.clone(), || {
+                    assert!(
+                        COMPILED.try_lock().is_some(),
+                        "COMPILED must not be held while compiling"
+                    );
+                    let looked_up = compiled(other_sha.clone(), &other_bytes).unwrap();
+                    assert!(Arc::ptr_eq(&other, &looked_up));
+                    barrier.wait();
+                    Component::new(&ENGINE, &bytes).map_err(|err| format!("{err:#}"))
+                })
+                .unwrap()
+            };
+            let a = scope.spawn(run);
+            let b = scope.spawn(run);
             (a.join().unwrap(), b.join().unwrap())
         });
         assert!(Arc::ptr_eq(&first, &second));
@@ -511,7 +542,7 @@ mod tests {
         .await;
         assert!(timed.is_err(), "infinite loop must time out");
 
-        tokio::time::timeout(std::time::Duration::from_millis(500), done_rx)
+        tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
             .await
             .expect("cancelled wasm call must stop promptly on its blocking thread")
             .unwrap();

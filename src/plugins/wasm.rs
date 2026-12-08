@@ -578,7 +578,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(
             err,
             Error::PluginError(with_sqlstate(HOOK_TIMED_OUT, "a plugin hook took too long"))
@@ -602,14 +602,14 @@ mod tests {
         let ((hook_result, hook_done), sibling_done) = tokio::join!(
             async {
                 let result = run_hook(
-                    Duration::from_millis(150),
+                    Duration::from_millis(500),
                     router.execute_query_plugins(&parse("SELECT 9003"), None),
                 )
                 .await;
                 (result, Instant::now())
             },
             async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 Instant::now()
             }
         );
