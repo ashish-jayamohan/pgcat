@@ -22,17 +22,17 @@ use std::time::Duration;
 use std::{cmp, mem};
 
 mod plugins;
-mod sharding;
+mod shard_routing;
 
 #[cfg(test)]
 use plugins::might_quote_token;
 #[cfg(test)]
 pub(crate) use plugins::Verifying;
-use sharding::Touched;
+use shard_routing::Touched;
 #[cfg(test)]
-use sharding::NOT_IN_TWO_PHASES;
-pub(crate) use sharding::{casts_to, modifies, node, writes};
-pub use sharding::{Route, ShardingKey};
+use shard_routing::NOT_IN_TWO_PHASES;
+pub(crate) use shard_routing::{casts_to, modifies, node, writes};
+pub use shard_routing::{Route, ShardingKey};
 
 /// Regexes used to parse custom commands.
 const CUSTOM_SQL_REGEXES: [&str; 7] = [
@@ -844,6 +844,6 @@ impl Default for QueryRouter {
 #[cfg(test)]
 mod plugin_tests;
 #[cfg(test)]
-mod sharding_tests;
+mod shard_routing_tests;
 #[cfg(test)]
 mod tests;
