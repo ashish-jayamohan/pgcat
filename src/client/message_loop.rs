@@ -1,3 +1,8 @@
+//! The main loop of a client session: reading the client's messages,
+//! checking out a server when a message needs one, and serving the client on
+//! it until the server can be released. Also pgcat's own commands, such as
+//! SET SHARD.
+
 use crate::errors::{ClientIdentifier, Error};
 use crate::identity::Identity;
 use bytes::{BufMut, BytesMut};
@@ -24,7 +29,9 @@ where
     S: tokio::io::AsyncRead + std::marker::Unpin,
     T: tokio::io::AsyncWrite + std::marker::Unpin,
 {
-    /// Handle a connected and authenticated client.
+    /// Serves a connected, authenticated client until the session ends. If it
+    /// ends because of the pool's statement timeout, the client is sent a
+    /// final ErrorResponse saying so.
     pub async fn handle(&mut self) -> Result<(), Error> {
         let result = self.handle_client().await;
         if matches!(result, Err(Error::StatementTimeout)) {
@@ -33,15 +40,17 @@ where
         result
     }
 
+    /// The main loop: reads each message of the client and acts on it, checking
+    /// a server out of the pool when a message needs one.
     async fn handle_client(&mut self) -> Result<(), Error> {
-        // The client wants to cancel a query it has issued previously.
+        // A connection that sent a CancelRequest only cancels, then closes.
         if self.cancel_mode {
             trace!("Sending CancelRequest");
             return self.cancel_claimed().await;
         }
 
-        // The query router determines where the query is going to go,
-        // e.g. primary, replica, which shard.
+        // The query router decides where each query goes: the primary or a
+        // replica, and which shard.
         let mut query_router = QueryRouter::new();
 
         self.stats.register(self.stats.clone());
@@ -52,9 +61,8 @@ where
             &self.pool_name,
         );
 
-        // Get a pool instance referenced by the most up-to-date
-        // pointer. This ensures we always read the latest config
-        // when starting a query.
+        // The pool as of now. It is looked up again when a reload changes the
+        // pools (`pools_generation`), so queries use the latest config.
         let mut pool_generation = pools_generation();
         let mut pool = if self.admin {
             // Admin clients do not use pools.
@@ -67,25 +75,24 @@ where
         self.withhold_server_text = query_router.withholds_server_text();
         query_router.set_default_role();
 
-        // Our custom protocol loop.
-        // We expect the client to either start a transaction with regular queries
-        // or issue commands for our sharding and server selection protocol.
+        // Each turn reads one message while the client holds no server. A
+        // message that needs a server checks one out, and the inner loop
+        // further down serves the client on it until the server is released.
         loop {
             trace!(
                 "Client idle, waiting for message, transaction mode: {}",
                 self.transaction_mode
             );
-            // Portals die with their transaction: none is open here.
+            // Portals end with their transaction, and no transaction is open
+            // here.
             self.bound_since_reload = None;
 
-            // Read a complete message from the client, which normally would be
-            // either a `Q` (query) or `P` (prepare, extended protocol).
-            // We can parse it here before grabbing a server from the pool,
-            // in case the client is sending some custom protocol messages, e.g.
-            // SET SHARDING KEY TO 'bigint';
-
-            // read_message isn't cancel-safe, so the same future is polled until
-            // it completes: the client keeps serving while it waits to drain.
+            // The message is read before a server is checked out, so pgcat's
+            // own commands, such as SET SHARDING KEY TO '1', need no server.
+            //
+            // `read_message` isn't cancel-safe, so the same future is polled
+            // until it completes. The other branches of the select only set
+            // the drain time or end the session.
             let mut message = {
                 let read = read_message(&mut self.read);
                 tokio::pin!(read);
@@ -100,10 +107,12 @@ where
                                     + tokio::time::Duration::from_millis(delay),
                             );
                         },
-                        // The shards' servers of a transaction pgcat keeps are
-                        // held no longer than the client may idle in it. The
-                        // client goes with it, as a Postgres session does: the
-                        // message it may be sending now can't be read.
+                        // The servers of a transaction pgcat keeps on several
+                        // shards are held no longer than the client may idle
+                        // in a transaction. The session then ends, as a
+                        // Postgres session does at
+                        // idle_in_transaction_session_timeout, because a
+                        // message the client may be sending can't be read.
                         _ = tokio::time::sleep(idle_in_transaction()),
                             if self.distributed.is_some() =>
                         {
@@ -116,15 +125,19 @@ where
                             self.stats.disconnect();
                             return Ok(());
                         },
-                        // select! builds every branch's future, even a disabled one.
-                        // A transaction is left to end, as one on a server
-                        // the client holds is.
+                        // The drain time. `select!` builds the future of a
+                        // disabled branch too, hence the fallback instant. A
+                        // transaction pgcat keeps is left to end first, as is
+                        // a transaction on a server the client holds.
                         _ = tokio::time::sleep_until(
                             self.drain_at.unwrap_or_else(tokio::time::Instant::now)
                         ), if self.drain_at.is_some() && self.distributed.is_none() => {
-                            // No server connection is held here, but one let
-                            // go mid-exchange may have run what the client sent
-                            // since its last ReadyForQuery.
+                            // No server is held here, but a server released in
+                            // the middle of an exchange may have run what the
+                            // client sent since its last ReadyForQuery. Then the
+                            // client is told the server connection was lost
+                            // (08006), not that pgcat is shutting down, since
+                            // what it sent may have run.
                             let code = if self.write.unanswered() {
                                 SERVER_CONNECTION_LOST
                             } else {
@@ -152,7 +165,6 @@ where
                 return Ok(());
             }
 
-            // Handle admin database queries.
             if self.admin {
                 debug!("Handling admin command");
                 handle_admin(&mut self.write, message, self.client_server_map.clone()).await?;
@@ -168,14 +180,17 @@ where
                 )
             });
 
-            // Plan statements with the pool's current settings. A reload since the
-            // client's last transaction may have changed what the plugins cover,
-            // and the refresh before checkout comes after Parse and Bind are planned,
-            // and an Execute, Sync or Flush pgcat answers itself needs no checkout.
-            // Or what verifies identities: an Execute may set one verified before.
-            // A paused pool may come back with other shards: the statement is
-            // routed after the wait, for the shards it will run on. A client
-            // in a transaction holds servers the pause waits for: it goes on.
+            // Statements are planned with the pool's current settings, so the
+            // pool is refreshed here and not only at checkout. A reload since
+            // the client's last transaction may have changed what the plugins
+            // cover or what verifies identities. The refresh at checkout comes
+            // after Parse and Bind are planned, and an Execute, Sync or Flush
+            // that pgcat answers itself needs no checkout at all.
+            //
+            // A paused pool may come back with other shards, so the message is
+            // routed after the wait, for the shards it will run on. A client in
+            // a transaction pgcat keeps holds servers that the pause waits for,
+            // so it doesn't wait.
             if self.distributed.is_none() {
                 pool.wait_paused().await;
             }
@@ -191,7 +206,8 @@ where
                 }
             }
             self.same_pool(&pool).await?;
-            // One observation decision per message: see `sql_observed`.
+            // Each message is recorded by the SQL observer at most once (see
+            // `sql_observed`).
             self.sql_observed = false;
             self.refresh_observer(&query_router);
 
@@ -203,7 +219,7 @@ where
                 continue;
             }
 
-            // Identity commands never reach the server.
+            // Identity commands are answered by pgcat and never reach a server.
             if message[0] == b'Q'
                 && self
                     .handle_identity_query(&query_router, &message, None)
@@ -212,10 +228,11 @@ where
                 continue;
             }
 
-            // The identity is settled: its tenant's shard is the client's.
+            // The identity is settled, so the router pins the client to the
+            // shard of the identity's tenant.
             query_router.pin(self.identity.as_ref().and_then(Identity::tenant));
 
-            // Handle all custom protocol commands, if any.
+            // pgcat's own commands, such as SET SHARD.
             if self
                 .handle_custom_protocol(&mut query_router, &message, &pool)
                 .await?
@@ -223,15 +240,15 @@ where
                 continue;
             }
 
-            // The initial message already went through the query parser and plugins.
+            // The first message already went through the query parser and the
+            // plugins.
             let mut initial_message_processed = false;
-            // How the message runs on every shard, if it has to.
+            // How the message runs on several shards, if it has to.
             let mut scatter = None;
             // Where a Query goes.
             let mut route = Route::default();
 
             match message[0] as char {
-                // Query
                 'Q' => {
                     if query_router.query_parser_enabled() || query_router.plugins_enabled() {
                         (message, scatter, route) = match self
@@ -250,8 +267,11 @@ where
 
                         initial_message_processed = true;
 
-                        // What it says about a transaction pgcat keeps is
-                        // pgcat's to run, and all a failed one takes.
+                        // Transaction control (BEGIN, COMMIT, SAVEPOINT and
+                        // so on) of a transaction pgcat keeps on several shards
+                        // is run by pgcat. Once that transaction has failed,
+                        // any other query is refused, as Postgres refuses it
+                        // (25P02).
                         let control = route.control.take();
                         if let Some(control) = control.filter(|it| self.keeps(it, &query_router)) {
                             let sql = String::from_utf8_lossy(query_text(&message)).into_owned();
@@ -264,7 +284,8 @@ where
                             continue;
                         }
 
-                        // Refuse what can't run before holding a server for it.
+                        // The checkout hook refuses what can't run before a
+                        // server is held for it.
                         if let Some(error) = self.run_query_checkout_hook(&pool).await? {
                             self.query_plan = None;
                             self.refuse_query(&error, None).await?;
@@ -276,21 +297,16 @@ where
                     }
                 }
 
-                // Buffer extended protocol messages even if we do not have
-                // a server connection yet. Hopefully, when we get the S message
-                // we'll be able to allocate a connection. Also, clients do not expect
-                // the server to respond to these messages so even if we were not able to
-                // allocate a connection, we wouldn't be able to send back an error message
-                // to the client so we buffer them and defer the decision to error out or not
-                // to when we get the S message
-                // Parse
+                // Extended-protocol messages are buffered without a server.
+                // The server's replies to them come only after a Sync or
+                // Flush, so the server is checked out then, and an error
+                // found earlier is also sent then.
                 'P' => {
                     self.handle_parse(&mut query_router, message, &pool, true, &client_identifier)
                         .await?;
                     continue;
                 }
 
-                // Bind
                 'B' => {
                     if self.discarding_extended_messages() {
                         continue;
@@ -315,7 +331,6 @@ where
                     continue;
                 }
 
-                // Describe
                 'D' => {
                     if !self.discarding_extended_messages() {
                         self.buffer_describe(message).await?;
@@ -330,7 +345,6 @@ where
                     continue;
                 }
 
-                // Close (F)
                 'C' => {
                     if !self.discarding_extended_messages() {
                         self.buffer_close(message)?;
@@ -338,12 +352,14 @@ where
                     continue;
                 }
 
-                // Sync or Flush: answer without a server when we can.
+                // Sync or Flush: the batch is answered without a server when
+                // possible.
                 'S' | 'H' => {
                     let sync = message[0] == b'S';
                     if let Some(control) = self.batch_control.take() {
-                        // A Flush can end a BEGIN's: no shard runs it, so
-                        // nothing waits for the Sync.
+                        // A Flush can end a batch that only BEGINs a
+                        // transaction pgcat keeps: no shard runs the BEGIN, so
+                        // nothing needs to wait for the Sync.
                         let begins = matches!(control, Control::Begin(_))
                             && self.write.transaction != Some(b'E');
                         let alone = self.batch_statement().filter(|_| sync || begins);
@@ -352,14 +368,16 @@ where
                                 self.control_batch(control, sql, sync, &pool).await?;
                                 continue;
                             }
-                            // Every shard of a transaction pgcat keeps would
-                            // have to run it, each bound and executed as the
-                            // client's is.
+                            // Other statements in a transaction pgcat keeps
+                            // would have to run on every shard, each bound and
+                            // executed as the client's is. That isn't
+                            // supported.
                             None if self.distributed.is_some() => {
                                 let error = with_sqlstate(UNSUPPORTED, NOT_ON_EVERY_SHARD);
                                 self.extended_protocol_error.get_or_insert(error);
                             }
-                            // It begins a transaction of one shard.
+                            // A BEGIN of a transaction on one shard: the
+                            // server runs it.
                             None => (),
                         }
                     }
@@ -367,8 +385,9 @@ where
                         continue;
                     }
                     if self.write.transaction == Some(b'E') && !self.parses_ends(&query_router) {
-                        // A Flush with nothing to run gets no answer, as from
-                        // Postgres: psycopg sends one after a pipeline's Sync.
+                        // A Flush with nothing buffered gets no answer, as
+                        // from Postgres. psycopg sends one after the Sync of
+                        // a pipeline.
                         if sync || !self.extended_protocol_data_buffer.is_empty() {
                             let aborted = with_sqlstate(IN_FAILED_TRANSACTION, ABORTED);
                             self.reject_batch(&aborted, sync, None).await?;
@@ -376,7 +395,8 @@ where
                         continue;
                     }
 
-                    // Refuse what can't run before holding a server for it.
+                    // The checkout hook refuses what can't run before a server
+                    // is held for it.
                     if let Some(error) = self.run_checkout_hooks(&pool).await? {
                         self.reject_batch(&error, sync, None).await?;
                         continue;
@@ -385,8 +405,9 @@ where
                     scatter = match self.scatter_batch(sync, &query_router) {
                         Ok(scatter) => scatter,
                         Err(why) => {
-                            // Postgres would have run the batch's Parses and
-                            // Closes, so keep them: only its Binds are refused.
+                            // Postgres would have run the Parses and Closes of
+                            // the batch, so they are kept and only its Binds
+                            // are refused.
                             self.statements.commit();
                             self.enders_journal.clear();
                             let error = with_sqlstate(UNSUPPORTED, why);
@@ -396,28 +417,31 @@ where
                     };
                 }
 
-                // FunctionCall: checked below, with the pool it runs on.
+                // FunctionCall: it is checked below, against the pool it
+                // runs on.
                 'F' => (),
 
-                // The server ignores copy messages outside a COPY.
+                // Postgres ignores CopyData, CopyDone and CopyFail outside a
+                // COPY, so pgcat does too.
                 'd' | 'c' | 'f' => (),
 
                 _ => return self.unknown_message(message[0], None).await,
             }
 
-            // Check if the pool is paused and wait until it's resumed: unless
-            // the client is in a transaction, whose servers the pause waits for.
+            // A paused pool is waited for, unless the client is in a
+            // transaction pgcat keeps: the pause waits for its servers.
             if self.distributed.is_none() {
                 pool.wait_paused().await;
             }
 
-            // Refresh pool information, something might have changed.
+            // The pool may have been reloaded during the pause.
             self.pools_generation = pools_generation();
             pool_generation = self.pools_generation;
             pool = self.get_pool().await?;
             self.same_pool(&pool).await?;
             let replanned = self.plan_with(&mut query_router, &pool.settings);
-            // A reload since the pin may have moved the tenant's shard.
+            // The router is pinned again, because a reload since the last pin
+            // may have moved the tenant to another shard.
             query_router.pin(self.identity.as_ref().and_then(Identity::tenant));
             if message[0] == b'F' {
                 if let Some(error) = self.refuses_function_call(&query_router, &pool, None) {
@@ -425,8 +449,9 @@ where
                     continue;
                 }
             }
-            // Whether the text of the server's replies is withheld on the pool
-            // the server is checked out from.
+            // Whether the text of server replies is withheld on the pool the
+            // server is checked out from. A reload must not change it while
+            // the server is held (see below).
             let checked_out_withholds = self.withhold_server_text;
 
             if let Some(scatter) = scatter.take() {
@@ -439,12 +464,13 @@ where
             let cursor = if batch { self.portal_shard()? } else { None };
             let shard = cursor.or(query_router.shard());
             let taken = match message[0] {
-                // A function call may write: it runs on the primary, unless
-                // the client chose a role. It's refused above in a
-                // transaction pgcat keeps.
+                // A function call may write, so it runs on the primary
+                // unless the client chose a role. In a transaction pgcat
+                // keeps, it was refused above.
                 b'F' => {
                     let role = query_router.chosen_role().or(Some(Role::Primary));
-                    // It was checked with the plan it runs with.
+                    // It was already checked against the current plan, so it
+                    // is not replanned.
                     self.check_out(&mut query_router, &pool, shard, role, b'F', false, false)
                         .await?
                 }
@@ -461,26 +487,27 @@ where
             }
             let server = &mut *reference;
 
-            // The message, if the new shards read it too.
+            // A copy of the message for the shadow shards, if they also read it.
             let mut shadowed = self.shadowed(&pool, &query_router, &route, &message);
             let mut initial_message = Some(message);
             let mut after_sync = false;
 
             let idle_client_timeout_duration = idle_in_transaction();
 
-            // Transaction loop. Multiple queries can be issued by the client here.
-            // The connection belongs to the client until the transaction is over,
-            // or until the client disconnects if we are in session mode.
-            //
-            // If the client is in session mode, no more custom protocol
-            // commands will be accepted.
+            // The inner loop serves the client on the checked-out server. In
+            // transaction mode, the server is the client's until the
+            // transaction ends; in session mode, until the client disconnects.
+            // pgcat's own commands (SET SHARD and the like) are only handled
+            // in the outer loop, so they are not recognized here.
             loop {
                 let message = match initial_message {
                     None => {
-                        // An idle server is held since a Flush, for the Bind
-                        // that follows. Not if the Bind's key says which
-                        // shard runs it: the cache prepares its statement on
-                        // that shard's server.
+                        // After a Flush, an idle server would be held for
+                        // the Bind that follows. When the shard is inferred
+                        // from the sharding key in the Bind, the server is released
+                        // instead, and the Bind is read as a first message:
+                        // the statement cache prepares the statement on the
+                        // server of the shard the Bind picks.
                         if self.prepared_statements_enabled
                             && query_router.infers_shard()
                             && !server.in_transaction()
@@ -490,14 +517,16 @@ where
                             break;
                         }
                         // The next message of a transaction pgcat keeps may
-                        // be another shard's: it's read as a first message.
+                        // go to another shard, so it is read as a first
+                        // message.
                         if self.distributed.is_some() && !server.in_copy_mode() {
                             break;
                         }
 
                         trace!("Waiting for message inside transaction or in session mode");
 
-                        // This is not an initial message, it hasn't been processed yet.
+                        // Unlike the first message, this one hasn't been
+                        // through the parser and plugins yet.
                         initial_message_processed = false;
                         shadowed = None;
                         self.sql_observed = false;
@@ -521,13 +550,16 @@ where
                                 message
                             }
                             Ok(Err(err)) => {
-                                // Client disconnected inside a transaction.
-                                // Clean up the server and re-use it.
+                                // The client disconnected while holding the
+                                // server. The server is cleaned up and returned
+                                // to the pool.
                                 self.stats.disconnect();
                                 if !self.transaction_mode {
                                     server.mark_session_over();
                                 }
-                                // The client's cancel can't reach the cleanup.
+                                // The server is first removed from the cancel
+                                // map, so a CancelRequest from the client can't
+                                // interrupt the cleanup.
                                 self.release();
                                 server.checkin_cleanup().await?;
                                 self.detach_server();
@@ -535,7 +567,6 @@ where
                                 return Err(err);
                             }
                             Err(_) => {
-                                // Client idle in transaction timeout
                                 error_response(&mut self.write, "idle transaction timeout").await?;
                                 error!(
                                     "Client idle in transaction timeout: \
@@ -562,25 +593,22 @@ where
                     }
                 };
 
-                // The message will be forwarded to the server intact. We still would like to
-                // parse it below to figure out what to do with it.
-
-                // Safe to unwrap because we know this message has a certain length and has the code
-                // This reads the first byte without advancing the internal pointer and mutating the bytes
+                // `read_message` returns at least the message type byte.
                 let code = *message.first().unwrap() as char;
 
                 trace!("Client message: {}", code);
 
-                // A reload may have changed what the plugins cover, or what
-                // verifies identities, since the server was checked out; the
-                // initial message was checked then. At Sync or Flush, a batch
-                // bound before it is refused, as is an Execute of a portal
-                // bound before it or of one a plugin answered before it.
+                // A reload since the server was checked out may have changed
+                // what the plugins cover or what verifies identities. The first
+                // message was planned at checkout; later ones are planned with
+                // the reloaded settings. After such a reload, a batch bound
+                // before it is refused at Sync or Flush, as is an Execute of a
+                // portal bound before it or answered by a plugin before it.
                 if !initial_message_processed
                     && matches!(code, 'Q' | 'P' | 'B' | 'E' | 'S' | 'H' | 'F')
                 {
-                    // Portals die with their transaction: none is open after
-                    // a Sync or Query that left the server idle.
+                    // Portals end with their transaction, so none is open
+                    // after a Sync or Query that left the server idle.
                     if after_sync && !server.in_transaction() {
                         self.bound_since_reload = None;
                     }
@@ -590,13 +618,13 @@ where
                     }
                 }
 
-                // The tenant guard, the tenant parameter pgcat sets and whether
-                // server text is withheld stay those of the pool the server was
-                // checked out from. A session can't follow a reload that changes
-                // them (one that turns on a plugin that withholds server text,
-                // say), here or while it waited for the server: what it set
-                // unguarded can't be trusted, and its replies would go out
-                // unsanitized.
+                // The tenant guard, the tenant parameter pgcat sets, and whether
+                // server text is withheld must stay those of the pool the
+                // server was checked out from. A reload that changes them (for
+                // example by turning on a plugin that withholds server text),
+                // here or while the client waited for the server, ends the
+                // session: what it set without the guard can't be trusted, and
+                // its replies would go out unsanitized.
                 if held_settings(query_router.pool_settings(), self.withhold_server_text)
                     != held_settings(&pool.settings, checked_out_withholds)
                 {
@@ -658,7 +686,9 @@ where
                             Some(plan) => {
                                 match self.run_query_hook(&plan, message, server, &pool).await? {
                                     Some(message) => message,
-                                    // Refused, and answered without the server.
+                                    // The hook refused the query and the
+                                    // client has been answered without the
+                                    // server.
                                     None => {
                                         if self.server_lost(server)?
                                             || (self.transaction_mode && !server.in_transaction())
@@ -690,17 +720,17 @@ where
                         .await?;
 
                         if !server.in_transaction() {
-                            // Portals don't outlive the transaction.
+                            // Portals end with their transaction.
                             self.portal_plans.clear();
 
-                            // Report transaction executed statistics.
                             self.stats.transaction();
                             server
                                 .stats()
                                 .transaction(self.server_parameters.get_application_name());
 
-                            // Release server back to the pool if we are in transaction mode.
-                            // If we are in session mode, we keep the server until the client disconnects.
+                            // In transaction mode the server goes back to
+                            // the pool; in session mode it is kept until the
+                            // client disconnects.
                             if self.transaction_mode && !server.in_copy_mode() {
                                 self.stats.idle();
 
@@ -709,12 +739,14 @@ where
                         }
                     }
 
-                    // Terminate
+                    // Terminate.
                     'X' => {
                         if !self.transaction_mode {
                             server.mark_session_over();
                         }
-                        // The client's cancel can't reach the cleanup.
+                        // The server is first removed from the cancel map, so
+                        // a CancelRequest from the client can't interrupt the
+                        // cleanup.
                         self.release();
                         server.checkin_cleanup().await?;
                         self.detach_server();
@@ -723,8 +755,8 @@ where
                         return Ok(());
                     }
 
-                    // Parse
-                    // The query with placeholders is here, e.g. `SELECT * FROM users WHERE email = $1 AND active = $2`.
+                    // Parse: a statement with placeholders, such as
+                    // `SELECT * FROM users WHERE email = $1`.
                     'P' => {
                         self.handle_parse(
                             &mut query_router,
@@ -736,8 +768,8 @@ where
                         .await?;
                     }
 
-                    // Bind
-                    // The placeholder's replacements are here, e.g. 'user@email.com' and 'true'
+                    // Bind: the values of a statement's placeholders. A
+                    // statement planned before a reload is planned again first.
                     'B' => {
                         if !self.discarding_extended_messages() {
                             match self
@@ -762,34 +794,33 @@ where
                         }
                     }
 
-                    // Describe
-                    // Command a client can issue to describe a previously prepared named statement.
+                    // Describe: of a prepared statement or a portal.
                     'D' => {
                         if !self.discarding_extended_messages() {
                             self.buffer_describe(message).await?;
                         }
                     }
 
-                    // Execute
-                    // Execute a prepared statement prepared in `P` and bound in `B`.
+                    // Execute: runs a portal created by a Bind.
                     'E' => {
                         if !self.discarding_extended_messages() {
                             self.buffer_execute(&query_router, message).await?;
                         }
                     }
 
-                    // Close
-                    // Close the prepared statement.
+                    // Close: of a prepared statement or a portal.
                     'C' => {
                         if !self.discarding_extended_messages() {
                             self.buffer_close(message)?;
                         }
                     }
 
-                    // Flush
-                    // asyncpg sends Parse → Describe → Flush during prepared statement
-                    // initialization. We convert this to a Sync, then strip the resulting
-                    // ReadyForQuery from the server response so the client never sees it.
+                    // Flush. asyncpg sends Parse, Describe, Flush when it
+                    // prepares a statement. pgcat sends the server a Sync in
+                    // place of the Flush, so the server's state is known when
+                    // the server may be released, and removes the
+                    // ReadyForQuery the Sync produces from the reply, because
+                    // a Flush gets none.
                     'H' => {
                         debug!("Flush received, converting to Sync");
 
@@ -800,7 +831,8 @@ where
                             continue;
                         }
 
-                        // Before the hooks, which may query the server.
+                        // The tenant parameter is set before the hooks run,
+                        // because they may query the server.
                         self.sync_tenant(server, &pool).await?;
 
                         if let Some(error) = self.run_bind_hooks(&pool, server, false).await? {
@@ -815,20 +847,20 @@ where
                             .await?;
                         self.response_rewriter.start();
 
-                        // Inject a Sync message instead of the original Flush
                         self.buffer.put(&SYNC_BYTES[..]);
 
                         let mut should_send_to_server = true;
 
-                        // If buffer contains only the Sync we just added, everything was
-                        // handled from the prepared statement cache — no server round-trip needed.
+                        // If the buffer holds only that Sync, the prepared
+                        // statement cache answered everything and the server
+                        // isn't needed. No ReadyForQuery is queued, because a
+                        // Flush gets none.
                         if *self.buffer.first().unwrap() == b'S' {
                             should_send_to_server = false;
-                            // Unlike Sync, Flush does NOT produce a ReadyForQuery for the client,
-                            // so we do not enqueue one here.
                         }
 
-                        // Send cached responses (e.g. ParseComplete from cache) to the client
+                        // Replies pgcat made itself, such as a ParseComplete
+                        // for a statement the cache already prepared.
                         if !self.response_message_queue_buffer.is_empty() {
                             if let Err(err) = write_all_flush(
                                 &mut self.write,
@@ -852,15 +884,16 @@ where
                         }
 
                         if should_send_to_server {
-                            // As at a Sync: a response hook failing mustn't leave
-                            // the batch's writes committed.
+                            // As at a Sync, the batch runs in a transaction
+                            // pgcat opens, so a failing response hook doesn't
+                            // leave the batch's writes committed.
                             self.begin_implicit_transaction(server).await?;
                             self.sending_statements(server);
                             self.send_server_message(server, &self.buffer, &address, &pool)
                                 .await?;
 
-                            // Receive responses, stripping the trailing ReadyForQuery that Sync
-                            // produces but the client does not expect from a Flush.
+                            // The replies are forwarded without the final
+                            // ReadyForQuery, which answers the Sync pgcat sent.
                             loop {
                                 let response = self
                                     .receive_server_message(
@@ -872,7 +905,8 @@ where
                                     .await?;
                                 let response =
                                     self.rewrite_response(response, server, &pool).await?;
-                                // Must follow rewrite_response, which strips HiddenDescribe replies.
+                                // This must follow `rewrite_response`, which
+                                // removes the replies to Describes pgcat added.
                                 self.observe_deallocate_in_reply(
                                     &response,
                                     server.last_reply_deallocated_all(),
@@ -881,7 +915,8 @@ where
                                 let response = self.splice_held_replies(response, server)?;
 
                                 if server.is_data_available() {
-                                    // Not the last chunk — forward as-is
+                                    // Not the last part of the reply: it is
+                                    // forwarded as it is.
                                     match write_all_flush(&mut self.write, &response).await {
                                         Ok(_) => (),
                                         Err(err) => {
@@ -890,7 +925,8 @@ where
                                         }
                                     };
                                 } else {
-                                    // Last chunk — strip trailing ReadyForQuery (6 bytes)
+                                    // The last part ends with the
+                                    // ReadyForQuery, which is removed.
                                     if response.len() > READY_FOR_QUERY_SIZE {
                                         let trimmed =
                                             &response[..response.len() - READY_FOR_QUERY_SIZE];
@@ -902,23 +938,26 @@ where
                                             }
                                         };
                                     }
-                                    // If response is exactly READY_FOR_QUERY_SIZE, it's just
-                                    // ReadyForQuery — nothing to forward.
+                                    // A part that is only the ReadyForQuery
+                                    // leaves nothing to forward.
                                     break;
                                 }
                             }
 
-                            // pgcat's transaction stays open to the Sync, unless the
-                            // client's own BEGIN made it the client's.
+                            // The transaction pgcat opened stays open until
+                            // the Sync, unless a BEGIN of the client's made it
+                            // the client's transaction.
                             let (failed, client_began) = self.take_round_outcome();
                             if client_began {
                                 self.implicit_transaction = false;
                             }
 
-                            // A response hook failed: the client has its error. As after
-                            // any error, the rest of the batch is ignored until Sync.
-                            // As at a Sync (`finish_batch`), a transaction pgcat opened
-                            // is rolled back, and the client's fails.
+                            // A response hook failed and the client has its
+                            // error. As after any error in a batch, the rest
+                            // is ignored until Sync. As at a Sync
+                            // (`finish_batch`), a transaction pgcat opened is
+                            // rolled back, and a transaction of the client's
+                            // is failed.
                             if failed {
                                 self.fail_transaction(Some(&mut *server)).await?;
                                 self.discard_until_sync = true;
@@ -926,11 +965,12 @@ where
                         }
 
                         self.buffer.clear();
-                        // No transaction stats or pool release for Flush
+                        // A Flush doesn't end a transaction, so it counts no
+                        // transaction and doesn't release the server.
                     }
 
-                    // Sync
-                    // Frontend (client) is asking for the query result now.
+                    // Sync: the end of a batch. Postgres answers it with
+                    // ReadyForQuery.
                     'S' => {
                         debug!("Sending query to server");
 
@@ -958,50 +998,42 @@ where
                             continue;
                         }
 
-                        // Prepared statements can arrive like this
-                        // 1. Without named describe
-                        //      Client: Parse, with name, query and params
-                        //              Sync
-                        //      Server: ParseComplete
-                        //              ReadyForQuery
-                        // 3. Without named describe
-                        //      Client: Parse, with name, query and params
-                        //              Describe, with no name
-                        //              Sync
-                        //      Server: ParseComplete
-                        //              ParameterDescription
-                        //              RowDescription
-                        //              ReadyForQuery
-                        // 2. With named describe
-                        //      Client: Parse, with name, query and params
-                        //              Describe, with name
-                        //              Sync
-                        //      Server: ParseComplete
-                        //              ParameterDescription
-                        //              RowDescription
-                        //              ReadyForQuery
+                        // Clients prepare a statement in one of these ways,
+                        // each of which the buffer processing below handles:
+                        //
+                        // - Parse, Sync. The server answers ParseComplete,
+                        //   ReadyForQuery.
+                        // - Parse, Describe of the unnamed statement, Sync.
+                        // - Parse, Describe of the named statement, Sync. In
+                        //   both, the server answers ParseComplete,
+                        //   ParameterDescription, RowDescription (or NoData),
+                        //   ReadyForQuery.
 
                         self.process_extended_protocol_buffer(server, &pool, &address)
                             .await?;
                         self.response_rewriter.start();
 
-                        // Add the sync message
                         self.buffer.put(&message[..]);
 
                         let mut should_send_to_server = true;
 
-                        // If we have just a sync message left (maybe after omitting sending some messages to the server) no need to send it to the server
-                        // Unless a transaction pgcat opened at a Flush is open: the Sync ends it, and
-                        // `finish_batch` commits it at the server's reply.
+                        // If only the Sync is left, because pgcat answered the
+                        // other messages itself, the server isn't needed and
+                        // pgcat answers the Sync with a ReadyForQuery that
+                        // carries the server's transaction status. The
+                        // exception is a transaction pgcat opened at a Flush:
+                        // the Sync ends it, and `finish_batch` commits it when
+                        // the server replies.
                         if *self.buffer.first().unwrap() == b'S' && !self.implicit_transaction {
                             should_send_to_server = false;
-                            // queue up a ready for query message to send to the client, respecting the transaction state of the server
                             self.response_message_queue_buffer
                                 .put(ready_for_query_status(server.transaction_status()));
                         }
 
-                        // Send the replies pgcat gave itself ahead of every message the server
-                        // answers; the others follow the server's replies (`splice_held_replies`).
+                        // The replies pgcat made itself for messages before
+                        // the first one the server answers are sent now. The
+                        // others are inserted among the server's replies
+                        // (`splice_held_replies`).
                         if !self.response_message_queue_buffer.is_empty() {
                             if let Err(err) = write_all_flush(
                                 &mut self.write,
@@ -1009,7 +1041,8 @@ where
                             )
                             .await
                             {
-                                // We might be in some kind of error/in between protocol state
+                                // The server may be in the middle of an
+                                // exchange the client will never finish.
                                 server.mark_bad(err.to_string().as_str());
                                 return Err(err);
                             }
@@ -1042,7 +1075,7 @@ where
                         self.buffer.clear();
 
                         if !server.in_transaction() {
-                            // Portals don't outlive the transaction.
+                            // Portals end with their transaction.
                             self.portal_plans.clear();
 
                             self.stats.transaction();
@@ -1050,40 +1083,44 @@ where
                                 .stats()
                                 .transaction(self.server_parameters.get_application_name());
 
-                            // Release server back to the pool if we are in transaction mode.
-                            // If we are in session mode, we keep the server until the client disconnects.
+                            // In transaction mode the server goes back to
+                            // the pool; in session mode it is kept until the
+                            // client disconnects.
                             if self.transaction_mode && !server.in_copy_mode() {
                                 break;
                             }
                         }
                     }
 
-                    // CopyData
+                    // CopyData. It is buffered and forwarded to the server
+                    // once more than 8196 bytes have gathered.
                     'd' => {
                         self.buffer.put(&message[..]);
 
-                        // Want to limit buffer size
                         if self.buffer.len() > 8196 {
-                            // Forward the data to the server,
                             self.send_server_message(server, &self.buffer, &address, &pool)
                                 .await?;
                             self.buffer.clear();
                         }
                     }
 
-                    // CopyDone or CopyFail
-                    // Copy is done, successfully or not.
+                    // CopyDone or CopyFail: the client ends the COPY,
+                    // successfully or not.
                     'c' | 'f' => {
-                        // We may already have some copy data in the buffer, add this message to buffer
+                        // It goes after any CopyData still buffered.
                         self.buffer.put(&message[..]);
 
-                        // The server answers an extended-protocol COPY's end at the
-                        // client's next Sync, and runs what comes before that Sync in
-                        // the COPY's batch: pgcat takes only the Sync.
+                        // The server answers the end of a COPY started with
+                        // the extended protocol only at the client's next
+                        // Sync, and it would run whatever came before that
+                        // Sync in the COPY's batch. pgcat accepts only a Sync
+                        // as the next message.
                         let extended = std::mem::take(&mut self.copy_in_extended);
                         if extended {
-                            // The COPY is still running on the server: the wait is bounded
-                            // as the client's idleness is and as the statement is.
+                            // The COPY is still running on the server, so the
+                            // wait is bounded by the idle-in-transaction
+                            // timeout or by the pool's statement timeout,
+                            // whichever is shorter.
                             let (budget, timed_out) = match pool.settings.user.statement_timeout {
                                 ms if ms > 0
                                     && tokio::time::Duration::from_millis(ms)
@@ -1123,12 +1160,12 @@ where
                         self.send_server_message(server, &self.buffer, &address, &pool)
                             .await?;
 
-                        // Clear the buffer
                         self.buffer.clear();
 
-                        // The rest of a simple Query can follow the COPY, so the reply
-                        // can take more than one read. The client has its
-                        // ReadyForQuery before the server is checked in.
+                        // The rest of a simple Query can follow the COPY, so
+                        // the reply can take more than one read. The client
+                        // gets the whole reply, ReadyForQuery included,
+                        // before the server is checked in.
                         let mut failed = false;
                         loop {
                             let response = self
@@ -1159,34 +1196,38 @@ where
                             }
                         }
 
-                        // An extended COPY that fails before the server reads the
-                        // client's first Sync, e.g. at a statement trigger, answers
-                        // that Sync and then the one after CopyDone, each with a
-                        // ReadyForQuery. pgcat can't tell which one this reply
-                        // ended with, so the server may still owe one. It isn't
-                        // checked in to answer another client's request with it.
+                        // An extended-protocol COPY that fails before the
+                        // server reads the client's first Sync (in a statement
+                        // trigger, for example) leaves the server answering
+                        // that Sync and then the one after CopyDone, each with
+                        // a ReadyForQuery. pgcat can't tell which of them this
+                        // reply ended with, so the server may still owe one.
+                        // It is marked bad, so that it isn't given to another
+                        // client with that ReadyForQuery pending.
                         if extended && failed {
                             server.mark_bad("an extended-protocol COPY failed, and its server may owe a ReadyForQuery");
                         }
 
-                        // The same Query can start another COPY, which is
-                        // still part of it and still needs the server.
+                        // A later statement of the same Query can start
+                        // another COPY, which still needs the server.
                         if !server.in_transaction() && !server.in_copy_mode() {
                             self.stats.transaction();
                             server
                                 .stats()
                                 .transaction(self.server_parameters.get_application_name());
 
-                            // Release server back to the pool if we are in transaction mode.
-                            // If we are in session mode, we keep the server until the client disconnects.
+                            // In transaction mode the server goes back to
+                            // the pool; in session mode it is kept until the
+                            // client disconnects.
                             if self.transaction_mode {
                                 break;
                             }
                         }
                     }
 
-                    // FunctionCall: the fast-path interface, e.g. for large
-                    // objects. It runs and is answered as a simple Query is.
+                    // FunctionCall: the fast-path interface, used for large
+                    // objects for example. It runs and is answered as a simple
+                    // Query is.
                     'F' => {
                         if let Some(error) =
                             self.refuses_function_call(&query_router, &pool, Some(&*server))
@@ -1200,9 +1241,10 @@ where
                             continue;
                         }
 
-                        // There's no command tag to say what the function
-                        // changed: set_config(), say. Marked before it's
-                        // sent, so it holds if the reply is never read.
+                        // No command tag says what the function changed
+                        // (set_config(), for example), so in transaction mode
+                        // the server is marked dirty. That is done before the
+                        // call is sent, so it holds if the reply is never read.
                         if self.transaction_mode {
                             server.mark_dirty();
                         }
@@ -1223,7 +1265,8 @@ where
                                 .stats()
                                 .transaction(self.server_parameters.get_application_name());
 
-                            // Release server back to the pool if we are in transaction mode.
+                            // In transaction mode the server goes back to
+                            // the pool.
                             if self.transaction_mode {
                                 self.stats.idle();
                                 break;
@@ -1231,8 +1274,8 @@ where
                         }
                     }
 
-                    // Some unexpected message. We either did not implement the protocol correctly
-                    // or this is not a Postgres client we're talking to.
+                    // A message type pgcat doesn't support, or the peer is
+                    // not a Postgres client.
                     _ => return self.unknown_message(code as u8, Some(&mut *server)).await,
                 }
             }
@@ -1241,9 +1284,8 @@ where
         }
     }
 
-    /// Handles custom protocol messages
-    /// Returns true if the message is custom protocol message, false otherwise
-    /// Does not work with prepared statements, only simple and extended protocol without parameters
+    /// Runs pgcat's own commands (SET SHARD, SET SHARDING KEY, SHOW SHARD and
+    /// so on) and answers the client. Returns whether `message` was one.
     async fn handle_custom_protocol(
         &mut self,
         query_router: &mut QueryRouter,
@@ -1258,13 +1300,13 @@ where
 
             Some(custom) => {
                 match custom {
-                    // SET SHARD TO
                     (Command::SetShard, _) => {
                         match query_router.shard() {
                             None => {}
                             Some(selected_shard) => {
                                 if selected_shard >= pool.shards() {
-                                    // Bad shard number, send error message to client.
+                                    // No such shard: the client stays on the
+                                    // shard it was on.
                                     query_router.set_shard(current_shard, chose_shard);
 
                                     error_response(
@@ -1285,12 +1327,12 @@ where
                         }
                     }
 
-                    // SET PRIMARY READS TO
                     (Command::SetPrimaryReads, _) => {
                         custom_protocol_response_ok(&mut self.write, "SET PRIMARY READS").await?;
                     }
 
-                    // SET SHARDING KEY TO
+                    // The key maps to no shard: the client stays on the shard
+                    // it was on.
                     (Command::SetShardingKey, _) if query_router.shard() == Some(NOWHERE) => {
                         query_router.set_shard(current_shard, chose_shard);
                         let error = format!("{NO_SHARD}, staying on shard {current_shard:?}");
@@ -1300,22 +1342,18 @@ where
                         custom_protocol_response_ok(&mut self.write, "SET SHARDING KEY").await?;
                     }
 
-                    // SET SERVER ROLE TO
                     (Command::SetServerRole, _) => {
                         custom_protocol_response_ok(&mut self.write, "SET SERVER ROLE").await?;
                     }
 
-                    // SHOW SERVER ROLE
                     (Command::ShowServerRole, value) => {
                         show_response(&mut self.write, "server role", &value).await?;
                     }
 
-                    // SHOW SHARD
                     (Command::ShowShard, value) => {
                         show_response(&mut self.write, "shard", &value).await?;
                     }
 
-                    // SHOW PRIMARY READS
                     (Command::ShowPrimaryReads, value) => {
                         show_response(&mut self.write, "primary reads", &value).await?;
                     }

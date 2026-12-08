@@ -1,3 +1,7 @@
+//! Sending the client's messages to the server and forwarding the server's
+//! replies: the statement timeout, restoring the client's startup settings
+//! after a RESET, and following DEALLOCATE ALL and DISCARD ALL in the reply.
+
 use crate::errors::Error;
 use crate::identity::unreadable_session;
 use crate::pool::BanReason;
@@ -24,9 +28,9 @@ where
     S: tokio::io::AsyncRead + std::marker::Unpin,
     T: tokio::io::AsyncWrite + std::marker::Unpin,
 {
-    /// Send the server `message`, or the buffered batch, and its replies to
-    /// the client. `shadowed` is the read it is, if the new shards read it
-    /// too.
+    /// Sends the server `message`, or the buffered batch if there is none,
+    /// and forwards the server's replies to the client. `shadowed` is the
+    /// read it is, if the shadow shards read it too.
     pub(super) async fn send_and_receive_loop(
         &mut self,
         message: Option<&BytesMut>,
@@ -45,8 +49,8 @@ where
             .await?;
 
         let query_start = Instant::now();
-        // Read all data the server has to offer, which can be multiple messages
-        // buffered in 8196 bytes chunks.
+        // The reply can arrive in several chunks: `Server::recv` returns early
+        // once it has buffered 8196 bytes of rows or COPY data.
         loop {
             let response = self
                 .receive_server_message(server, address, pool, client_stats)
@@ -55,7 +59,8 @@ where
                 read.replied(&response, server.last_reply().0, query_start.elapsed());
             }
             let response = self.rewrite_response(response, server, pool).await?;
-            // Must follow rewrite_response, which strips HiddenDescribe replies.
+            // This must follow `rewrite_response`, which removes the replies to
+            // Describes pgcat added.
             self.observe_deallocate_in_reply(
                 &response,
                 server.last_reply_deallocated_all(),
@@ -67,17 +72,18 @@ where
             if !server.is_data_available() {
                 let sent = message.unwrap_or(&self.buffer);
                 let set = server.take_settings_set();
-                // A SET that may have changed the client's startup settings:
-                // they're set again at the next checkout.
+                // After a SET that may have changed the client's startup
+                // settings, pgcat no longer knows the server's values, so they
+                // are set again at the next checkout.
                 if set
                     && (self.prepared_changes_settings
                         || startup_settings::may_change(sent, &self.startup_settings.other))
                 {
                     server.forget_startup_settings();
                 }
-                // RESET, RESET ALL, DISCARD ALL and SET ... TO DEFAULT return
-                // the client's startup settings too, once it's out of any
-                // transaction.
+                // After RESET, RESET ALL, DISCARD ALL or SET ... TO DEFAULT,
+                // the client's startup settings are set again too, once the
+                // server is out of any transaction.
                 let binds_default = std::mem::take(&mut self.binds_default);
                 let reset = server.take_settings_reset()
                     || (set && (binds_default || startup_settings::says_default(sent)));
@@ -92,7 +98,8 @@ where
             match write_all_flush(&mut self.write, &response).await {
                 Ok(_) => (),
                 Err(err) => {
-                    // We might be in some kind of error/in between protocol state, better to just kill this server
+                    // The client is gone in the middle of the server's
+                    // reply, so the server is closed.
                     server.mark_bad(err.to_string().as_str());
                     return Err(err);
                 }
@@ -103,7 +110,6 @@ where
             }
         }
 
-        // Report query executed statistics.
         client_stats.query();
         server.stats().query(
             Instant::now().duration_since(query_start).as_millis() as u64,
@@ -117,14 +123,16 @@ where
         Ok(())
     }
 
-    /// The client's statements returned settings to the server connection's
-    /// defaults (RESET, RESET ALL, DISCARD ALL, SET ... TO DEFAULT), where
-    /// Postgres returns to the client's startup values: those are set again
-    /// once the batch's `response` ends with the server idle, outside any
-    /// transaction, so nothing runs inside one. Their ParameterStatus
-    /// messages go before its ReadyForQuery. The server refusing (a cancel,
-    /// say) leaves the server's defaults, with a warning: the session goes
-    /// on.
+    /// Sets the client's startup settings again after its statements returned
+    /// settings to the server connection's defaults (RESET, RESET ALL,
+    /// DISCARD ALL, SET ... TO DEFAULT). On Postgres, those return to the
+    /// values the client gave at startup, but pgcat's server connection was
+    /// started with other values. They are set once the batch's `response`
+    /// ends with the server idle, outside any transaction, so nothing runs
+    /// inside one, and the ParameterStatus messages they produce go before
+    /// the ReadyForQuery. If the server refuses one (a value it no longer
+    /// accepts, or a cancel), that one keeps the server's default, a warning
+    /// is logged, and the session goes on.
     async fn restore_startup_settings(
         &mut self,
         mut response: BytesMut,
@@ -133,8 +141,8 @@ where
     ) -> Result<BytesMut, Error> {
         let idle = response.len() >= 6 && response[response.len() - 6..] == *b"Z\0\0\0\x05I";
         if !idle {
-            // In a transaction, the next idle point; in COPY or after a
-            // Flush, the batch's end.
+            // Not idle yet: in a transaction, the settings are set at the
+            // next idle point; in COPY or after a Flush, at the batch's end.
             return Ok(response);
         }
         self.restore_pending = false;
@@ -151,8 +159,9 @@ where
             .run_for_client(&query, &mut self.server_parameters)
             .await?;
         if error.is_some() {
-            // The server refused one, a value it no longer accepts say: the
-            // others are set one at a time, and that one stays reset.
+            // The server refused one, for example a value it no longer
+            // accepts. The settings are then set one at a time, and the
+            // refused one keeps the server's default.
             server.forget_startup_settings();
             for setting in &defaults {
                 let one = startup_settings::restore_query(std::slice::from_ref(setting))
@@ -176,6 +185,7 @@ where
         Ok(response)
     }
 
+    /// Sends `message` to the server. If sending fails, the server is banned.
     pub(super) async fn send_server_message(
         &self,
         server: &mut Server,
@@ -193,9 +203,12 @@ where
         }
     }
 
-    /// Clear the client's named prepared-statement maps when the server completed
-    /// `DEALLOCATE ALL` or `DISCARD ALL`, preserving the unnamed statement (`""`)
-    /// and any statements parsed after that command in the same pipelined batch.
+    /// Clears the client's named prepared statements when the server
+    /// completed `DEALLOCATE ALL` or `DISCARD ALL`, keeping the unnamed
+    /// statement (`""`) and any statements parsed after that command in the
+    /// same pipelined batch. `message` is a chunk of the reply, `reset` says
+    /// the server saw such a command, and `reply_done` that the chunk ends the
+    /// reply.
     pub(super) fn observe_deallocate_in_reply(
         &mut self,
         message: &[u8],
@@ -268,6 +281,10 @@ where
         }
     }
 
+    /// Reads the next chunk of the server's reply, with the server's text
+    /// withheld if the pool asks for it. If the pool's statement timeout
+    /// passes first, the server is closed and banned, and the queries running
+    /// for the client are cancelled.
     pub(super) async fn receive_server_message(
         &mut self,
         server: &mut Server,
@@ -292,9 +309,10 @@ where
                         withhold_server_text(&mut message);
                     }
 
-                    // The server says its session reads strings differently now,
-                    // e.g. a function changed standard_conforming_strings: the
-                    // tenant guard can't check what the client sends next.
+                    // The server says its session now reads strings
+                    // differently (for example, a function changed
+                    // standard_conforming_strings), so the tenant guard can't
+                    // check what the client sends next.
                     if pool.settings.tenant_guard.is_some() {
                         if let Some(error) = unreadable_session(&self.server_parameters) {
                             server.mark_bad("the session can't be read by the tenant guard");

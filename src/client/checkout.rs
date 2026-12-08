@@ -1,3 +1,6 @@
+//! Checking servers out of the pool for a client and giving them back,
+//! including the servers of a transaction pgcat keeps on several shards.
+
 use crate::errors::Error;
 use crate::identity::Identity;
 use bytes::BytesMut;
@@ -20,12 +23,12 @@ where
     S: tokio::io::AsyncRead + std::marker::Unpin,
     T: tokio::io::AsyncWrite + std::marker::Unpin,
 {
-    /// A server of `shard` for the client's message with this `code`: as
-    /// `check_out`, but in a transaction pgcat keeps, it's the one the
-    /// transaction has there. A shard that has none joins: its server
-    /// begins the transaction as the others did. `beside`: the client
-    /// holds other servers of the pool meanwhile, as a statement on several
-    /// shards does.
+    /// A server of `shard` for the client's message with this `code`. Outside
+    /// a transaction pgcat keeps, this is `check_out`. In one, it is the
+    /// server the transaction already holds on that shard; a shard the
+    /// transaction hasn't reached yet joins it, its new server beginning the
+    /// transaction as the others did. `beside` says the client holds other
+    /// servers of the pool meanwhile, as a statement on several shards does.
     pub(super) async fn take(
         &mut self,
         query_router: &mut QueryRouter,
@@ -41,21 +44,23 @@ where
                 .check_out(query_router, pool, shard, role, code, replanned, beside)
                 .await;
         };
-        // A statement that names no shard runs on one that's in.
+        // A statement that names no shard runs on any shard already in the
+        // transaction.
         let of_shard = |(_, address): &(PooledConnection, Address)| {
             shard.is_none_or(|shard| address.shard == shard)
         };
         if let Some(held) = transaction.held.iter().position(of_shard) {
             let (mut server, address) = transaction.held.swap_remove(held);
             self.attach(&mut server, &address);
-            // As at checkout: the fan-out sends its statements itself.
+            // The tenant parameter is set as at checkout, because statements
+            // sent to several shards at once go to the servers directly.
             self.sync_tenant(&mut server, pool).await?;
             return Ok(Some((server, address)));
         }
 
         let joining = transaction.joining();
         let beside = beside || !transaction.held.is_empty();
-        // What it reads may be what it wrote.
+        // The transaction may read what it wrote, so it runs on primaries.
         let primary = Some(Role::Primary);
         let Some((mut server, address)) = self
             .check_out(query_router, pool, shard, primary, code, replanned, beside)
@@ -66,7 +71,9 @@ where
         let Some(mut error) = server.run_statement(&joining).await? else {
             return Ok(Some((server, address)));
         };
-        // What the client set can't be set here, say.
+        // The shard couldn't join: its server refused one of the statements
+        // the others ran (the BEGIN, a SET or a savepoint), for example a
+        // setting it doesn't have. The server goes back to the pool.
         self.check_in(&mut server).await?;
         if self.withhold_server_text {
             withhold_server_text(&mut error);
@@ -80,9 +87,10 @@ where
         Ok(None)
     }
 
-    /// The client's message is done with a server. One of a transaction
-    /// pgcat keeps stays the transaction's, which has failed if the shard's
-    /// part of it has.
+    /// The client's message is done with a server. Outside a transaction
+    /// pgcat keeps, the server goes back to the pool. In one, the transaction
+    /// keeps it, and the transaction is marked failed if the server is bad or
+    /// no longer in a healthy transaction.
     pub(super) async fn give_back(
         &mut self,
         (mut server, address): (PooledConnection, Address),
@@ -90,7 +98,7 @@ where
         let Some(transaction) = &mut self.distributed else {
             return self.check_in(&mut server).await;
         };
-        // The shard would read the next statement as the COPY's data.
+        // A server still in COPY would read the next statement as COPY data.
         if server.in_copy_mode() {
             server.mark_bad("kept while still in copy mode");
         }
@@ -101,10 +109,11 @@ where
         Ok(())
     }
 
-    /// Check a server of `shard` with this `role` out of the pool for the
-    /// client's message with this `code`. `None` if there's none, or what
-    /// was planned can't run anymore: the client was told. A pause doesn't
-    /// hold up a client that holds another server of the pool, `beside`.
+    /// Checks a server of `shard` with this `role` out of the pool for the
+    /// client's message with this `code`, and prepares it for the client.
+    /// Returns `None`, with the client already answered, if no server could
+    /// be had or what was planned can no longer run. `beside` says the client
+    /// holds another server of the pool, so a pause doesn't hold it up.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn check_out(
         &mut self,
@@ -121,7 +130,6 @@ where
             self.stats.waiting();
         }
 
-        // Grab a server from the pool.
         let checkout = pool.get_beside(shard, role, &self.stats, beside);
         let (mut reference, address) = match checkout.await {
             Ok(conn) => {
@@ -129,20 +137,19 @@ where
                 conn
             }
             Err(err) => {
-                // Client is attempting to get results from the server,
-                // but we were unable to grab a connection from the pool
-                // We'll send back an error message and clean the extended
-                // protocol buffer
+                // No server: the client is sent an error, and what was
+                // planned for the message is dropped.
                 self.stats.idle();
                 self.response_rewriter.reset();
                 self.query_plan = None;
 
-                // A key on no shard isn't a server pgcat couldn't get: the
-                // client has nothing to try again, and it isn't counted.
+                // A sharding key that maps to no shard is not a failure to
+                // get a server: retrying can't help, so it doesn't count
+                // toward the checkout failure limit.
                 let nowhere = matches!(err, Error::InvalidShardId(NOWHERE));
                 if nowhere {
-                    // The statements after it without a key would stay on
-                    // the key's shard, and it has none.
+                    // Otherwise the statements after it without a key
+                    // would stay on the key's shard, which doesn't exist.
                     query_router.set_shard(None, Chose::Nothing);
                 }
                 let error = match nowhere {
@@ -153,10 +160,10 @@ where
                     ),
                 };
                 match code {
-                    // The buffered batch was not sent, so it is dropped: a
-                    // later Sync must not run it. On Flush, as the server
-                    // would, everything until the next Sync is ignored,
-                    // and no ReadyForQuery is sent before it.
+                    // The buffered batch was not sent, so it is dropped and
+                    // a later Sync doesn't run it. After a Flush, as the
+                    // server would, everything until the next Sync is
+                    // ignored, and no ReadyForQuery is sent until then.
                     b'S' | b'H' => {
                         let sync = code == b'S';
                         if sync {
@@ -164,8 +171,8 @@ where
                         }
                         self.reject_batch(&error, sync, None).await?;
                     }
-                    // Extended messages buffered before a simple Query
-                    // stay buffered: only the Query is refused.
+                    // Extended-protocol messages buffered before a simple
+                    // Query stay buffered: only the Query is refused.
                     b'Q' => {
                         trace_context::query_refused(
                             &mut self.traces,
@@ -175,7 +182,7 @@ where
                         );
                         error_response(&mut self.write, &error).await?
                     }
-                    // A function call, say, which has no span.
+                    // A FunctionCall, for example, which has no trace span.
                     _ => error_response(&mut self.write, &error).await?,
                 }
 
@@ -201,8 +208,8 @@ where
                             "checkout failure limit reached ({} / {})",
                             self.checkout_failures, limit
                         );
-                        // The session ends: extended messages still waiting
-                        // for their Sync never run.
+                        // The session ends, and extended-protocol messages
+                        // still waiting for their Sync never run.
                         trace_context::refused(
                             &mut self.traces,
                             &with_sqlstate(NO_SERVER_CONNECTION, &error),
@@ -218,10 +225,10 @@ where
         };
 
         // What was planned before a reload changed the plugin configuration
-        // (while the pool was paused, or the client waited for a server)
-        // can't run.
+        // (while the pool was paused, or while the client waited for a
+        // server) can't run. Nothing was sent on the server yet, so it just
+        // goes back to the pool.
         replanned |= self.follow_reload(query_router);
-        // Nothing was sent on the server yet: it goes back to the pool.
         if (replanned && self.refuse_stale_plan(code).await?)
             || self.recheck_identity(query_router, code, None).await?
         {
@@ -253,7 +260,7 @@ where
             self.startup_settings.remove(&name);
         }
         if let Some(mut error) = sync.error {
-            // Postgres would have refused the session.
+            // Postgres would have refused the session at startup.
             if self.withhold_server_text {
                 withhold_server_text(&mut error);
             }
@@ -261,13 +268,14 @@ where
             fatal_response(&mut self.write, &error.code, &error.message).await?;
             return Err(Error::ClientError(error.message));
         }
-        // The last user's statements may have changed the tenant parameter
-        // without naming it (a function, view or default that sets it), so
-        // it's set at every checkout, whatever pgcat set before.
+        // The previous user's statements may have changed the tenant
+        // parameter without naming it (through a function, a view or a
+        // default that sets it), so it is set at every checkout, whatever
+        // pgcat set before.
         server.forget_tenant();
         self.sync_tenant(server, pool).await?;
-        // From here the session is the client's: if an error takes the
-        // server back before its cleanup, the pool closes it.
+        // From here the server's session is the client's: if an error returns
+        // the server to the pool before its cleanup, the pool closes it.
         if !self.transaction_mode {
             server.hold_for_session();
         }
@@ -275,8 +283,9 @@ where
         Ok(Some((reference, address)))
     }
 
-    /// The read `message` checks a server out for, if the shards the pool's
-    /// rows are moving to read it too: one sharding key sent it to one shard.
+    /// The read that `message` checks a server out for, if the shadow shards
+    /// (the shards the pool's rows are moving to) should read it too. That is
+    /// a Query or a Sync whose statement one sharding key sent to one shard.
     pub(super) fn shadowed(
         &self,
         pool: &ConnectionPool,
@@ -284,8 +293,8 @@ where
         route: &Route,
         message: &BytesMut,
     ) -> Option<mirrors::Read> {
-        // What a transaction reads may be what it wrote, which the new
-        // shards don't have.
+        // A transaction may read what it wrote, which the shadow shards don't
+        // have.
         if self.distributed.is_some() {
             return None;
         }
@@ -313,12 +322,11 @@ where
 
     /// The client's message runs on `server`, at `address`.
     fn attach(&mut self, server: &mut Server, address: &Address) {
-        // Server is assigned to the client in case the client wants to
-        // cancel a query later.
+        // The server is claimed with the client's cancel key, so a
+        // CancelRequest from the client reaches it.
         server.claim(self.process_id, self.secret_key);
         self.connected_to_server = true;
 
-        // Update statistics
         self.stats.active();
 
         self.last_address_id = Some(address.id);
@@ -327,12 +335,13 @@ where
 
     /// The client's server goes back to the pool.
     pub(super) async fn check_in(&mut self, server: &mut Server) -> Result<(), Error> {
-        // The server is no longer bound to us, we can't cancel it's queries anymore.
         debug!("Releasing server back into the pool");
 
-        // The client's cancel can't reach the cleanup.
+        // The server is unclaimed first, so a CancelRequest from the client
+        // can't interrupt the cleanup.
         server.unclaim(self.process_id, self.secret_key);
-        // A bad one is closed, which ends what it has open.
+        // A bad server is closed, which ends whatever it has open, so it
+        // isn't cleaned up.
         if !server.is_bad() {
             server.checkin_cleanup().await?;
         }
@@ -345,8 +354,8 @@ where
         Ok(())
     }
 
-    /// Retrieve connection pool, if it exists.
-    /// Return an error to the client otherwise.
+    /// The client's pool. If it no longer exists (a reload removed it), the
+    /// client is sent an error.
     pub(super) async fn get_pool(&mut self) -> Result<ConnectionPool, Error> {
         match get_pool(&self.pool_name, &self.username) {
             Some(pool) => Ok(pool),
@@ -370,7 +379,8 @@ where
         }
     }
 
-    /// Release the server from the client: it can't cancel its queries anymore.
+    /// Removes the client's cancel key from the cancel map, so a CancelRequest
+    /// with it no longer reaches the client's server.
     pub fn release(&self) {
         let mut guard = self.client_server_map.lock();
         guard.remove(&(self.process_id, self.secret_key));

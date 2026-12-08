@@ -1,3 +1,8 @@
+//! Statements that run on several shards at once: sending each shard its
+//! part, merging the replies into one for the client, COPY into several
+//! shards, and ending the transactions of the shards that wrote, with
+//! two-phase commit when the pool has it.
+
 use crate::errors::Error;
 use crate::identity::utf8_client;
 use bytes::{BufMut, BytesMut};
@@ -21,12 +26,13 @@ use super::{
     NOT_SIMPLE_COPY, NOT_WITH_LISTS, SHARD_FAILED, SYNC_BYTES,
 };
 
-/// A statement for several shards: what each is sent, and what merges their
-/// replies.
+/// A statement for several shards: what each shard is sent, and what merges
+/// their replies.
 pub(super) struct Scatter {
     pub(super) gather: Gather,
     pub(super) parts: Vec<(usize, Part)>,
-    /// The data the client sends next, if the statement is a COPY of it.
+    /// Where the data the client sends next goes, if the statement is a
+    /// COPY FROM STDIN.
     pub(super) copy: Option<Copied>,
 }
 
@@ -38,17 +44,20 @@ pub(super) enum Copied {
     Whole,
 }
 
-/// What a shard is sent of a statement for several: the statement, or
-/// what the shard runs of it, as an INSERT's rows that are its own.
+/// What one shard is sent of a statement for several: the statement itself,
+/// or the part of it the shard runs, such as only the rows of an INSERT that
+/// belong to that shard. A simple query or an extended-protocol batch.
 pub(super) enum Part {
     Query(BytesMut),
     Batch(VecDeque<ExtendedProtocolData>),
 }
 
-/// A `batch` as a shard runs `part` in place of its statement: parsed
-/// first, as the unnamed statement, and bound in place of the client's.
-/// The parameters that `part` leaves out, as an INSERT's rows of other
-/// shards, keep their numbers, as NULLs.
+/// The `batch` rewritten so that a shard runs `part` in place of the client's
+/// statement. `part` is parsed first as the unnamed statement, and the Bind
+/// binds it in place of the client's statement. The client's Parse is
+/// answered by pgcat with ParseComplete. Parameters that `part` doesn't use
+/// (the values of an INSERT's rows for other shards, for example) keep their
+/// numbers and are sent as NULL.
 fn part_batch(
     batch: &VecDeque<ExtendedProtocolData>,
     part: &Statement,
@@ -62,7 +71,8 @@ fn part_batch(
     for (index, param_type) in types.iter_mut().enumerate() {
         if !used.contains(&(index as i64 + 1)) {
             params.set(index, params.format(index), None);
-            // The server has nothing to infer its type from.
+            // The statement no longer uses the parameter, so the server
+            // can't infer its type: it is declared as text.
             if *param_type == 0 {
                 *param_type = TEXT_OID;
             }
@@ -96,10 +106,14 @@ where
     S: tokio::io::AsyncRead + std::marker::Unpin,
     T: tokio::io::AsyncWrite + std::marker::Unpin,
 {
-    /// Run a statement on several shards, and send the client the one reply
-    /// made of theirs. Shards that write commit once all have written: an
-    /// error before that rolls all of them back, and so does one of a
-    /// commit, with `two_phase_commit`.
+    /// Runs a statement on several shards and sends the client one reply
+    /// made of theirs. Outside a transaction pgcat keeps, the shards that
+    /// write do so in a transaction each, and commit once all have written.
+    /// An error before that rolls all of them back. With `two_phase_commit`,
+    /// so does an error while committing.
+    ///
+    /// A plan answered in pgcat may need more rows from the shards, so the
+    /// shards can be asked several times (`Gather::ask`).
     pub(super) async fn scatter(
         &mut self,
         Scatter {
@@ -113,14 +127,15 @@ where
     ) -> Result<(), Error> {
         // The servers that write, each in a transaction.
         let mut writers = Vec::new();
-        // The name that all but the last prepare theirs under, with
-        // `two_phase_commit`.
+        // With `two_phase_commit`, the decision name under which every
+        // writer but the last prepares its transaction.
         let mut prepared = None;
-        // Whether a shard had no server: the client was told.
+        // Whether a shard had no server. The client has been told.
         let mut refused = false;
 
         loop {
-            // One server of each shard, and each part with its shard's.
+            // One server per shard, and each part with the index of its
+            // shard's server.
             let mut servers: Vec<(PooledConnection, Address)> = Vec::new();
             let mut asked = Vec::new();
             for (shard, part) in mem::take(&mut parts) {
@@ -144,7 +159,7 @@ where
                 }
                 asked.push((held.unwrap_or(servers.len() - 1), part));
             }
-            // No shard is sent its part if one of them has no server.
+            // If one shard has no server, no shard is sent its part.
             if refused {
                 gather.fail();
                 for server in servers {
@@ -172,7 +187,8 @@ where
                 }
             }
             if replied.is_err() {
-                // A reply left unread would be the next client's.
+                // A reply left unread would be read by the server's next
+                // client, so the servers are closed.
                 for (server, _) in &mut servers {
                     server.mark_bad("a shard's reply was not read");
                 }
@@ -186,7 +202,7 @@ where
                 }
             }
 
-            // An answer made in pgcat may take more of the shards' rows.
+            // An answer made in pgcat may need more of the shards' rows.
             let asked = gather.ask().await.into_iter();
             parts.extend(asked.map(|(shard, query)| (shard, Part::Query(query))));
             if parts.is_empty() {
@@ -194,13 +210,13 @@ where
             }
         }
 
-        // What follows ends the transactions of the shards that write,
-        // unless they are the client's, which stay open. A shard's COMMIT
-        // can fail too, as a deferred constraint does: so the error, if one
-        // did.
+        // What follows ends the transactions of the shards that wrote,
+        // unless they are part of a transaction pgcat keeps, which stays
+        // open. A shard's COMMIT can fail too (on a deferred constraint, for
+        // example), so the result is the error for the client, if any.
         let mut copy_pending = Vec::new();
         let ended: Result<Option<BytesMut>, Error> = async {
-            // Every shard waits for its data of the COPY.
+            // Every shard of a COPY waits for its data.
             if let Some(copy) = copy {
                 let end = match gather.failed() {
                     true => copy_fail(SHARD_FAILED),
@@ -209,7 +225,8 @@ where
                             .await?
                     }
                 };
-                // A shard that failed doesn't wait any more.
+                // A shard that failed has left COPY mode and isn't sent the
+                // end.
                 for (server, address) in &mut writers {
                     if server.in_copy_mode() {
                         self.send_server_message(server, &end, address, pool)
@@ -255,7 +272,8 @@ where
             }
         }
         for mut writer in writers {
-            // A transaction left open would be the next client's.
+            // A transaction left open would become the next client's, so a
+            // server whose transaction wasn't ended is closed.
             if ended.is_err() {
                 writer.0.mark_bad("a shard's transaction was not ended");
             }
@@ -266,7 +284,8 @@ where
             return Ok(());
         }
 
-        // The answer pgcat makes of the shards' rows, or why it has none.
+        // The rows pgcat made of the shards' rows, or the error saying why
+        // it has none.
         while let Some(mut rows) = gather.rows().await {
             if self.withhold_server_text {
                 withhold_server_text(&mut rows);
@@ -286,16 +305,21 @@ where
     /// Sends each part of a statement to its shard's server, one of
     /// `servers`, and reads the replies, in the order of the parts.
     ///
-    /// Shards that read are all sent their parts before any reply is read,
-    /// so they run them at once, and so are the shards of a `copy`, which
-    /// then wait for its rows. Shards that write rows take turns, in the
-    /// order of the shards: at once, two statements could each wait on one
-    /// shard for a row the other wrote on another, and no shard would know.
+    /// Shards that only read are all sent their parts before any reply is
+    /// read, so they run at the same time. So are the shards of a `copy`,
+    /// which then wait for the client's data. Shards that write take turns,
+    /// in the order of the parts: if they ran at the same time, two
+    /// statements could each wait on one shard for a row lock the other
+    /// holds on another shard, a deadlock that no single shard can detect.
     ///
-    /// A shard that writes begins a transaction first, unless it's in the
-    /// client's. With `two_phase_commit`, all but the last prepare theirs
-    /// under the name returned: right after their parts, or for a `copy`
-    /// when the caller tells them to.
+    /// Outside a transaction pgcat keeps, a shard that writes is sent BEGIN
+    /// first. With `two_phase_commit` and more than one shard, the last
+    /// shard is told to record the decision with its BEGIN, the decision's
+    /// name is stored in `prepared`, and every other shard is sent
+    /// PREPARE TRANSACTION right after its part, or, for a `copy`, when the
+    /// caller sends it after the data. `pending` counts, per server, the
+    /// replies sent for but not yet read, which `two_phase::abort` needs
+    /// after a statement timeout.
     #[allow(clippy::too_many_arguments)] // The state of one scatter, borrowed piecewise.
     async fn ask(
         &mut self,
@@ -307,10 +331,11 @@ where
         prepared: &mut Option<String>,
         pending: &mut [usize],
     ) -> Result<(), Error> {
-        // What each part sends its server, and the replies pgcat gives itself
-        // to it, for when the shard's reply is read. A batch may have its
-        // server prepare a statement first, and waits for that: so before
-        // the server is sent anything that it replies to later.
+        // What each part sends its server, and the replies pgcat made itself
+        // for it, to go out when the shard's reply is read. Processing a
+        // batch may prepare a statement on the server first and wait for its
+        // reply, so all batches are processed before any server is sent
+        // something whose reply is read later.
         let mut sends = Vec::new();
         for (server, part) in parts {
             let (reference, address) = &mut servers[server];
@@ -369,13 +394,15 @@ where
                     .await?;
                 pending[*server] += 1;
             }
-            // The replies to what came ahead of the first parts.
+            // The replies to the BEGINs (and the decision) sent ahead of the
+            // first parts.
             if turn == 0 && begins {
                 for (server, _) in servers.iter_mut() {
                     server.reply().await?;
                 }
-                // Without a decision, the client has its error ahead of
-                // the first shard's reply, and the write fails.
+                // If the decision couldn't be recorded, the client gets the
+                // error ahead of the first shard's reply, and the write
+                // fails.
                 if two_phase {
                     match two_phase::decided(servers).await? {
                         Ok(name) => *prepared = Some(name),
@@ -392,8 +419,8 @@ where
                 }
             }
 
-            // Replies that merge are read together: more of the one whose
-            // rows the client's next row waits for.
+            // Replies that are merged row by row are read together, always
+            // more of the one that the client's next row waits for.
             while let Some(part) = gather.waits(parts.len()) {
                 let (server, _, ahead, held) = &mut parts[part];
                 let (reference, address) = &mut servers[*server];
@@ -404,7 +431,8 @@ where
             }
             for (part, (server, _, ahead, held)) in parts.iter_mut().enumerate() {
                 let (reference, address) = &mut servers[*server];
-                // Closed, with the rest of a read that failed.
+                // The server was closed with the rest of its reply unread,
+                // because the read failed (see `gather_chunk`).
                 if reference.is_bad() && gather.failed() && !gather.writes() {
                     continue;
                 }
@@ -424,8 +452,8 @@ where
         Ok(())
     }
 
-    /// Reads a shard's reply to what it was sent, to its end, and sends the
-    /// client what it gets of it.
+    /// Reads a shard's reply to what it was sent, to the end, and sends the
+    /// client its share of it.
     async fn gather_reply(
         &mut self,
         gather: &mut Gather,
@@ -437,9 +465,9 @@ where
         Ok(())
     }
 
-    /// Reads as much of a shard's reply as it has sent, and sends the
-    /// client what it gets of it. Returns whether to read on: the reply
-    /// hasn't ended.
+    /// Reads as much of a shard's reply as has arrived, and sends the client
+    /// its share of it. Returns whether to read on, because the reply hasn't
+    /// ended.
     async fn gather_chunk(
         &mut self,
         gather: &mut Gather,
@@ -447,7 +475,7 @@ where
         address: &Address,
         pool: &ConnectionPool,
     ) -> Result<bool, Error> {
-        // The replies pgcat gives itself come ahead of the shard's.
+        // The replies pgcat made itself come ahead of the shard's.
         let mut response = mem::take(&mut self.response_message_queue_buffer);
         let chunk = self
             .receive_server_message(server, address, pool, &self.stats.clone())
@@ -457,14 +485,16 @@ where
             Ok(reply) => write_all_flush(&mut self.write, &reply).await,
             Err(err) => Err(err),
         };
-        // The rest of the shard's reply is still to come.
+        // The rest of the shard's reply is still to come, so the server
+        // can't be reused.
         if let Err(err) = reply {
             server.mark_bad(&err.to_string());
             return Err(err);
         }
-        // The rest of a read that failed isn't read: closing the server
-        // stops the shard. Not one of the client's transaction, which
-        // may roll back to a savepoint and go on.
+        // The rest of the reply to a read that failed isn't read: closing
+        // the server stops the shard's work. A server of a transaction pgcat
+        // keeps is not closed, because the client may roll back to a
+        // savepoint and go on.
         let closes = !gather.writes() && self.distributed.is_none();
         let stopped = server.is_data_available() && gather.failed() && closes;
         if stopped {
@@ -473,11 +503,11 @@ where
         Ok(server.is_data_available() && !stopped)
     }
 
-    /// Asks the client for the data of a COPY, and sends each shard, in the
-    /// order of `writers`, the rows of its sharding keys, or all of it.
-    /// Returns what ends the data for every shard: the client's CopyDone or
-    /// CopyFail, or a CopyFail for data pgcat can't split, which the client
-    /// is told.
+    /// Asks the client for the data of a COPY FROM STDIN, and sends each
+    /// shard, in the order of `writers`, the rows whose sharding keys are
+    /// its own, or all of the data. Returns the message that ends the data
+    /// for every shard: the client's CopyDone or CopyFail, or a CopyFail for
+    /// data pgcat can't split, in which case the client is sent the error.
     async fn copy_in(
         &mut self,
         mut copy: Copied,
@@ -497,7 +527,7 @@ where
                 b'd' => false,
                 b'c' => true,
                 b'f' => break message,
-                // Flush and Sync say nothing in a COPY.
+                // Postgres ignores Flush and Sync during COPY FROM STDIN.
                 b'H' | b'S' => continue,
                 code => {
                     let code = char::from(code);
@@ -505,7 +535,8 @@ where
                     return Err(Error::ProtocolSyncError(unexpected));
                 }
             };
-            // The client sends the rest of its data all the same.
+            // After a failure the client still sends the rest of its data,
+            // which is read and dropped.
             if failure.is_none() {
                 let data = &message[5..];
                 failure = match &mut copy {
@@ -538,10 +569,11 @@ where
         Ok(copy_fail(why))
     }
 
-    /// How the buffered batch runs on several shards, if a Bind of it has to.
-    /// `Err` is why it can't: each shard's server is taken in turn, so only
-    /// one statement, bound once, executed once at the end and `alone`
-    /// (ended by Sync, with no server held) can.
+    /// How the buffered batch runs on several shards, if a Bind in it has to.
+    /// `Err` says why it can't. Each shard's server is checked out in turn,
+    /// so only a batch of one statement, bound once and executed once at the
+    /// end, can run on several shards, and only when it is `alone`: ended by
+    /// a Sync, with no server held.
     pub(super) fn scatter_batch(
         &mut self,
         alone: bool,
@@ -551,7 +583,8 @@ where
             return Ok(None);
         };
         let plan = plan?;
-        // The client's data would come after the batch.
+        // The client's COPY data would come after the batch, which isn't
+        // supported.
         if matches!(plan, Plan::Copy(_) | Plan::Replicate { copy: true }) {
             return Err(NOT_SIMPLE_COPY);
         }
@@ -559,8 +592,8 @@ where
         let (mut binds, mut fetches, mut described) = (vec![], vec![], false);
         for (index, data) in self.extended_protocol_data_buffer.iter().enumerate() {
             match data {
-                // The client would get the reply to what follows the Execute
-                // before the end of the Execute's.
+                // Nothing may follow the Execute: the client would get the
+                // reply to it before the end of the Execute's reply.
                 _ if !fetches.is_empty() => return Err(NOT_ONE_EXECUTE),
                 ExtendedProtocolData::Parse { .. } | ExtendedProtocolData::Close { .. } => (),
                 ExtendedProtocolData::Bind {
@@ -569,11 +602,11 @@ where
                     plan: None,
                     lists,
                 } => binds.push((index, data, statement, lists.is_some())),
-                // Of the portal.
+                // A Describe of the portal.
                 ExtendedProtocolData::Describe {
                     data, plan: None, ..
                 } if data.get(5) == Some(&b'P') => described = true,
-                // Its row limit ends it.
+                // The last four bytes of an Execute are its row limit.
                 ExtendedProtocolData::Execute { data } => {
                     fetches.extend(data.last_chunk().map(|rows| i32::from_be_bytes(*rows)))
                 }
@@ -594,15 +627,16 @@ where
         let combines = matches!(plan, Plan::Combine(_) | Plan::Sorted(_));
         let local = matches!(plan, Plan::DataFusion);
         let sorted = match &plan {
-            // The client's SQL, which is sorted, or answered in pgcat,
-            // isn't the statement's.
+            // A sorted or locally answered plan works from the client's SQL,
+            // but with IN lists packed as arrays (`pack_in_lists`) the shards
+            // run a different statement.
             Plan::Sorted(_) | Plan::DataFusion if listed => return Err(NOT_WITH_LISTS),
             Plan::Sorted(sorted) => Some(sorted.clone()),
             _ => None,
         };
         let gather = match plan {
-            // Their text is put in order as UTF-8, which only such a
-            // client's is.
+            // pgcat compares text as UTF-8, which only a UTF-8 client's
+            // text is.
             Plan::DataFusion | Plan::Sorted(_) if !utf8_client(&self.server_parameters) => None,
             Plan::DataFusion => {
                 let local =
@@ -615,14 +649,16 @@ where
         let gather = gather.ok_or(NEEDS_EVERY_ROW)?;
         let gather = (gather.bound(&bind.params(), &statement.1.types())).ok_or(NOT_AN_INTEGER)?;
         let gather = gather.fetching(fetch);
-        // The router has read the client's values.
+        // The router has read the client's values, so lists in them can now be
+        // packed for the shards.
         if let Some(why) = self.pack_in_lists().map_err(|_| NOT_ONE_EXECUTE)? {
             return Err(why);
         }
         let batch = &mut self.extended_protocol_data_buffer;
         if let Some(sorted) = sorted {
-            // The shards' rows end with what they sort by. One format, or
-            // none, is every column's.
+            // The shards' rows end with the values they are sorted by, which
+            // need result formats too. A single format, or none, already
+            // applies to every column.
             let mut params = bind.params();
             let mut formats = params.result_formats().to_vec();
             if formats.len() > 1 {
@@ -630,7 +666,9 @@ where
                 params.set_result_formats(formats);
                 bind = bind.with_params(params);
             }
-            // The rows the client fetches may be any shard's.
+            // The rows the client fetches may come from any shard, so each
+            // shard's Execute asks for that many rows plus any the client
+            // skips (`Sorted::fetch`).
             for data in batch.iter_mut() {
                 if let ExtendedProtocolData::Execute { data } = data {
                     if let Some(rows) = data.last_chunk_mut() {
@@ -639,14 +677,16 @@ where
                 }
             }
         }
-        // No shard runs a statement that pgcat answers: one says the types
-        // of its parameters and of its columns instead.
+        // No shard runs a statement that pgcat answers. The Execute is
+        // replaced with a Describe of the statement, so a shard reports the
+        // types of its parameters and columns instead.
         if local {
             let describe = Describe::empty_new().rename(&parse.name);
             let describe = BytesMut::try_from(describe).map_err(|_| NOT_ONE_EXECUTE)?;
             for data in batch.iter_mut() {
                 if let ExtendedProtocolData::Execute { data: execute } = data {
-                    // A shard would say that the portal isn't one.
+                    // An Execute of another portal would fail on the shard,
+                    // which never has that portal.
                     let portal = execute.get(5..execute.len().saturating_sub(5));
                     if portal != Some(bind.portal().as_bytes()) {
                         return Err(NOT_ONE_EXECUTE);
@@ -660,7 +700,8 @@ where
                 }
             }
         }
-        // Each shard says the types of the values to combine, or to merge by.
+        // A Describe of the portal is added so each shard reports the types
+        // of the values to combine or merge by.
         if combines && !described {
             let mut describe = Describe::empty_new().rename(bind.portal());
             describe.target = 'P';
@@ -673,8 +714,9 @@ where
 
         let parts = shards.into_iter().map(|(shard, rows)| {
             let batch = match rows {
-                // A shard's rows are sent as the client's SQL, whose
-                // parameters aren't the cached statement's.
+                // A shard's own rows would be sent as rewritten SQL, but with
+                // IN lists packed as arrays, the parameters aren't those of
+                // the client's statement.
                 Some(_) if listed => return None,
                 Some(insert) => part_batch(batch, &insert, &bind, &parse)?,
                 None => batch.clone(),

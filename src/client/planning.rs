@@ -1,3 +1,8 @@
+//! Planning the client's statements: running the query parser and the
+//! plugins on Query and Parse messages, routing Binds, keeping each prepared
+//! statement's plan, and planning again after a reload changes the plugin
+//! configuration.
+
 use crate::errors::{ClientIdentifier, Error};
 use crate::identity::{clears_identity, might_concern_identity, utf8_client, IdentityCommand};
 use bytes::BytesMut;
@@ -29,13 +34,14 @@ use super::{
     LocalStatement, ANOTHER_SHARD, NEEDS_EVERY_ROW, NOT_ALONE, NOT_COPY_ROWS, NOT_ROWS_WITH_KEYS,
 };
 
-/// What pgcat does with a Parse.
+/// What pgcat does with a Parse message.
 enum ParseOutcome {
     /// Answers it itself.
     Local(LocalStatement),
-    /// Rejects it (at the next Sync or Flush).
+    /// Rejects it, with this error sent at the next Sync or Flush.
     Rejected(String),
-    /// Sends this message, maybe rewritten, with the plugins' plan.
+    /// Sends this message to the server, possibly rewritten by plugins, with
+    /// the plugins' plan.
     Server {
         message: BytesMut,
         plan: Option<Arc<StatementPlan>>,
@@ -43,11 +49,12 @@ enum ParseOutcome {
         ends_transaction: Option<bool>,
         /// Whether a plugin changed the client's SQL text.
         rewritten: bool,
-        /// Whether it releases the transaction's locks, if pgcat could parse it.
+        /// Whether the statement releases locks (it ends the transaction or
+        /// rolls back to a savepoint), if pgcat could parse it.
         releases_locks: Option<bool>,
-        /// Whether it begins a transaction.
+        /// Whether the statement begins a transaction.
         begins_transaction: bool,
-        /// Where its Binds go.
+        /// Where the statement's Binds are routed.
         route: Route,
     },
 }
@@ -57,11 +64,11 @@ where
     S: tokio::io::AsyncRead + std::marker::Unpin,
     T: tokio::io::AsyncWrite + std::marker::Unpin,
 {
-    /// Run the query parser and plugins on a simple Query.
-    /// Returns the (possibly rewritten) message to send to the server, with
-    /// how it runs on every shard if it has to and where it goes, or None if
-    /// the client has already been answered. `server` is the connection the
-    /// client holds, if any.
+    /// Runs the query parser and the plugins on a simple Query. Returns the
+    /// message to send to the server, possibly rewritten, with how it runs on
+    /// several shards if it has to and where it is routed, or `None` if the
+    /// client has already been answered. `server` is the server the client
+    /// holds, if any.
     pub(super) async fn run_query_plugins(
         &mut self,
         query_router: &mut QueryRouter,
@@ -103,7 +110,8 @@ where
             }
         };
 
-        // As the client sent them: before plugins rewrite or refuse them.
+        // The SQL observer records the statements as the client sent them,
+        // before plugins rewrite or refuse them.
         if !self.sql_observed {
             query_router
                 .pool_settings()
@@ -111,7 +119,7 @@ where
                 .attempts(ast.len(), self.caller());
             let pool = &query_router.pool_settings().sql_observer;
             if pool.enabled() {
-                // Each statement's relations, from the original AST.
+                // The relations of each statement, from the client's AST.
                 for statement in &ast {
                     let relations = match self.observer.as_deref_mut() {
                         Some(observer) => observer.classify(pool, statement),
@@ -169,7 +177,8 @@ where
                 }
             };
 
-            // A failing response hook couldn't undo what the query committed.
+            // A response hook that fails couldn't undo what the query
+            // committed, so a query with one can't end a transaction.
             if result.plan.as_ref().is_some_and(|plan| plan.wants_response)
                 && rewritten.1.iter().any(is_transaction_end)
             {
@@ -179,7 +188,7 @@ where
                 return Ok(None);
             }
 
-            // The plan's hooks run when the query is sent.
+            // The plan's hooks run when the query is sent to the server.
             self.query_plan = result.plan.map(Arc::new);
 
             rewritten
@@ -194,8 +203,10 @@ where
                 let _ = query_router.infer(&ast);
             }
             route = query_router.route_of(&ast);
-            // A statement for every shard takes each shard's server in turn,
-            // so the client can't hold one, and no hook is run on it.
+            // A statement for several shards checks out each shard's server in
+            // turn, so it runs only when the client holds no server, in
+            // transaction mode, with no plugin plan whose hooks would run on a
+            // server, and alone in its Query.
             let alone = server.is_none()
                 && self.transaction_mode
                 && self.query_plan.is_none()
@@ -206,7 +217,8 @@ where
                 }
                 let plan = plan?;
                 let shards = query_router.parts(&plan, None).ok_or(NOT_ROWS_WITH_KEYS)?;
-                // A shard only describes what pgcat answers.
+                // For a statement pgcat answers itself, a shard only describes
+                // it, to give the column types.
                 let whole = match plan {
                     Plan::DataFusion => describe_query(query_text(&message)),
                     _ => message.clone(),
@@ -229,8 +241,8 @@ where
                     _ => None,
                 };
                 let gather = match plan {
-                    // Their text is put in order as UTF-8, which only such
-                    // a client's is.
+                    // pgcat compares text as UTF-8, which only a UTF-8
+                    // client's text is.
                     Plan::DataFusion | Plan::Sorted(_) if !utf8_client(&self.server_parameters) => {
                         None
                     }
@@ -260,8 +272,10 @@ where
                     return Ok(None);
                 }
             };
-            // Statements sent together run on one server, and so does what
-            // the client sends to a server it holds.
+            // Statements sent together in one Query run on one server, as
+            // does whatever the client sends to a server it holds. With a
+            // shard inferred from sharding keys, they must all be for that
+            // server.
             let on = server.as_ref().map(|server| server.address().shard);
             if (ast.len() > 1 || on.is_some())
                 && query_router.infers_shard()
@@ -277,8 +291,9 @@ where
         Ok(Some((message, scatter, route)))
     }
 
-    /// Run the query parser and plugins on a Parse message, then buffer it.
-    /// A rejected Parse is not buffered: the error is reported at the next Sync or Flush.
+    /// Runs the query parser and the plugins on a Parse message, then buffers
+    /// it. A rejected Parse is not buffered, and the error is sent at the next
+    /// Sync or Flush.
     pub(super) async fn handle_parse(
         &mut self,
         query_router: &mut QueryRouter,
@@ -291,7 +306,8 @@ where
             return Ok(());
         }
 
-        // It may run in a batch that only binds it.
+        // Whether the statement may change a startup setting is recorded now,
+        // because a later batch may only bind it.
         self.prepared_changes_settings |=
             startup_settings::may_change(&message, &self.startup_settings.other);
         let name = Parse::get_name(&message)?;
@@ -397,11 +413,12 @@ where
         }
     }
 
-    /// Route a Bind as its statement says: to its key's shard, which has to
-    /// be that of the server the client holds (`held`) and of the batch's
-    /// other keys, or, without a key, to every shard, which is kept for the
-    /// batch's Sync. What it says about the transaction pgcat keeps is kept
-    /// for the Sync too.
+    /// Routes a Bind as its statement's route says. With a sharding key, it
+    /// goes to the key's shard, which must be the shard of the server the
+    /// client holds (`held`) and of the batch's other keys. Without one, it
+    /// may go to every shard, and that plan is kept for the batch's Sync. A
+    /// transaction control statement for the transaction pgcat keeps is also
+    /// kept for the Sync.
     pub(super) fn route_bind(
         &mut self,
         query_router: &mut QueryRouter,
@@ -439,7 +456,7 @@ where
         Ok(())
     }
 
-    /// Keep a statement's plan, effects and route, and the client's Parse for
+    /// Keeps a statement's plan, effects and route, and the client's Parse for
     /// planning it again if the plugin configuration changes. A new statement
     /// with the same name replaces them.
     fn remember_statement(
@@ -456,7 +473,7 @@ where
             .set(name.to_string(), plan, origin, effects, route);
     }
 
-    /// Run the query parser and plugins on a Parse message.
+    /// Runs the query parser and the plugins on a Parse message.
     async fn plan_parse(
         &mut self,
         query_router: &mut QueryRouter,
@@ -472,7 +489,8 @@ where
         let mut route = Route::default();
 
         if infer && self.routes_by_shape() && query_router.route_by_shape(&message) {
-            // No query routed by its shape begins or ends a transaction.
+            // `route_by_shape` doesn't route a query that begins or ends a
+            // transaction, so this one does neither.
             ends_transaction = Some(false);
             releases_locks = Some(false);
         } else if query_router.query_parser_enabled() || query_router.plugins_enabled() {
@@ -481,7 +499,8 @@ where
                     ends_transaction = Some(ast.iter().any(is_transaction_end));
                     releases_locks = Some(ast.iter().any(is_lock_release));
                     begins_transaction = ast.iter().any(is_transaction_begin);
-                    // As the client sent it: before plugins rewrite it.
+                    // The SQL observer classifies the statement as the client
+                    // sent it, before plugins rewrite it.
                     let relations = match self.observer.as_deref_mut() {
                         Some(observer) => observer
                             .classify_parse(&query_router.pool_settings().sql_observer, &ast),
@@ -581,7 +600,8 @@ where
                             let _ = query_router.infer(&ast);
                         }
                         route = query_router.route_of(&ast);
-                        // A key the Parse gives another type is converted.
+                        // The parameter types the Parse declares, so a
+                        // sharding key of another type is converted.
                         let parse: Parse = (&message).try_into()?;
                         route.types = parse.param_types().to_vec();
                     }
@@ -618,9 +638,10 @@ where
         })
     }
 
-    /// Plan with `settings` from now on. A batch being buffered was partly
-    /// planned with the plugin configuration before, so if that changed, the
-    /// batch is refused at its Sync. Returns whether it changed.
+    /// Plans with `settings` from now on. A batch being buffered was partly
+    /// planned with the previous plugin configuration or sharding, so if
+    /// either changed, the batch is refused at its Sync. Returns whether
+    /// either changed.
     pub(super) fn plan_with(
         &mut self,
         query_router: &mut QueryRouter,
@@ -629,7 +650,8 @@ where
         let verifier = (settings.plugins != query_router.pool_settings().plugins)
             .then(|| query_router.verifier_key());
         let before = query_router.plan_generation();
-        // A statement routed among other shards is stale too.
+        // A change in the number of shards or the sharding function makes
+        // routes stale too.
         let moved = (settings.shards, &settings.sharding_function) != {
             let settings = query_router.pool_settings();
             (settings.shards, &settings.sharding_function)
@@ -638,7 +660,8 @@ where
         if verifier.is_some_and(|verifier| verifier != query_router.verifier_key()) {
             self.verifier_generation += 1;
             self.identity_recheck = self.identity.is_some();
-            // The batch's SET PGCAT_IDENTITY was verified with the old verifier.
+            // A SET PGCAT_IDENTITY in the batch was verified with the old
+            // verifier.
             if !self.pending_identity.is_empty() {
                 self.extended_protocol_error
                     .get_or_insert_with(stale_plan_error);
@@ -656,10 +679,10 @@ where
         changed || moved
     }
 
-    /// Plan with the plugins of the client's pool as reloaded since the client
-    /// last looked, keeping the server connection it holds: it's the same
-    /// database. An atomic load unless there was a reload. Returns whether the
-    /// plugin configuration changed.
+    /// Plans with the plugins of the client's pool as reloaded since the client
+    /// last looked, keeping the server the client holds, which is still the
+    /// same database. Costs an atomic load unless there was a reload. Returns
+    /// whether the plugin configuration or the sharding changed.
     pub(super) fn follow_reload(&mut self, query_router: &mut QueryRouter) -> bool {
         let generation = pools_generation();
         if generation == self.pools_generation {
@@ -674,12 +697,12 @@ where
         }
     }
 
-    /// The client's Query or batch was planned before a reload changed the
-    /// plugin configuration: refuse it rather than run a plan made for another.
-    /// Returns whether the client was answered.
+    /// Refuses the client's Query, FunctionCall or batch, planned before a
+    /// reload changed the plugin configuration, rather than run a plan made
+    /// for another configuration. Returns whether the client was answered.
     pub(super) async fn refuse_stale_plan(&mut self, code: u8) -> Result<bool, Error> {
         match code {
-            // A function call was checked against the plugins before it.
+            // A FunctionCall was checked against the previous plugins.
             b'Q' | b'F' => {
                 self.query_plan = None;
                 self.refuse_query(&stale_plan_error(), None).await?;
@@ -696,11 +719,10 @@ where
         }
     }
 
-    /// A statement prepared before the plugin configuration changed (e.g. a
-    /// plugin checks another table after a reload) is planned again from the client's
-    /// Parse before it's bound. Plans never change what the client sees, so it
-    /// doesn't notice.
-    /// Returns an error message if the statement can't be used anymore.
+    /// Plans again, from the client's Parse, a statement prepared before the
+    /// plugin configuration changed (for example, a plugin checks another
+    /// table after a reload), before it is bound. Returns an error message if
+    /// the statement can no longer be used.
     pub(super) async fn replan_stale_statement(
         &mut self,
         query_router: &mut QueryRouter,
@@ -713,8 +735,9 @@ where
             return Ok(None);
         }
 
-        // pgcat's own answers, such as identity commands, stand. One a plugin
-        // gave has an origin, and is refused below once the generation changed.
+        // Statements pgcat answers itself, such as identity commands, stay
+        // valid. One a plugin answered has an origin, and is refused below
+        // once the plan generation changed.
         let name = Bind::get_name(bind)?;
         if self.local_statements.contains_key(&name) && self.statements.origin(&name).is_none() {
             return Ok(None);
@@ -729,16 +752,19 @@ where
 
         let original = match self.statements.origin(&name) {
             Some((_, planned_with)) if *planned_with == coverage => return Ok(None),
-            // A plugin's answer, from a configuration that has changed since: an
-            // ERROR, so the client can prepare it again on this connection.
+            // A plugin's answer, from a configuration that has changed since.
+            // The Bind fails with an error, and the session goes on, so the
+            // client can prepare the statement again on this connection.
             Some(_) if self.local_statements.contains_key(&name) => {
                 return Ok(stale().map(|message| with_sqlstate(PLUGIN_FAILED, &message)));
             }
             Some((original, _)) => original.clone(),
             None if coverage == 0 => return Ok(None),
-            // Prepared before a plugin that plans statements was on: none rewrote it.
+            // Prepared before any plugin that plans statements was enabled, so
+            // no plugin rewrote it.
             None => match self.statements.cached(&name) {
-                // But for its IN lists: the client's own SQL isn't kept.
+                // Unless its IN lists were packed as arrays: then the client's
+                // own SQL isn't kept.
                 Some(Cached { lists: Some(_), .. }) => return Ok(stale()),
                 Some(Cached { parse, .. }) => {
                     parse.as_ref().clone().named(name.clone()).try_into()?
@@ -749,12 +775,14 @@ where
         };
 
         // Without the prepared statement cache, the server has the statement
-        // under the client's name: it can't be swapped behind the client's back.
+        // under the client's name, so it can't be replaced behind the
+        // client's back.
         if !self.prepared_statements_enabled || original.is_empty() {
             return Ok(stale());
         }
 
-        // Not by its name: the client chose it, and it may say anything.
+        // The statement's name isn't logged: the client chose it, and it may
+        // contain anything.
         debug!("Planning prepared statement again after a reload");
 
         match self

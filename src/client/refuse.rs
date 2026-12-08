@@ -1,3 +1,7 @@
+//! Refusing what the client sends: rejecting a batch or a Query with an
+//! error, failing the client's transaction to match, and ending the session
+//! when it can't go on.
+
 use crate::errors::Error;
 use log::error;
 
@@ -15,8 +19,10 @@ where
     S: tokio::io::AsyncRead + std::marker::Unpin,
     T: tokio::io::AsyncWrite + std::marker::Unpin,
 {
-    /// Drop the buffered batch and report the error. Like the server, on Flush the
-    /// error is sent right away and everything until the next Sync is ignored.
+    /// Drops the buffered batch and sends the client `error`. As Postgres does
+    /// after an error, at a Flush the error is sent at once and everything
+    /// until the next Sync is ignored; at a Sync, the error is followed by
+    /// ReadyForQuery.
     pub(super) async fn reject_batch(
         &mut self,
         error: &str,
@@ -35,18 +41,19 @@ where
         }
     }
 
-    /// End the session at a statement pgcat refuses, before it runs: its
-    /// spans end as refused, then the client gets `error` and nothing more.
-    /// A server the client holds, which the caller marked bad, goes with the
-    /// session, and so does a COPY it was reading data for.
+    /// Ends the session at a statement pgcat refuses before it runs: its trace
+    /// spans end as refused, and the client gets `error` and nothing more. A
+    /// server the client holds, which the caller has marked bad, is closed
+    /// with the session, and so is a COPY it was reading data for.
     pub(super) async fn end_session_refused(&mut self, error: &str) -> Result<(), Error> {
         trace_context::server_detached(&mut self.traces);
         trace_context::refused(&mut self.traces, error, &self.pool_name, &self.username);
         error_response_terminal(&mut self.write, error).await
     }
 
-    /// Answer a simple Query pgcat refused. Extended messages the client sent
-    /// before it, waiting for their Sync, aren't: they run at that Sync.
+    /// Answers a simple Query that pgcat refused. Extended-protocol messages
+    /// the client sent before it, waiting for their Sync, are not refused:
+    /// they run at that Sync.
     pub(super) async fn refuse_query(
         &mut self,
         error: &str,
@@ -57,9 +64,12 @@ where
         error_response_with_status(&mut self.write, error, status).await
     }
 
-    /// Why the client's function call can't run, if it can't: pgcat can't
-    /// see what it does, nor, without a shard chosen, where it goes. `server`
-    /// is the one the client holds, on its shard.
+    /// Why the client's FunctionCall can't run, if it can't. pgcat can't see
+    /// what the function does, so the call is refused in a transaction pgcat
+    /// keeps on several shards, and where plugins or the tenant guard would
+    /// have to check it. Without a chosen shard, pgcat can't tell where it
+    /// goes either. `server` is the server the client holds, if any, which is
+    /// on its shard.
     pub(super) fn refuses_function_call(
         &self,
         query_router: &QueryRouter,
@@ -85,9 +95,10 @@ where
         Some(with_sqlstate(UNSUPPORTED, why))
     }
 
-    /// A message no client sends after startup ends the session, as on
-    /// Postgres: it can't be answered, and the client would wait forever.
-    /// The `server` held didn't see it.
+    /// Ends the session at a message type no client sends after startup, as
+    /// Postgres does: the message can't be answered, and the client would
+    /// wait forever. The `server` held, which didn't see the message, is
+    /// closed.
     pub(super) async fn unknown_message(
         &mut self,
         code: u8,
@@ -102,10 +113,11 @@ where
         Err(Error::ProtocolSyncError(error))
     }
 
-    /// A statement was refused: inside a transaction, fail it on the server, so
-    /// the client can't commit the rest of it. A transaction pgcat opened (at a
-    /// Flush, say) is rolled back instead: the client never began it. Returns
-    /// the transaction status for the client's ReadyForQuery.
+    /// After a refused statement, fails the client's transaction on the
+    /// server, if it is in one, so the client can't commit the rest of it. A
+    /// transaction pgcat opened (at a Flush, for example) is rolled back
+    /// instead, because the client never began it. Returns the transaction
+    /// status for the client's ReadyForQuery.
     pub(super) async fn fail_transaction(
         &mut self,
         server: Option<&mut Server>,

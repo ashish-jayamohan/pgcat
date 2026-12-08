@@ -1,3 +1,7 @@
+//! Finishing an extended-protocol batch at its Sync or Flush: answering it
+//! in pgcat when no server is needed, or preparing what is sent to the
+//! server and placing pgcat's own replies among the server's.
+
 use crate::errors::Error;
 use crate::pool::BanReason;
 use bytes::{BufMut, BytesMut};
@@ -19,17 +23,18 @@ where
     S: tokio::io::AsyncRead + std::marker::Unpin,
     T: tokio::io::AsyncWrite + std::marker::Unpin,
 {
-    /// Finish an extended protocol batch (Sync or Flush) that doesn't need the server:
-    /// a rejected batch, or one made only of messages pgcat answers itself.
-    /// Returns true if the client has been answered.
-    /// `server` is the connection the client holds, if any.
+    /// Finishes, at a Sync or Flush, an extended-protocol batch that doesn't
+    /// need the server: a rejected batch, one being discarded after an error,
+    /// or one made only of messages pgcat answers itself. Returns true if the
+    /// client has been answered. `server` is the server the client holds, if
+    /// any.
     pub(super) async fn finish_batch_without_server(
         &mut self,
         sync: bool,
         server: Option<&mut Server>,
     ) -> Result<bool, Error> {
-        // A batch for every shard takes each shard's server in turn, so it
-        // can't run on one the client holds.
+        // A batch for several shards checks out each shard's server in turn,
+        // so it can't run while the client holds a server.
         if let Some(plan) = self.scatter.take_if(|_| server.is_some()) {
             let why = with_sqlstate(UNSUPPORTED, plan.err().unwrap_or(NOT_ONE_EXECUTE));
             self.extended_protocol_error.get_or_insert(why);
@@ -60,9 +65,11 @@ where
             return Ok(false);
         }
 
-        // The server answers its messages after ours, so the client would see the
-        // responses out of order. Refuse instead. Likewise at a Sync that must
-        // end a transaction pgcat opened at an earlier Flush.
+        // In a batch that mixes messages pgcat answers with messages for the
+        // server, the server would answer its messages after pgcat's
+        // replies, so the client would see the replies out of order. Such a
+        // batch is refused, as is a Sync that must end a transaction pgcat
+        // opened at an earlier Flush.
         if (sync && self.implicit_transaction)
             || !self
                 .extended_protocol_data_buffer
@@ -115,7 +122,8 @@ where
         Ok(true)
     }
 
-    /// Makes sure the the checked out server has the prepared statement and sends it to the server if it doesn't
+    /// Makes sure the checked-out server has the prepared statement, and
+    /// sends the server its Parse if it doesn't.
     ///
     /// `statement` is the client's name and the statement it had when the
     /// Bind or Describe was buffered.
@@ -128,8 +136,8 @@ where
     ) -> Result<(), Error> {
         let (client_name, parse, hash) = statement;
         debug!("Prepared statement `{}` found in cache", client_name);
-        // In this case we want to send the parse message to the server
-        // since pgcat is initiating the prepared statement on this specific server
+        // The client didn't send this Parse, so pgcat sends it itself to
+        // prepare the statement on this server.
         match self
             .register_parse_to_server_cache(true, &hash, &parse, pool, server, address)
             .await
@@ -137,7 +145,8 @@ where
             Ok(_) => (),
             Err(err) => match err {
                 Error::PreparedStatementError => {
-                    // Unless a Parse later in the batch gave the name another
+                    // The statement is dropped from the client's cache,
+                    // unless a Parse later in the batch gave the name another
                     // statement.
                     let current = self.statements.cached(&client_name);
                     if current.is_some_and(|cached| Arc::ptr_eq(&cached.parse, &parse)) {
@@ -155,9 +164,10 @@ where
         Ok(())
     }
 
-    /// Register the parse to the server cache and send it to the server if requested (ie. requested by pgcat)
-    ///
-    /// Also updates the pool LRU that this parse was used recently
+    /// Registers the statement in the server's cache, and sends the server
+    /// its Parse if `should_send_parse_to_server` (when pgcat, not the client,
+    /// prepares it). Also marks the statement as recently used in the pool's
+    /// LRU cache.
     async fn register_parse_to_server_cache(
         &self,
         should_send_parse_to_server: bool,
@@ -167,7 +177,6 @@ where
         server: &mut Server,
         address: &Address,
     ) -> Result<(), Error> {
-        // We want to promote this in the pool's LRU
         pool.promote_prepared_statement_hash(hash);
 
         debug!("Checking for prepared statement {}", parse.name);
@@ -177,7 +186,8 @@ where
             .await
         {
             match err {
-                // Don't ban for this.
+                // A statement the server couldn't prepare is not the
+                // server's fault, so the server isn't banned.
                 Error::PreparedStatementError => (),
                 _ => {
                     pool.ban(address, BanReason::MessageSendFailed, Some(&self.stats));
@@ -190,14 +200,19 @@ where
         Ok(())
     }
 
+    /// Turns the buffered batch into the bytes to send `server`, in
+    /// `self.buffer`: renames statements for the prepared statement cache,
+    /// prepares on the server statements it doesn't have, follows portals for
+    /// the response hooks, and queues the replies pgcat gives itself in
+    /// their place among the server's replies.
     pub(super) async fn process_extended_protocol_buffer(
         &mut self,
         server: &mut Server,
         pool: &ConnectionPool,
         address: &Address,
     ) -> Result<(), Error> {
-        // The batch goes to the server: its Parses and Closes stand, and its
-        // Binds wait for the server's reply.
+        // The batch goes to the server, so its Parses and Closes now stand,
+        // and its Binds count once the server has replied.
         self.statements.commit();
         if let Some(bound) = self.bound_since_reload.as_mut() {
             bound.send();
@@ -210,10 +225,11 @@ where
             self.reset_session();
         }
 
-        // Follow portals and results only if a plugin planned something, or a
-        // described statement's IN lists are arrays on the server. Decided from
-        // the batch itself: a later Parse or Close in it may already have replaced or
-        // dropped the plan of a statement bound earlier.
+        // Portals and results are followed only if a plugin planned
+        // something, or a described statement's IN lists are arrays on the
+        // server. That is decided from the batch itself, because a later Parse
+        // or Close in it may already have replaced or dropped the plan of a
+        // statement bound earlier.
         let track = !self.portal_plans.is_empty()
             || self.extended_protocol_data_buffer.iter().any(|data| {
                 matches!(
@@ -224,10 +240,11 @@ where
                 )
             });
 
-        // The batch's messages sent to the server so far.
+        // The number of the batch's messages sent to the server so far.
         let mut sent = 0;
-        // A DEALLOCATE ALL or DISCARD ALL is sent: the server won't have the
-        // statements a later Parse in the batch finds in its cache.
+        // Whether a DEALLOCATE ALL or DISCARD ALL was sent. If so, the server
+        // won't have the statements that a later Parse in the batch finds in
+        // pgcat's record of the server's cache.
         let mut dropped = false;
         self.held_replies.clear();
         self.batch_parses.clear();
@@ -309,8 +326,8 @@ where
                     }
 
                     if let Some(statement) = metadata {
-                        // A Bind of a DEALLOCATE ALL parsed in an earlier batch
-                        // drops the statements as a Parse of it would.
+                        // A Bind of a DEALLOCATE ALL parsed in an earlier
+                        // batch drops the statements, as a Parse of it would.
                         dropped |= drops_statements(statement.1.query());
                         self.ensure_prepared_statement_is_on_server(
                             statement, pool, server, address,
@@ -365,8 +382,10 @@ where
                         && close.is_prepared_statement()
                         && !close.anonymous()
                     {
-                        // The map dropped the name, with the observer's label,
-                        // when the Close was buffered.
+                        // The server keeps the cached statement for other
+                        // clients, so pgcat answers the Close itself. The
+                        // client's name, with the observer's label, was
+                        // dropped when the Close was buffered.
                         self.reply_in_turn(sent, close_complete());
                         continue;
                     } else {
@@ -383,8 +402,8 @@ where
         Ok(())
     }
 
-    /// Queue a reply pgcat gives itself to a message of the batch, after the
-    /// server's replies to the `sent` messages before it.
+    /// Queues a reply pgcat gives itself to a message of the batch, to go
+    /// after the server's replies to the `sent` messages before it.
     fn reply_in_turn(&mut self, sent: usize, reply: BytesMut) {
         match sent {
             0 => self.response_message_queue_buffer.put(reply),
@@ -392,7 +411,8 @@ where
         }
     }
 
-    /// Put the replies pgcat holds into a chunk of the server's reply.
+    /// Inserts the replies pgcat holds into a chunk of the server's reply, in
+    /// their places.
     pub(super) fn splice_held_replies(
         &mut self,
         response: BytesMut,
@@ -403,8 +423,8 @@ where
         })
     }
 
-    /// Drop the buffered batch without sending it. The plans of the statements
-    /// it would have parsed or closed are put back as they were.
+    /// Drops the buffered batch without sending it. The plans of the
+    /// statements it would have parsed or closed are put back as they were.
     pub(super) fn reset_buffered_state(&mut self) {
         if let Some(bound) = self.bound_since_reload.as_mut() {
             bound.batch.clear();

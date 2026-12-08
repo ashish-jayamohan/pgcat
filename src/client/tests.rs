@@ -1,3 +1,5 @@
+//! Unit tests for the client module.
+
 use super::startup::{
     by, claimed_body, get_startup, handle_with_accounting, MAX_PASSWORD_BODY, MAX_STARTUP_BODY,
     STARTUP_TIMEOUT,

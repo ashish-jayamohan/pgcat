@@ -1,3 +1,9 @@
+//! The caller identity a client sets with `SET PGCAT_IDENTITY`: verifying
+//! its token through the plugins, answering the identity commands and
+//! `pgcat.next_id()`, keeping the server on the tenant's shard with the
+//! tenant parameter set, and the identity's view for plugins, traces and the
+//! SQL observer.
+
 use crate::errors::Error;
 use crate::identity::{
     clears_identity, might_concern_identity, valid_tenant, Identity, IdentityCommand, Recheck,
@@ -108,22 +114,23 @@ where
         }
     }
 
-    /// Every change of the identity: portals bound under the old one can't run
-    /// under the new one.
+    /// Sets the client's identity. Every change counts as a new authorization,
+    /// so portals bound under the old identity can't run under the new one.
     fn set_identity(&mut self, identity: Option<Identity>) {
         self.identity = identity;
         self.identity_recheck = false;
         self.authorization += 1;
     }
 
-    /// `DISCARD ALL` or `RESET ALL`: the identity goes with the session.
+    /// Forgets the identity after `DISCARD ALL` or `RESET ALL`, which reset
+    /// the session it belongs to.
     pub(super) fn reset_session(&mut self) {
         debug!("Session reset, forgetting the caller identity");
         self.set_identity(None);
         self.identity_lapse.clear();
     }
 
-    /// Forget the identity once its token has expired.
+    /// Forgets the identity once its token has expired.
     pub(super) fn expire_identity(&mut self) {
         let expired = self
             .identity
@@ -137,14 +144,15 @@ where
         }
     }
 
-    /// A reload changed what verifies identities since the client's was
-    /// verified: verify its token again before the statement (`code`) runs with
-    /// it, once per reload. The same tenant and claims keep the identity, with
-    /// the new verification's expiry. Anything
-    /// else ends the session, as a reload changing the pool's `held_settings`
-    /// does. A verifier that timed out or got no hook slot fails the statement
-    /// with that error, never running it with the old identity, and the next
-    /// statement verifies again. Returns whether the statement was refused.
+    /// If a reload changed what verifies identities since the client's
+    /// identity was verified, verifies its token again before the statement
+    /// (message `code`) runs with it, once per reload. If the tenant and claims
+    /// are the same, the identity is kept, with the new verification's expiry.
+    /// Any other outcome ends the session, as a reload that changes the
+    /// pool's `held_settings` does. A verifier that timed out or got no hook
+    /// slot fails the statement with that error, so the statement never runs
+    /// with the old identity, and the next statement verifies again. Returns
+    /// whether the statement was refused.
     pub(super) async fn recheck_identity(
         &mut self,
         query_router: &QueryRouter,
@@ -229,8 +237,9 @@ where
             IdentityCommand::Show => return Ok(IdentityAction::Show),
         };
 
-        // 0 when nothing on the pool verifies identities: `verify_identity`
-        // then keeps any token as sent. `recheck_identity` reads it alike.
+        // The key is 0 when nothing on the pool verifies identities, and
+        // `verify_identity` then accepts any token as sent. `recheck_identity`
+        // reads the key the same way.
         let by_plugin = query_router.verifier_key() != 0;
         let verified =
             query_router
@@ -304,9 +313,9 @@ where
         response
     }
 
-    /// Before the client's statements are sent: the server has to be on the
-    /// shard of the client's tenant, and its tenant parameter is set to the
-    /// tenant, or reset.
+    /// Runs before the client's statements are sent. Checks that the server is
+    /// on the shard of the client's tenant, and sets the server's tenant
+    /// parameter to the tenant, or resets it when there is none.
     pub(super) async fn sync_tenant(
         &mut self,
         server: &mut Server,
@@ -314,8 +323,9 @@ where
     ) -> Result<(), Error> {
         let tenant = self.identity.as_ref().and_then(Identity::tenant);
 
-        // The client set the identity while it held the server, in a
-        // transaction or in session mode: its statements can't move.
+        // The client set an identity of another shard's tenant while it held
+        // this server, in a transaction or in session mode. Its statements
+        // can't move to the other shard, so the session ends.
         let shard = pool.settings.tenant_shard(tenant);
         if shard.is_some_and(|shard| shard != server.shard()) {
             let error = "the identity's tenant is on another shard: connect again";
@@ -338,9 +348,11 @@ where
         server.sync_tenant(parameter, tenant).await
     }
 
-    /// Statements are about to be sent: if they may change the tenant parameter,
-    /// pgcat sets it again before the next ones. Only here, right before they
-    /// go, does nothing else set it in between.
+    /// Runs right before statements are sent. If they may change the tenant
+    /// parameter, pgcat forgets the value it set, so it sets the parameter
+    /// again before the next statements. It must happen right before they go:
+    /// if `sync_tenant` ran after it, pgcat would again take the value as
+    /// known while the statements may change it.
     pub(super) fn sending_statements(&mut self, server: &mut Server) {
         if std::mem::take(&mut self.tenant_may_change) {
             server.forget_tenant();
