@@ -123,13 +123,21 @@ impl Source {
 
 /// The compiled code of the component `bytes`, whose SHA-256 is `sha256`.
 fn compiled(sha256: String, bytes: &[u8]) -> Result<Arc<Component>, String> {
-    let mut compiled = COMPILED.lock();
-    compiled.retain(|_, component| component.strong_count() > 0);
-    if let Some(component) = compiled.get(&sha256).and_then(Weak::upgrade) {
-        return Ok(component);
+    {
+        let mut compiled = COMPILED.lock();
+        compiled.retain(|_, component| component.strong_count() > 0);
+        if let Some(component) = compiled.get(&sha256).and_then(Weak::upgrade) {
+            return Ok(component);
+        }
     }
-    let component = Component::new(&ENGINE, bytes).map_err(|err| format!("{err:#}"))?;
-    let component = Arc::new(component);
+    // Compile outside the lock so concurrent loads do not stall behind one
+    // module's compilation. If another thread compiled the same bytes in the
+    // meantime, keep its component so callers still share one copy.
+    let component = Arc::new(Component::new(&ENGINE, bytes).map_err(|err| format!("{err:#}"))?);
+    let mut compiled = COMPILED.lock();
+    if let Some(existing) = compiled.get(&sha256).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
     compiled.insert(sha256, Arc::downgrade(&component));
     Ok(component)
 }
@@ -358,5 +366,27 @@ mod tests {
         let _ = guest::component("router");
         load::<router::RouterPre<StoreLimits>>(&test_source("router")).unwrap();
         assert!(!COMPILED.lock().contains_key(&sha256));
+    }
+
+    #[test]
+    fn concurrent_compiles_of_the_same_module_share_one_component() {
+        let (path, _) = guest::component("plugin");
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes.extend([0, 7, 6, b'r', b'a', b'c', b'e', b'_', b'1']);
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let barrier = std::sync::Barrier::new(2);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                compiled(sha256.clone(), &bytes).unwrap()
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                compiled(sha256.clone(), &bytes).unwrap()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }
