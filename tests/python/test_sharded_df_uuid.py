@@ -6,7 +6,6 @@ import pytest
 
 from sharded import Sharded, running
 
-PORT = 6612
 
 UUIDS = "CREATE TABLE t (id bigint PRIMARY KEY, u uuid);"
 ROWS = [
@@ -19,7 +18,7 @@ ROWS = [
 
 @pytest.fixture(scope="module")
 def cluster():
-    sharded = Sharded("sharded_df_uuid", port=PORT, key="id").create(UUIDS).load({"t": (["id", "u"], ROWS)})
+    sharded = Sharded("sharded_df_uuid", key="id").create(UUIDS).load({"t": (["id", "u"], ROWS)})
     with running(sharded) as running_cluster:
         yield running_cluster
 

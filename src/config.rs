@@ -3029,6 +3029,9 @@ servers = [["127.0.0.1", 5432, "primary"]]
             ("dns_max_ttl", |g| g.dns_max_ttl = 0),
             ("worker_threads", |g| g.worker_threads = 0),
             ("autoreload", |g| g.autoreload = Some(0)),
+            ("scatter_query_concurrency", |g| {
+                g.scatter_query_concurrency = 0
+            }),
         ];
 
         for (name, mutate) in cases {
@@ -3176,16 +3179,6 @@ servers = [["127.0.0.1", 5432, "primary"]]
         assert!(disabled_config
             .validate_with_plugins_and_test_env(&registry, None)
             .is_ok());
-    }
-
-    #[test]
-    fn test_config_rejects_no_scatter_query_concurrency() {
-        let mut config = Config::default();
-        config.general.scatter_query_concurrency = 1;
-        assert!(config.validate().is_ok());
-
-        config.general.scatter_query_concurrency = 0;
-        assert!(config.validate().is_err());
     }
 
     #[test]
