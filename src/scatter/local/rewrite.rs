@@ -13,7 +13,8 @@
 //!   CTEs, the subqueries in its `FROM`, and the two sides of a set
 //!   operation, when the first table of the `FROM` item and the joined one
 //!   are each a table or an aliased subquery, and every `USING` name is a
-//!   plain identifier.
+//!   plain identifier. A later `RIGHT` or `FULL JOIN USING` the same name
+//!   joins on the merged column.
 //! - An explicit `COLLATE "C"` or `COLLATE "POSIX"` (also with
 //!   `pg_catalog.`) is removed, since DataFusion already compares text byte
 //!   by byte but can't plan a `COLLATE`. Any other collation is left in,
@@ -32,8 +33,9 @@
 //!
 //! These forms are refused:
 //!
-//! - An unconstrained `numeric` cast (`x::numeric`), which DataFusion
-//!   gives a fixed scale of 10 rather than the scale of its input.
+//! - An unconstrained `numeric` or `decimal` cast (`x::numeric`) or typed
+//!   literal (`NUMERIC '1.5'`), which DataFusion gives a fixed scale of 10
+//!   rather than the scale of its input.
 //! - A `NATURAL RIGHT JOIN` or `NATURAL FULL JOIN`, a `SELECT *` over a
 //!   `RIGHT` or `FULL JOIN ... USING`, and a `RIGHT` or `FULL JOIN` with
 //!   `USING` or `NATURAL` that isn't rewritten (in parentheses, in a set
@@ -58,9 +60,10 @@
 //!   `power`, `pow`, `sqrt`, `exp`, `ln`, `log`, `log10` or `log2` with a
 //!   `numeric` argument; `COALESCE`, `CASE`, `least` or `greatest` whose
 //!   `numeric` values have different scales, or mix a `numeric` with
-//!   another type; `trunc`, `round`, `ceil`, `ceiling` or `floor` of a
-//!   `numeric` with a positive scale; and `stddev` or `variance` (in any of
-//!   their forms, also as window functions) of an integer or a `numeric`.
+//!   another type; `trunc`, `round`, `ceil`, `ceiling` or `floor`, with
+//!   one argument, of a `numeric` with a positive scale; and `stddev` or
+//!   `variance` (in any of their forms, also as window functions) of an
+//!   integer or a `numeric`.
 //! - An interval in the answer's columns, or compared, ordered by, grouped
 //!   by, made distinct, joined on, used in a window's `PARTITION BY` or
 //!   `ORDER BY`, passed to `min` or `max`, or cast to text: Arrow compares
@@ -1083,9 +1086,9 @@ fn is_const_expr(expr: &Expr) -> bool {
 /// DISTINCT, grouped, joined on, cast to text, passed to `min` or `max`, or
 /// in a window's PARTITION BY or ORDER BY. Also refuses `numeric` results
 /// of another scale than Postgres's: `trunc`, `round`, `ceil`, `ceiling` or
-/// `floor` of a `numeric` with a positive scale, `least` or `greatest`
-/// mixing `numeric` scales, and `stddev` or `variance` (in any form, also
-/// as a window function) of an integer or a `numeric`.
+/// `floor`, with one argument, of a `numeric` with a positive scale, `least`
+/// or `greatest` mixing `numeric` scales, and `stddev` or `variance` (in any
+/// form, also as a window function) of an integer or a `numeric`.
 pub(super) fn guard_intervals_and_numeric_scale(plan: LogicalPlan) -> Result<LogicalPlan> {
     use datafusion::logical_expr::WindowFunctionDefinition;
 

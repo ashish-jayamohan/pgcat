@@ -82,8 +82,7 @@ impl Remote {
         // comparison or IN list with a uuid column is pushed only when each
         // value it compares with is another uuid column or a text literal
         // already in the canonical spelling of a uuid, and a LIKE on a uuid
-        // column is never pushed; DataFusion
-        // evaluates the rest.
+        // column is never pushed; DataFusion evaluates the rest.
         let is_uuid = |part: &Expr| match part {
             Expr::Column(column) => columns
                 .field_with_unqualified_name(&column.name)

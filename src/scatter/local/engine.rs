@@ -99,7 +99,8 @@ pub(super) const ENGINE_BUSY: &str = "53000";
 pub(super) const ENGINE_THREAD: &str = "pgcat-engine";
 
 /// A task on the engine's runtime that is aborted when this handle is
-/// dropped, for example when the client goes away.
+/// dropped, for example when the client goes away. (A blocking task that
+/// has started runs to completion.)
 struct Task<T>(JoinHandle<T>);
 
 impl<T> Drop for Task<T> {

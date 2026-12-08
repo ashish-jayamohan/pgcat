@@ -13,8 +13,10 @@
 //! - `spill`: writing buffered shard rows to temporary files and the
 //!   optimizer rule that switches joins to ones that can spill.
 //! - `rewrite`: changes made to a statement or plan so that DataFusion
-//!   answers as Postgres would, and the refusals of what it can't.
-//! - `functions`: the scalar functions those rewrites call.
+//!   answers as Postgres would, and the refusals of what it can't. Others
+//!   are in `scatter::checked`, `avg` and `zone`.
+//! - `functions`: the scalar functions those rewrites, and
+//!   `scatter::checked`, call.
 //! - `values`: converting between Postgres types and Arrow types and
 //!   writing answer values in the client's format.
 

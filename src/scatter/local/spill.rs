@@ -1,4 +1,4 @@
-//! Spilling shard rows to disk when a statement's memory limit is reached:
+//! Spilling shard rows to disk as a statement nears its memory limit:
 //! writing a read's buffered batches to temporary files, scanning them back,
 //! and the physical optimizer rule that makes equijoins sort-merge joins,
 //! which can spill, once spilling has started.

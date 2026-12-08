@@ -22,7 +22,7 @@ use crate::scatter::zone::zoned_text;
 
 /// The precision and scale of a numeric written as text: (4, 2) for
 /// `12.50`, and also for `1250e-2`. `None` if the precision is over 38, the
-/// most a `Decimal128` holds.
+/// most a `Decimal128` holds, or the text can't be read.
 pub(super) fn digits(numeric: &str) -> Option<(u8, i8)> {
     let (digits, exponent) = match numeric.split_once(['e', 'E']) {
         Some((digits, exponent)) => (digits, exponent.parse::<i64>().ok()?),
@@ -38,7 +38,8 @@ pub(super) fn digits(numeric: &str) -> Option<(u8, i8)> {
 
 /// The Arrow type that text values of a column of Postgres type `type_oid`
 /// (with `modifier`) are cast to. `Null` for a type that isn't supported,
-/// and for an unconstrained `numeric`.
+/// and for an unconstrained `numeric` or one that a `Decimal128` can't
+/// hold.
 pub(super) fn column_type(type_oid: i32, modifier: i32, zone: &str) -> DataType {
     match type_oid {
         BOOL_OID => DataType::Boolean,
@@ -59,8 +60,9 @@ pub(super) fn column_type(type_oid: i32, modifier: i32, zone: &str) -> DataType 
             match modifier >= 4 && precision <= 38 && scale <= precision {
                 true => DataType::Decimal128(precision as u8, scale as i8),
                 // A numeric without precision and scale has any number of
-                // digits; so is one with a precision over 38 or a scale over
-                // its precision, which a Decimal128 can't hold.
+                // digits. One with a precision over 38 or a scale over its
+                // precision, which a Decimal128 can't hold, is handled the
+                // same way.
                 false => DataType::Null,
             }
         }
@@ -86,7 +88,8 @@ fn text(column: &ArrayRef) -> Result<StringArray> {
             values.map(|value| value.map(float_text)).collect()
         }
         // A timestamptz is written as its local time in the column's zone,
-        // followed by that zone's offset.
+        // followed by that zone's offset; a timestamp without a zone as it
+        // is.
         DataType::Timestamp(_, zone) => {
             let micros = DataType::Timestamp(TimeUnit::Microsecond, zone.clone());
             let micros = cast(column, &micros)?;

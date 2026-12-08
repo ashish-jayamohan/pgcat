@@ -1,7 +1,7 @@
-//! Scalar functions that the plan rewrites in `rewrite` call so that
-//! DataFusion computes as Postgres does: rounding when a decimal or float
-//! is cast to an integer, and a canonical form of unconstrained `numeric`
-//! text for `count(DISTINCT ...)`.
+//! Scalar functions that the plan rewrites in `rewrite` and
+//! `scatter::checked` call so that DataFusion computes as Postgres does:
+//! rounding when a decimal or float is cast to an integer, and a canonical
+//! form of unconstrained `numeric` text for `count(DISTINCT ...)`.
 
 use std::sync::Arc;
 
