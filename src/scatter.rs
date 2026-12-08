@@ -1,10 +1,27 @@
-//! Statements that no one shard can answer. Every shard runs such a
-//! SELECT, or each shard its rows of an INSERT or of a COPY, and pgcat
-//! merges their replies into one.
+//! Statements that no single shard can answer, run on every shard.
 //!
-//! `plan` says how, for a statement the query router found no shard for,
-//! and a `Gather` does the merging. A reply the shards' don't add up to is
-//! `Local`'s, with the `datafusion` feature.
+//! When the query router finds no one shard for a statement, it calls
+//! [`plan`] (`QueryRouter::route_of`). The [`Plan`] says what each shard is
+//! sent and how the shards' replies become the client's one reply:
+//!
+//! - `Append`, `Combine`, `Write` and `Replicate`: every shard is sent the
+//!   client's statement as it is.
+//! - `Insert`: each shard is sent an INSERT of only the rows whose sharding
+//!   key belongs to it (`QueryRouter::split`).
+//! - `Copy`: every shard runs the COPY and is sent only its rows of the
+//!   client's data, which [`Rows`] splits by sharding key.
+//! - `Sorted`: every shard is sent a rewritten SELECT that also returns the
+//!   values pgcat merges the shards' rows by ([`Sorted`]).
+//! - `DataFusion`: one shard is asked to describe the statement, and pgcat
+//!   then asks shards for the rows of the tables it reads and runs it
+//!   itself ([`Local`], only with the `datafusion` feature).
+//!
+//! `Client::scatter` (`src/client.rs`) sends the parts and passes every
+//! reply to a [`Gather`], whose module doc describes how the replies are
+//! read and merged. `plan` refuses, with the message the client gets, a
+//! statement whose answer pgcat can't build from the shards' replies.
+//! `joins` decides whether the sharded tables of a statement are
+//! co-located, so that each shard's rows are right on their own.
 
 #[cfg(feature = "datafusion")]
 mod avg;
@@ -19,7 +36,8 @@ mod sorted;
 #[cfg(feature = "datafusion")]
 mod zone;
 
-/// Without DataFusion, pgcat answers no statement itself.
+/// Without the `datafusion` feature, `Local::new` always returns `None`,
+/// so pgcat never answers a statement itself.
 #[cfg(not(feature = "datafusion"))]
 mod local {
     use std::sync::Arc;
@@ -78,7 +96,7 @@ use crate::schema::Schema;
 use crate::sql::{self, ast, Statement};
 
 /// How many rows a LIMIT lets through, or an OFFSET skips: a number, or
-/// the parameter that says it at Bind (`$1` is 0).
+/// the index of the parameter whose Bind value gives it (`$1` is 0).
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Count {
     Rows(u64),
@@ -86,29 +104,34 @@ pub enum Count {
 }
 
 impl Count {
-    /// The rows it says, of a Bind's values and their types: `all` for
-    /// NULL, and for a negative number, which the shards fail. `None` if it
-    /// isn't an integer's: of a type the shards would round, or not read.
+    /// The number of rows this count stands for, given a Bind's parameter
+    /// values and their declared types. Without a Bind, a parameter gives
+    /// `all`. A NULL value gives `all`, and so does a negative one, which
+    /// the shards reject anyway. `None` if the parameter isn't an integer:
+    /// declared with a type other than int2, int4 or int8, which the shards
+    /// would round or not read as a count, or a value pgcat can't read.
     pub fn rows(self, bind: Option<(&BindParams, &[i32])>, all: u64) -> Option<u64> {
         let (index, (params, types)) = match (self, bind) {
             (Count::Rows(rows), _) => return Some(rows),
             (Count::Param(_), None) => return Some(all),
             (Count::Param(index), Some(bind)) => (index, bind),
         };
-        // The shards fail a Bind without it.
+        // A Bind without this parameter is rejected by the shards, so the
+        // count it gives doesn't matter.
         let Some(value) = (index < params.len())
             .then(|| params.value(index))
             .flatten()
         else {
             return Some(all);
         };
-        // Undeclared, it's a bigint: it is in nothing but the LIMIT and
-        // the OFFSET (`counts`).
+        // A parameter of undeclared type (0) is a bigint: the server types
+        // it from the LIMIT or OFFSET, as `counts` only accepts a parameter
+        // that appears nowhere else in the statement.
         let rows: i64 = match (params.format(index), types.get(index).unwrap_or(&0), value) {
             (_, type_oid, _) if ![0, INT2_OID, INT4_OID, INT8_OID].contains(type_oid) => {
                 return None
             }
-            // With spaces around it, as Postgres reads one.
+            // Postgres ignores spaces around an integer in text.
             (0, _, text) => std::str::from_utf8(text).ok()?.trim_ascii().parse().ok()?,
             (_, &INT2_OID, &[a, b]) => i16::from_be_bytes([a, b]).into(),
             (_, &INT4_OID, bytes) => i32::from_be_bytes(bytes.try_into().ok()?).into(),
@@ -121,43 +144,50 @@ impl Count {
 /// How the shards' replies to a statement become one reply.
 #[derive(Debug, PartialEq, Clone)]
 pub enum Plan {
-    /// The reply is the shards' rows, up to `limit` of them: `u64::MAX`
-    /// without a LIMIT.
+    /// Every shard runs the statement as it is, and the reply is all the
+    /// shards' rows, cut off after `limit` rows (`u64::MAX` without a
+    /// LIMIT).
     Append { limit: Count },
 
     /// Each shard returns one row of aggregates, and so does the reply: each
-    /// column is the shards' values of it, combined as its aggregate says.
+    /// of its columns combines the shards' values of that column as its
+    /// aggregate says (counts and sums are added, the least min and the
+    /// greatest max are kept).
     Combine(Vec<Aggregate>),
 
-    /// Each shard sorts its rows, or its groups of them, as this says, and
-    /// the reply is the shards' rows in the one order: the rows of a group
-    /// as one row.
+    /// Each shard runs a rewritten SELECT that sorts its rows, or its groups
+    /// of them, as this says. pgcat merges the shards' rows into one order,
+    /// and combines the rows that different shards return for one group
+    /// into one row.
     Sorted(Arc<Sorted>),
 
-    /// The shards' replies don't add up to the answer. It takes the rows of
-    /// all shards together, as a join of tables on other columns than the
-    /// sharding key does: DataFusion reads them and runs the statement.
+    /// The shards' replies to the statement can't be combined into its
+    /// answer, as for a join of sharded tables on columns other than the
+    /// sharding key. pgcat asks the shards for the rows of the tables the
+    /// statement reads and runs it itself with DataFusion.
     DataFusion,
 
-    /// Each shard is sent this INSERT with the rows of its sharding keys
-    /// (`QueryRouter::split`). The reply is the shards' rows, if it returns
-    /// any, and how many rows they inserted together.
+    /// Each shard is sent this INSERT with only the rows whose sharding key
+    /// belongs to it (`QueryRouter::split`). The reply is the rows the
+    /// shards return, if the INSERT returns any, and the total number of
+    /// rows they inserted.
     Insert(Arc<ast::InsertStmt>),
 
-    /// Every shard runs this COPY, and is sent the rows of its sharding
-    /// keys in the client's data (`QueryRouter::copy_rows`). The reply says
-    /// how many rows they copied together.
+    /// Every shard runs this COPY and is sent only the rows of the client's
+    /// data whose sharding key belongs to it (`QueryRouter::copy_rows`).
+    /// The reply gives the total number of rows copied.
     Copy(Arc<ast::CopyStmt>),
 
-    /// Every shard runs the statement as it is, and writes its own rows of
-    /// a sharded table. The reply is the shards' rows, if it returns any,
-    /// and how many rows they wrote together, after what they did with
-    /// them: `UPDATE` or `DELETE`.
+    /// Every shard runs the statement as it is, and updates or deletes its
+    /// own rows of a sharded table. The reply is the rows the shards
+    /// return, if the statement returns any, and the total number of rows
+    /// written. The string is the command tag: `UPDATE` or `DELETE`.
     Write(&'static str),
 
     /// Every shard runs the statement as it is, and writes the same rows of
-    /// a table that all of them hold. The reply is the first shard's, and
-    /// the others have to say they did the same.
+    /// a table that every shard holds all of. The reply is the first
+    /// shard's. Every other shard's CommandComplete and returned rows (in
+    /// any order) must be the same as the first's, or the statement fails.
     Replicate {
         /// Whether it's a COPY of the client's data, which every shard is
         /// then sent all of.
@@ -165,7 +195,8 @@ pub enum Plan {
     },
 }
 
-/// Why a statement that names a sharded table can't run on several shards.
+// What the client is told when pgcat refuses a statement for several
+// shards (`DECISIONS`: any statement, wherever it would run).
 const UNSURE: &str = "a table is sharded in one schema and not in another: name its schema";
 const READS_SHARDED: &str =
     "a statement that writes a table every shard holds all of can't read a sharded table";
@@ -188,8 +219,8 @@ pub enum Aggregate {
 }
 
 /// How `statement` runs on every shard, or why it can't. `Ok(None)` if it
-/// doesn't have to: it names no sharded table, so any shard has all it reads.
-/// `key` is the sharding key's column, in lowercase.
+/// doesn't have to: it names no sharded table, so any one shard has all the
+/// rows it reads. `key` is the sharding key's column, in lowercase.
 pub fn plan(
     statement: &Statement,
     schema: &Schema,
@@ -212,34 +243,46 @@ pub fn plan(
 
     match statement {
         _ if tables.unsure => Err(UNSURE),
-        // A row with another key would stay on a shard that isn't its key's.
+        // A row given another key would stay on a shard that isn't the
+        // new key's.
         _ if updates_key(statement, schema, key) => Err(SETS_KEY),
-        // Each shard would write what its own rows say.
+        // A write to a table every shard holds all of must be the same on
+        // every shard, but if it read a sharded table, each shard would
+        // write what its own rows of that table say.
         _ if replicated && tables.sharded > 0 => Err(READS_SHARDED),
-        // The shards wouldn't write the same rows: a file is each server's
-        // own, the rows a COPY TO writes are one shard's reply, and what is
-        // prepared now writes later, on one of them.
+        // These would not write the same rows on every shard, or not be
+        // checked: a COPY from a file or a program reads each server's own;
+        // the rows a COPY (...) TO sends are only the first shard's, which
+        // the others' rows aren't compared with; and a PREPAREd write runs
+        // later, by an EXECUTE, on one shard.
         Statement::CopyStmt(copy) if replicated && !copies_in(copy) => Err(NOT_FOR_SEVERAL),
         Statement::PrepareStmt(_) if replicated => Err(NOT_FOR_SEVERAL),
         _ if replicated => Ok(Some(Plan::Replicate {
             copy: matches!(statement, Statement::CopyStmt(_)),
         })),
-        // A COPY TO only reads.
+        // A COPY TO only reads. pgcat doesn't merge the COPY output of
+        // several shards, so it runs only if no sharded table is named.
         Statement::CopyStmt(copy) if !copy.is_from => match tables.sharded {
             0 => Ok(None),
             _ => Err(NOT_FOR_SEVERAL),
         },
         _ if tables.sharded == 0 => Ok(None),
         Statement::SelectStmt(select) if !writes(select) => {
-            // A sharded table outside the FROM is in a subquery, which
-            // would see one shard's rows only.
+            // Unless every sharded table the SELECT names is co-located with
+            // its FROM (`joins::colocated` counts as many as `Tables` does),
+            // one is in a subquery that would see one shard's rows only.
+            // DataFusion then runs it.
             let sorted =
                 || sorted::plan(select, schema).map(|sorted| Plan::Sorted(Arc::new(sorted)));
             let merged = match colocated(&None, &select.from_clause, &select.where_clause) {
                 true => whole(select, schema, key)
                     .or_else(|| match merge(select) {
-                        // A min or max of a time or of text is of the bytes
-                        // that only sorted shards send of it.
+                        // pgcat compares times and text for a min or max only
+                        // in the form that a sorted plan has the shards send
+                        // (`Sorted::picks_by_bytes`). `Combine` accepts only
+                        // number columns (`gather::is_number`); it is kept
+                        // when there is no sorted plan, or it needs no such
+                        // form.
                         Some(Plan::Combine(of))
                             if of.contains(&Aggregate::Min) || of.contains(&Aggregate::Max) =>
                         {
@@ -253,8 +296,8 @@ pub fn plan(
                 false => None,
             };
             let plan = merged.unwrap_or(Plan::DataFusion);
-            // DataFusion answers them as if they were without ALL, keeping
-            // every row or none of each value.
+            // DataFusion would answer INTERSECT ALL and EXCEPT ALL as if they
+            // had no ALL, keeping every row of a value or none of them.
             if plan == Plan::DataFusion && intersects_or_excepts_all(statement) {
                 return Err(SET_ALL);
             }
@@ -263,7 +306,8 @@ pub fn plan(
             }
             Ok(Some(plan))
         }
-        // Its rows are the sharded table's, and it reads no other.
+        // An INSERT into a sharded table that names no other sharded
+        // table and has no WITH: its rows can be split by their keys.
         Statement::InsertStmt(insert)
             if tables.sharded == 1
                 && insert.with_clause.is_none()
@@ -274,8 +318,9 @@ pub fn plan(
         Statement::CopyStmt(copy) if tables.sharded == 1 => {
             Ok(Some(Plan::Copy(Arc::new((**copy).clone()))))
         }
-        // Each shard writes its rows of the table, which it finds with the
-        // rows it holds of the others.
+        // An UPDATE or DELETE of a sharded table, without WITH, whose other
+        // tables are co-located with it: each shard finds the rows it writes
+        // with its own rows of the others.
         Statement::UpdateStmt(update)
             if update.with_clause.is_none()
                 && sharded(&update.relation, schema)
@@ -294,8 +339,9 @@ pub fn plan(
     }
 }
 
-/// Whether a statement writes a table that every shard holds all of: no
-/// sharding key says which shard runs it, as all of them have to.
+/// Whether a statement writes a table that every shard holds all of (a
+/// COPY of such a table TO somewhere only reads it). Every shard has to
+/// run it, so no sharding key says which shard does.
 pub fn replicates(statement: &Statement, schema: &Schema) -> bool {
     !copies_out(statement) && Tables::of(statement, schema).replicated
 }
@@ -306,10 +352,12 @@ pub fn is_refused(statement: &Statement, schema: &Schema) -> bool {
     Tables::of(statement, schema).refused.is_some()
 }
 
-/// Why a statement is refused wherever it would run: it names pgcat's own
-/// decisions, as a table it reads or writes, or an object it drops,
-/// renames, comments on or names the table of; or it, or a statement it
-/// holds, reaches every table of a role or of the schema `public`.
+/// Why a statement is refused wherever it would run: it could touch
+/// `pgcat_decisions`, the table of pgcat's two-phase commit decisions. It
+/// reads or writes that table, or names it in another way that
+/// `listed_tables` finds (as an object it drops, renames or comments on);
+/// or it, or a statement it holds (`with_held`), reaches every table of a
+/// role or of the schema `public` (`reaches_every_table`).
 pub fn refused_anywhere(statement: &Statement, schema: &Schema) -> Option<&'static str> {
     let mut statements = Vec::new();
     with_held(statement, &mut statements);
@@ -320,8 +368,9 @@ pub fn refused_anywhere(statement: &Statement, schema: &Schema) -> Option<&'stat
     named.then_some(DECISIONS)
 }
 
-/// Whether a statement reaches every table of a role, or of the schema
-/// `public`, pgcat's decisions among them, without naming them.
+/// Whether a statement reaches every table of a role (DROP OWNED, REASSIGN
+/// OWNED) or of the schema `public` (GRANT on all its tables, DROP SCHEMA,
+/// renaming the schema), `pgcat_decisions` among them, without naming them.
 fn reaches_every_table(statement: &Statement) -> bool {
     let public = |names: &[ast::Node]| {
         names.iter().any(
@@ -353,7 +402,8 @@ fn intersects_or_excepts_all(statement: &Statement) -> bool {
             use ast::SetOperation::{SetopExcept, SetopIntersect};
 
             match (node, field) {
-                // A SELECT's `all` comes right after its `op`.
+                // The walk visits a SelectStmt's `all` right after its `op`,
+                // so `self.op` is the operation that `all` belongs to.
                 ("SelectStmt", "op") => self.op = value,
                 ("SelectStmt", "all") => {
                     self.found |=
@@ -774,25 +824,31 @@ pub fn updates_key(statement: &Statement, schema: &Schema, key: &str) -> bool {
     }
 }
 
-/// The tables a walk names.
+/// What a walk of a statement finds of the tables it names.
 struct Tables<'s, 'c> {
     schema: &'s Schema,
     /// Unqualified CTE names already validated by the caller.
     ctes: &'c HashSet<String>,
-    /// The schema of the table being read: empty if the statement gives none.
+    /// The schema of the table being visited: empty if the statement gives
+    /// none.
     table_schema: String,
-    /// Whether the table being read is one the statement writes.
+    /// Whether the table being visited is one the statement writes: the
+    /// relation of an INSERT, UPDATE, DELETE, MERGE or COPY (TO as well as
+    /// FROM), or one of a TRUNCATE's.
     written: bool,
-    /// How many are sharded, a table counting each time it's named.
+    /// How many of the tables are sharded, a table counting each time it's
+    /// named.
     sharded: usize,
-    /// Whether one may be sharded or not, as `Schema::is_sharded` can't say.
+    /// Whether a table's name is sharded in one schema and not in another,
+    /// so `Schema::is_sharded` can't say which it is.
     unsure: bool,
     /// Why a table named is refused: it's a view or materialized view of a
     /// sharded table.
     refused: Option<&'static str>,
-    /// Whether pgcat's own decisions are named.
+    /// Whether `pgcat_decisions` is named, unqualified or in `public`.
     decisions: bool,
-    /// Whether one that is written is omnisharded.
+    /// Whether a table the statement writes is omnisharded: every shard
+    /// holds all of it.
     replicated: bool,
 }
 
@@ -840,7 +896,8 @@ impl sql::Visitor for Tables<'_, '_> {
 
     fn text(&mut self, node: &'static str, field: &'static str, value: &str) {
         match (node, field) {
-            // A table's schema comes before its name, even when empty.
+            // The walk visits a table's schema before its name, even when
+            // the schema is empty.
             ("RangeVar", "schemaname") => self.table_schema = value.to_owned(),
             ("RangeVar", "relname") => {
                 if self.table_schema.is_empty() && self.ctes.contains(&value.to_lowercase()) {
@@ -863,15 +920,18 @@ impl sql::Visitor for Tables<'_, '_> {
     }
 }
 
-/// How the shards' replies merge as they are, to a SELECT whose FROM is
-/// each shard's share of it (`joins::colocated`): one sharded table, or
-/// several joined on the sharding key. `None` if they don't.
+/// The plan for a SELECT whose FROM is co-located (`joins::colocated`: one
+/// sharded table, or several joined on the sharding key) when the shards'
+/// replies can be used as they are. `None` if they can't.
 ///
-/// They do when every shard's rows are right whatever the other shards hold:
-/// the SELECT filters the rows of its FROM, may stop at a LIMIT, and does
-/// nothing else.
+/// They can when every shard's rows are right whatever the other shards
+/// hold: the SELECT filters the rows of its FROM, may stop at a LIMIT, and
+/// does nothing else (`plain`, with no GROUP BY, ORDER BY or OFFSET). It is
+/// `Combine` if every target is a `count`, `sum`, `min` or `max` and there
+/// is no LIMIT, and `Append` if no target calls a function.
 fn merge(select: &ast::SelectStmt) -> Option<Plan> {
-    // What sorts, groups or skips rows doesn't on those of every shard.
+    // Sorting, grouping or skipping each shard's rows on its own doesn't
+    // do the same as on all of the shards' rows together.
     let whole = select.group_clause.is_empty()
         && select.sort_clause.is_empty()
         && select.limit_offset.is_none();
@@ -894,7 +954,8 @@ fn merge(select: &ast::SelectStmt) -> Option<Plan> {
 /// because every output group or distinct row lives on a single shard: its
 /// `GROUP BY`, `DISTINCT` or `DISTINCT ON` includes the sharding key of a
 /// sharded table. Without `ORDER BY` or `OFFSET`, pgcat only appends; with
-/// `ORDER BY`, each shard sorts its own output and pgcat merges them.
+/// either, each shard sorts its own output and pgcat merges them
+/// (`sorted::plan_whole`).
 fn whole(select: &ast::SelectStmt, schema: &Schema, key: &str) -> Option<Plan> {
     if !whole_plain(select) || has_window(select) || !partitioned_by_key(select, schema, key) {
         return None;
@@ -955,7 +1016,8 @@ fn partitioned_by_key(select: &ast::SelectStmt, schema: &Schema, key: &str) -> b
     }
 
     if !select.group_clause.is_empty() {
-        // ROLLUP, CUBE and GROUPING SETS can aggregate across all shards.
+        // ROLLUP, CUBE and GROUPING SETS also make groups without the key,
+        // such as the grand total, which take rows of every shard.
         if select
             .group_clause
             .iter()
@@ -972,8 +1034,8 @@ fn partitioned_by_key(select: &ast::SelectStmt, schema: &Schema, key: &str) -> b
                 key,
             )
         });
-        // A DISTINCT of the groups drops rows across shards unless it
-        // has the key too.
+        // A DISTINCT of the groups would have to drop equal rows of
+        // different shards, unless it has the key too (checked below).
         if !grouped || select.distinct_clause.is_empty() {
             return grouped;
         }
@@ -1110,8 +1172,10 @@ fn group_item_is_key(
 }
 
 /// Whether a `DISTINCT ON` item is the sharding key of a sharded table in
-/// `tables`. As in ORDER BY, a bare name there is an output column's first:
-/// `DISTINCT ON (customer_id)` of `region AS customer_id` is of regions.
+/// `tables`. As in ORDER BY, Postgres takes a bare name there for an output
+/// column's first: with `region AS customer_id` in the targets,
+/// `DISTINCT ON (customer_id)` is of regions. So every target that may be
+/// named so has to be the key.
 fn distinct_on_is_key(
     item: Option<&Statement>,
     targets: &[ast::Node],
@@ -1139,10 +1203,11 @@ fn distinct_on_is_key(
     expr_is_sharded_key(item, tables, schema, key)
 }
 
-/// Whether Postgres may name an output column `name`: by its alias, or
-/// else as it names one of an expression (a column's name, a function's).
-/// A star of the sharded tables in `tables` names only their columns,
-/// which a bare name finds anyway; another star may name any.
+/// Whether Postgres may name the output column of `target` `name`: by its
+/// alias, or else by the name it gives an expression's column (a column's
+/// name, a function's). A star that `expr_is_key_or_sharded_star` accepts
+/// (`*`, or the star of a sharded table in `tables`) is taken not to; any
+/// other star may name a column anything.
 fn may_be_named(
     target: &ast::Node,
     name: &str,
@@ -1180,7 +1245,8 @@ fn may_be_named(
                     None => named(node(&indirection.arg), name),
                 }
             }
-            // NULLIF is the one operator with a name.
+            // Of the expressions parsed as an AExpr, only NULLIF names its
+            // column.
             Some(Statement::AExpr(_)) => name == "nullif",
             Some(Statement::CaseExpr(_)) => name == "case",
             Some(Statement::CoalesceExpr(_)) => name == "coalesce",
@@ -1202,7 +1268,8 @@ fn may_be_named(
                 "current_schema",
             ]
             .contains(&name),
-            // A scalar subquery's is its column's.
+            // A scalar subquery's column has the name of the subquery's
+            // column, which may be any.
             Some(Statement::SubLink(sublink)) => match sublink.sub_link_type {
                 t if t == ast::SubLinkType::ExistsSublink as i32 => name == "exists",
                 t if t == ast::SubLinkType::ArraySublink as i32 => name == "array",
@@ -1216,7 +1283,8 @@ fn may_be_named(
                 | Statement::NullTest(_)
                 | Statement::ParamRef(_),
             ) => false,
-            // Others, such as XML and JSON ones, have names of their own.
+            // Others, such as XML and JSON ones, have names of their own, so
+            // any name is taken as possible.
             _ => true,
         }
     }
@@ -1327,8 +1395,9 @@ fn expr_is_sharded_key(
 }
 
 /// Whether a SELECT is no more than its columns, its FROM and WHERE, a
-/// GROUP BY, an ORDER BY, an OFFSET and a LIMIT. One with anything else
-/// (DISTINCT, HAVING, UNION, WITH) isn't equal to itself with only those.
+/// GROUP BY, an ORDER BY, an OFFSET and a LIMIT. It's compared with a copy
+/// of itself that has only those, so anything else (DISTINCT, HAVING,
+/// UNION, WITH) makes the two differ.
 fn plain(select: &ast::SelectStmt) -> bool {
     *select
         == ast::SelectStmt {
@@ -1345,10 +1414,10 @@ fn plain(select: &ast::SelectStmt) -> bool {
         }
 }
 
-/// What a SELECT's LIMIT and OFFSET say: all rows without one, or for a
-/// negative number, which the shards fail. `None` if either isn't a number
-/// or a parameter that is nowhere else in the statement, which a server
-/// then types as a bigint.
+/// What a SELECT's LIMIT and OFFSET say (`count`). `None` if either is
+/// neither a number nor a parameter, or is a parameter that appears
+/// elsewhere in the statement too: only one that appears in nothing but
+/// the LIMIT and the OFFSET is sure to be typed bigint by the server.
 fn counts(select: &ast::SelectStmt) -> Option<(Count, Count)> {
     let mut rest = select.clone();
     rest.limit_count = None;
@@ -1368,9 +1437,9 @@ fn counts(select: &ast::SelectStmt) -> Option<(Count, Count)> {
     (!elsewhere(limit) && !elsewhere(offset)).then_some((limit?, offset?))
 }
 
-/// What a LIMIT or an OFFSET says: `all` rows without one, or for a
-/// negative number, which the shards fail. `None` if it isn't a number or
-/// a parameter.
+/// What a LIMIT or an OFFSET says: `all` without one, for NULL (LIMIT ALL),
+/// and for a negative number, which the shards reject anyway. `None` if it
+/// is neither a number nor a parameter.
 fn count(count: &Option<Box<ast::Node>>, all: u64) -> Option<Count> {
     use ast::a_const::Val;
 
@@ -1406,7 +1475,7 @@ fn rows(count: &Option<Box<ast::Node>>, all: u64) -> Option<u64> {
             val: Some(Val::Ival(count)),
             ..
         })) => count.ival.try_into().ok(),
-        // LIMIT ALL, which is LIMIT NULL
+        // LIMIT ALL is parsed as LIMIT NULL.
         Some(Statement::AConst(ast::AConst { isnull: true, .. })) => Some(all),
         _ => None,
     }
@@ -1430,8 +1499,9 @@ fn aggregate(target: &ast::Node) -> Option<Aggregate> {
     }
 }
 
-/// The name of a call of the rows one at a time, as an aggregate whose
-/// value each shard has a part of: `count` for `count(*)`, but none for
+/// The name of a called function, unqualified or in `pg_catalog`, if the
+/// call takes the rows one at a time, as an aggregate that each shard can
+/// compute a part of does: `count` for `count(*)`, but `None` for
 /// `count(DISTINCT id)`.
 fn aggregated(call: &ast::FuncCall) -> Option<&str> {
     // DISTINCT, ORDER BY, WITHIN GROUP and OVER need all the rows together.
@@ -1453,8 +1523,9 @@ fn aggregated(call: &ast::FuncCall) -> Option<&str> {
     Some(name)
 }
 
-/// Whether targets call anything. A call may be an aggregate, even one the
-/// database's owner made, and the rows of an aggregate don't append.
+/// Whether the targets call a function, or JSON_OBJECTAGG or JSON_ARRAYAGG.
+/// Any call may be an aggregate, even a user-defined one, and the shards'
+/// rows of an aggregate can't just be appended.
 fn calls(targets: &[ast::Node]) -> bool {
     struct Calls(bool);
 

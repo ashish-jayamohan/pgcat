@@ -13,8 +13,9 @@ use crate::schema::Schema;
 use crate::sharding::KeyType;
 use crate::sql::{ast, Statement};
 
-/// Sharded tables, by the name the statement calls each. The rows of a
-/// group's tables are on one shard wherever the join puts them together.
+/// Sharded tables, by the name the statement calls each, in groups: where
+/// the join puts rows of a group's tables together, they are all rows of
+/// one shard.
 type Groups<'a> = Vec<Vec<&'a str>>;
 
 /// The names of two tables whose sharding keys a condition says are equal:
@@ -28,8 +29,9 @@ struct KeyColumn<'a> {
 }
 
 impl<'a> KeyColumn<'a> {
-    /// The key's type is the one its columns have in `schema`: the pool's
-    /// key type, as pgcat refuses a sharded table with another.
+    /// The key's type is the type of a sharded table's key column in
+    /// `schema`. It is the pool's key type, as pgcat refuses a sharded table
+    /// with another.
     fn of(schema: &Schema, column: &'a str) -> Self {
         let of = schema.types.iter().find_map(|(name, of)| {
             let (table, name) = name.rsplit_once('.')?;
@@ -276,8 +278,9 @@ fn table<'a>(
     Some(Vec::from_iter(sharded.then(|| vec![name.as_str()])))
 }
 
-/// The sharded tables of an item of a FROM. `None` if its rows aren't each
-/// shard's share of them, whatever is done with them next.
+/// The sharded tables of an item of a FROM, in groups. `None` if the
+/// item's rows on a shard aren't that shard's share of its rows on all of
+/// them, whatever is done with them next.
 fn joined<'a>(
     item: &'a ast::Node,
     ctes: &HashSet<String>,
@@ -289,15 +292,17 @@ fn joined<'a>(
     match item.node.as_ref()? {
         Statement::RangeVar(named) => table(named, ctes, schema),
         // `(a JOIN b) AS j` hides the names of its tables, and NATURAL the
-        // columns it joins on.
+        // columns it joins on, so neither is looked into.
         Statement::JoinExpr(join) if join.alias.is_none() && !join.is_natural => {
             let left = joined(join.larg.as_deref()?, ctes, schema, key)?;
             let right = joined(join.rarg.as_deref()?, ctes, schema, key)?;
 
             let mut equal = Equal::new();
             equalities(node(&join.quals), key, &mut equal);
-            // USING (key) is `left.key = right.key`: no two tables of a
-            // side can have the column, unless they were joined on it.
+            // USING (key) is `left.key = right.key`. Postgres refuses it if
+            // two tables of a side have the column, unless they were joined
+            // on it, so each sharded table of a side is paired with each of
+            // the other.
             if join.using_clause.iter().any(|column| is_key(column, key)) {
                 let pairs = left.iter().flatten().flat_map(|left| {
                     let right = right.iter().flatten();
@@ -311,7 +316,8 @@ fn joined<'a>(
                 JoinInner => Some(merged(left.into_iter().chain(right).collect(), &equal)),
                 JoinLeft => outer(left, right, &equal),
                 JoinRight => outer(right, left, &equal),
-                // Both sides are kept, and both filled.
+                // Both sides are kept, and both filled with NULLs: only one
+                // sharded table on each side, or none, is co-located.
                 JoinFull => match (left.len(), right.len()) {
                     (0, 0) => Some(vec![]),
                     (1, 1) => outer(left, right, &equal),
@@ -320,8 +326,9 @@ fn joined<'a>(
                 _ => None,
             }
         }
-        // A subquery or a function. If it reads a sharded table, the caller
-        // finds one fewer here than the statement names.
+        // A subquery or a function has no sharded table here. If it reads
+        // one, the caller finds fewer here than the statement names, and
+        // the statement isn't co-located.
         _ => Some(vec![]),
     }
 }
@@ -329,10 +336,11 @@ fn joined<'a>(
 /// The groups of an outer join that keeps every row of `kept`, and fills
 /// the other side with NULLs where nothing matches.
 ///
-/// Its condition doesn't filter the rows of `kept`, so it joins none of
+/// Its condition doesn't filter the rows of `kept`, so it merges none of
 /// their groups. Each group of `filled` has to be joined on the key with
-/// one of `kept`: else a shard would fill in for rows that match on
-/// another shard, or every shard for the same rows of a table all have.
+/// one of `kept`, which it joins: else a shard would fill in NULLs for rows
+/// that match on another shard, or, if `kept` has no sharded table, every
+/// shard would for the same rows of a table they all hold.
 fn outer<'a>(mut kept: Groups<'a>, filled: Groups<'a>, equal: &Equal) -> Option<Groups<'a>> {
     for group in merged(filled, equal) {
         let joins = |kept: &Vec<&str>| {
@@ -347,7 +355,7 @@ fn outer<'a>(mut kept: Groups<'a>, filled: Groups<'a>, equal: &Equal) -> Option<
     Some(kept)
 }
 
-/// The groups, with those made one that an equality joins.
+/// The groups, with any two that an equality of keys joins made one.
 fn merged<'a>(mut groups: Groups<'a>, equal: &Equal) -> Groups<'a> {
     for (a, b) in equal {
         let of = |name: &str| groups.iter().position(|group| group.contains(&name));
@@ -699,9 +707,10 @@ fn has_matching_key(
     }
 }
 
-/// The literal or `$param` value of `value`, through a cast that keeps a
-/// value of the key's type as it is (as the router reads keys): of
-/// `'ab'::varchar(1)` Postgres compares `'a'`.
+/// The literal or `$param` value of `value`, also through a cast that keeps
+/// a value of the key's type as it is (`casts_to`, as the router reads
+/// keys). Not through another, such as `'ab'::varchar(1)`, of which
+/// Postgres compares `'a'`.
 fn key_value(value: Option<&Statement>, of: KeyType) -> Option<KeyValue> {
     use ast::a_const::Val;
 
@@ -713,11 +722,13 @@ fn key_value(value: Option<&Statement>, of: KeyType) -> Option<KeyValue> {
             _ => None,
         },
         Some(Statement::ParamRef(p)) if p.number > 0 => Some(KeyValue::Param(p.number)),
-        // Not of a number with a fraction, which an integer cast rounds.
+        // Not of a number with a fraction, which an integer cast rounds:
+        // such a number isn't read.
         Some(Statement::TypeCast(cast)) if casts_to(cast.type_name.as_ref()?, of) => {
             match node(&cast.arg) {
                 value @ Some(Statement::ParamRef(_)) => key_value(value, of),
-                // A whole number too big for 32 bits, as Postgres writes it.
+                // Postgres parses a whole number too big for 32 bits as an
+                // Fval.
                 Some(Statement::AConst(ast::AConst {
                     val: Some(Val::Fval(number)),
                     ..

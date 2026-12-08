@@ -1,6 +1,9 @@
-//! Times in the session's TimeZone, as Postgres has them. A timestamptz
-//! column is of DataFusion's type of an instant in that zone, which its
-//! functions honour: its date, time of day, truncation and parts.
+//! Times in the session's TimeZone, as Postgres has them, in a statement
+//! pgcat answers with DataFusion. A timestamptz column is of DataFusion's
+//! type of an instant in that zone, which its functions honour: its date,
+//! time of day, truncation and parts. Here are the zone Arrow reads for
+//! Postgres's TimeZone, the text of an instant as Postgres writes it, and
+//! the casts of a plan that have to be in the session's zone.
 
 use std::borrow::Cow;
 
@@ -17,10 +20,11 @@ use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion::optimizer::AnalyzerRule;
 
-/// The zone Arrow reads as Postgres's TimeZone: a name, or of a fixed
-/// offset, which Postgres reads and writes as POSIX does, west of UTC
-/// positive: `<-08>+08` and `+05:30` are 8 and 5:30 hours behind. `None`
-/// for one that isn't read, as a POSIX rule of daylight saving time.
+/// The zone Arrow reads for Postgres's TimeZone: its name, or its fixed
+/// offset. Postgres reads and writes an offset as POSIX does, with west of
+/// UTC positive: `<-08>+08` and `+05:30` are 8 and 5:30 hours behind UTC,
+/// which Arrow reads as `-08:00` and `-05:30`. `None` for a zone Arrow
+/// can't read, such as a POSIX rule of daylight saving time.
 pub(super) fn arrow_zone(time_zone: &str) -> Option<String> {
     let west = match time_zone.split_once('>') {
         Some((_, west)) => west,
@@ -38,8 +42,9 @@ pub(super) fn arrow_zone(time_zone: &str) -> Option<String> {
     zone.parse::<Tz>().ok().map(|_| zone)
 }
 
-/// The time an instant is in a zone, as Postgres writes it: with its
-/// offset, of minutes and seconds only if it has them.
+/// The time an instant (`micros` since 1970) is in a zone, as Postgres
+/// writes it: the local time as `text` writes it, then the offset, with
+/// minutes and seconds only if it has them.
 pub(super) fn zoned_text(
     micros: i64,
     zone: &Tz,
@@ -78,9 +83,9 @@ fn is_time(of: &DataType) -> bool {
     )
 }
 
-/// A timestamptz in text as Arrow reads it: one of an offset in seconds,
-/// as Postgres writes one of before zones had whole minutes (`-07:52:58`),
-/// is written in UTC.
+/// A timestamptz in text as Arrow reads it. Postgres writes the offset of
+/// a time from before its zone had a whole number of minutes with seconds
+/// (`-07:52:58`): such a time is written in UTC instead.
 pub(super) fn whole_minutes(text: &str) -> Cow<'_, str> {
     let in_utc = || {
         let (local, offset) = text.split_at(text.len().checked_sub(9)?);
@@ -105,8 +110,8 @@ pub(super) fn whole_minutes(text: &str) -> Cow<'_, str> {
 }
 
 /// The plan, where a timestamptz cast to a timestamp is its time in the
-/// session's zone, not in UTC. `to_char` is refused: its format isn't
-/// Postgres's.
+/// session's zone, not in UTC. `to_char`, whose format isn't Postgres's,
+/// and a cast of a time to text are refused.
 pub(super) fn local_times(plan: LogicalPlan, options: &ConfigOptions) -> Result<LogicalPlan> {
     // Coerced first, so a cast DataFusion adds, as of a timestamptz
     // compared with a date, is in the session's zone too.

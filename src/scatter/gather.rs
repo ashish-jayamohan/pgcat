@@ -1,4 +1,35 @@
-//! The one reply to a statement that every shard replied to.
+//! The one reply the client gets to a statement that several shards ran.
+//!
+//! `Client::scatter` (`src/client.rs`) sends each shard its part, as a
+//! simple query or as the client's batch ending in Sync. Shards that read,
+//! and the shards of a COPY, are all sent their parts before any reply is
+//! read; shards that write take turns, each reply read before the next
+//! shard is sent its part. Replies are read in the order of the parts, but
+//! for a sorted plan, whose replies are read together, a piece at a time
+//! of the shard that [`Gather::waits`] names. Each piece of whole messages
+//! goes through [`Gather::reply`], which returns what the client is sent.
+//!
+//! Only the first shard's RowDescription is sent, if the client asked for
+//! one; `Combine` checks every shard's column types. DataRows are sent as
+//! they come, up to the LIMIT or the Execute's row count, except that
+//! `Combine` adds them into one row, a sorted plan sends them in merged
+//! order ([`Merge`]), and `Replicate` sends the first shard's and compares
+//! the others' with them. No shard's CommandComplete, PortalSuspended,
+//! CopyInResponse or ReadyForQuery is sent: [`Gather::end`] makes the
+//! CommandComplete or PortalSuspended of the whole reply, and the caller
+//! adds the ReadyForQuery. Other messages are sent of the first shard's
+//! reply only.
+//!
+//! The first ErrorResponse, a shard's or one pgcat makes when the replies
+//! don't combine, is sent, and nothing after it of any shard's reply, nor
+//! an `end`. The caller then rolls back the shards that write, and closes a
+//! reading shard's server rather than read the rest of its reply, unless
+//! the shards are in the client's transaction.
+//!
+//! A `Gather` holds no shard's rows but those of a sorted plan, in its
+//! [`Merge`], where `scatter_memory_limit` bounds the groups held to be
+//! sorted after grouping (`holding`). A statement answered in pgcat is
+//! held to `scatter_memory_limit` and `scatter_disk_limit` by [`Local`].
 
 use std::cmp::Ordering;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -23,62 +54,71 @@ use crate::plugins::{COPIES_DIFFER, OUT_OF_RANGE, PROTOCOL_VIOLATION, UNSUPPORTE
 
 const PORTAL_SUSPENDED: &[u8] = b"s\0\0\0\x04";
 
-/// Merges the shards' replies to a statement into the reply of one server.
-/// They are read one shard after another, or together when their rows
-/// merge in an order (`waits`).
+/// Merges the shards' replies to a statement into the reply one server
+/// would send. They are read one shard after another, or, for a sorted
+/// plan, together, in the order `waits` asks for.
 #[derive(Default)]
 pub struct Gather {
-    /// The most of the shards' rows the client gets.
+    /// The most of the shards' rows the client is sent: the LIMIT, lowered
+    /// to the Execute's row count by `fetching`. 0 for `Combine`, whose one
+    /// row `end` makes.
     limit: u64,
-    /// The LIMIT of rows that are appended, which may be a parameter.
+    /// The LIMIT of an `Append` plan, which `bound` reads from the Bind if
+    /// it's a parameter.
     appended: Option<Count>,
-    /// The columns of the row a plan that combines replies with. A plan that
-    /// appends has none.
+    /// For `Combine`, the columns of its one row. Empty for other plans.
     columns: Vec<Column>,
-    /// Whether the reply being read is the first shard's. What isn't a row
-    /// reaches the client from it alone, as every shard says the same.
+    /// Whether the reply being read is the first shard's (for a sorted
+    /// plan, shard 0's). Messages that `reply` doesn't treat otherwise are
+    /// sent of the first shard's reply only, as every shard sends the same.
     first: bool,
-    /// Whether the client asked for the description of the rows. A plan that
-    /// combines asks each shard for it, whether the client did or not.
+    /// Whether the client asked for the description of the rows. For
+    /// `Combine` and sorted plans, `Client::scatter_batch` adds a Describe
+    /// for the shards when the client sent none.
     described: bool,
     /// Whether the client was sent an error, which is the last it gets.
     failed: bool,
     /// How many rows the client was sent.
     rows: u64,
-    /// How many rows the client's Execute fetches at most. With that many
-    /// sent, the portal isn't complete but suspended. `u64::MAX` is all.
+    /// How many rows the client's Execute fetches at most: `u64::MAX` is
+    /// all. With that many sent, the reply ends in PortalSuspended, not
+    /// CommandComplete.
     fetch: u64,
-    /// What the shards say they wrote, if they write.
+    /// What the shards' CommandCompletes say they wrote, for a plan that
+    /// writes.
     written: Option<Written>,
-    /// What the rows of the reply being read add up to, whatever their
-    /// order: shards that wrote the same rows return the same ones.
+    /// The sum (wrapping) of the hashes of the DataRows of the reply being
+    /// read, which is the same whatever their order. For `Replicate`, whose
+    /// shards have to return the same rows.
     returned: u64,
-    /// The first shard's CopyInResponse. The client is asked for a COPY's
-    /// data with it, once every shard waits for the data.
+    /// The first CopyInResponse a shard sent. The caller asks the client
+    /// for a COPY's data with it (`copy_in`), once every shard waits for
+    /// the data.
     copy_in: BytesMut,
-    /// Whether each shard runs its part of the statement, which pgcat
-    /// parsed, not the client: its rows of an INSERT, or a SELECT as the
-    /// shard sorts it.
+    /// Whether each shard runs SQL that pgcat wrote, not the client's
+    /// statement: its rows of an INSERT, or the SELECT of a sorted plan.
     parts: bool,
-    /// Whether the reply being read may begin with the ParseComplete of
-    /// the shard's part.
+    /// Whether the next ParseComplete of the reply being read answers the
+    /// Parse of the shard's part, which the client didn't send.
     parsed_part: bool,
     /// What answers the statement in pgcat, if the shards' replies don't
-    /// add up to its answer: they say the rows it asks them for.
+    /// add up to its answer. The shards' replies are then the rows it asks
+    /// them for (`ask`), and go to it rather than to the client.
     local: Option<Local>,
-    /// What puts the shards' rows in one order, if each sorted its own.
-    /// Their replies are then read together, not one after another.
+    /// What puts the shards' rows in one order, for a sorted plan. Their
+    /// replies are then read together, not one after another.
     merge: Option<Merge>,
 }
 
-/// What shards that write say they did.
+/// What the CommandCompletes of shards that write say they did.
 enum Written {
-    /// Each wrote its own rows: what it did with them, and how many rows
-    /// that is so far.
+    /// Each wrote its own rows: the command tag the client gets (`INSERT
+    /// 0`, `COPY`, `UPDATE` or `DELETE`), and the rows of the shards'
+    /// CommandCompletes read so far, added up.
     Rows(&'static str, u64),
-    /// All wrote the same rows: the first shard's CommandComplete, and
-    /// what the rows it returned add up to (`Gather::returned`), which
-    /// have to be every shard's.
+    /// All wrote the same rows (`Plan::Replicate`): the first shard's
+    /// CommandComplete or PortalSuspended, and the hash sum of the rows it
+    /// returned (`Gather::returned`). Every other shard's have to be equal.
     Same(BytesMut, u64),
 }
 
@@ -87,16 +127,17 @@ struct Column {
     aggregate: Aggregate,
     /// The format of its values: 0 text, 1 binary.
     format: i16,
-    /// Its type, once a shard's RowDescription says.
+    /// Its type, from the first RowDescription read. Every shard's has to
+    /// give the same.
     type_oid: Option<i32>,
     /// The values so far, combined. `None` is NULL.
     value: Option<Bytes>,
 }
 
 impl Gather {
-    /// `None` if the plan isn't to merge replies. `formats` are the result
-    /// formats of the statement's Bind: none for a simple query, which is
-    /// always `described`.
+    /// `None` for `Plan::DataFusion`, whose reply `Gather::local` makes.
+    /// `formats` are the result formats of the client's Bind: none for a
+    /// simple query, which is always `described`.
     pub fn new(plan: Plan, formats: &[i16], described: bool) -> Option<Gather> {
         let parts = matches!(plan, Plan::Insert(_) | Plan::Sorted(_));
         let mut merge = None;
@@ -111,7 +152,8 @@ impl Gather {
                 merge = Some(Merge::new(sorted));
                 (limit, vec![], None)
             }
-            // The client gets none of the shards' rows.
+            // The client gets none of the shards' rows, but the one row
+            // `end` makes of them.
             Plan::Combine(aggregates) => (0, aggregates, None),
             Plan::Insert(_) => (u64::MAX, vec![], Some(Written::Rows("INSERT 0", 0))),
             Plan::Copy(_) => (u64::MAX, vec![], Some(Written::Rows("COPY", 0))),
@@ -146,10 +188,11 @@ impl Gather {
     }
 
     /// The reply to a statement that `local` answers. Of the shards'
-    /// replies, the client gets nothing but an error: none is the `first`.
-    /// But for a prepared statement the client bound, the first is a
-    /// shard's reply to the client's batch without its Execute, and with a
-    /// Describe of the statement after it, for `local`.
+    /// replies, the client gets nothing but an error, as none is `first`.
+    /// But for a prepared statement the client bound (`Local::bound`), the
+    /// first is a shard's reply to the client's batch, in which pgcat put a
+    /// Describe of the statement, for `local`, in place of the Execute: the
+    /// client gets that reply up to the Describe's answer.
     pub fn local(local: Local, described: bool) -> Gather {
         Gather {
             fetch: u64::MAX,
@@ -160,8 +203,8 @@ impl Gather {
         }
     }
 
-    /// The client's Execute fetches `rows` at most. As to the server, none
-    /// is all.
+    /// The client's Execute fetches `rows` at most. As for a server, 0 (or
+    /// less) is all.
     pub fn fetching(mut self, rows: i32) -> Gather {
         if rows > 0 {
             self.fetch = rows.unsigned_abs().into();
@@ -170,8 +213,10 @@ impl Gather {
         self
     }
 
-    /// The rows that a Bind's values and their types say the LIMIT and
-    /// OFFSET are. Before `fetching`. `None` if either is no integer.
+    /// Reads a LIMIT, and a sorted plan's OFFSET, that is a parameter from a
+    /// Bind's values and their declared types. Called before `fetching`,
+    /// which may lower the limit. `None` if one isn't an integer
+    /// (`Count::rows`).
     pub fn bound(mut self, params: &BindParams, types: &[i32]) -> Option<Gather> {
         self.limit = match (&mut self.merge, self.appended) {
             (Some(merge), _) => merge.bind((params, types))?,
@@ -181,7 +226,8 @@ impl Gather {
         Some(self)
     }
 
-    /// Holds no more than `bytes` of the rows it sorts (`scatter_memory_limit`).
+    /// Holds no more than `bytes` of the rows a sorted plan holds to sort
+    /// (`scatter_memory_limit`).
     pub fn holding(mut self, bytes: usize) -> Gather {
         if let Some(merge) = &mut self.merge {
             merge.memory = bytes;
@@ -194,8 +240,8 @@ impl Gather {
         self.written.is_some()
     }
 
-    /// What asks the client for the data of a COPY: the first shard's
-    /// CopyInResponse.
+    /// What asks the client for the data of a COPY: the first CopyInResponse
+    /// a shard sent.
     pub fn copy_in(&mut self) -> BytesMut {
         mem::take(&mut self.copy_in)
     }
@@ -205,14 +251,15 @@ impl Gather {
         self.failed
     }
 
-    /// The client was sent an error that isn't a shard's.
+    /// The client was sent an error that isn't a shard's: nothing more of
+    /// the shards' replies is sent.
     pub fn fail(&mut self) {
         self.failed = true;
     }
 
     /// The queries to send next, each to its shard, for a statement that
-    /// is answered in pgcat. None once the shards' replies say every row
-    /// it reads, or the statement failed.
+    /// is answered in pgcat. None once `local` has every row it reads, once
+    /// the statement failed, and for every other plan.
     pub async fn ask(&mut self) -> Vec<(usize, BytesMut)> {
         let Some(local) = self.local.as_mut().filter(|_| !self.failed) else {
             return vec![];
@@ -223,8 +270,9 @@ impl Gather {
             .collect()
     }
 
-    /// The next rows of an answer made in pgcat, or the error that ends
-    /// it. `None` after the last, and for a reply made of the shards'.
+    /// The next rows of an answer made in pgcat, or the ErrorResponse that
+    /// ends it. `None` after the last, after an error, and for a reply made
+    /// of the shards'.
     pub async fn rows(&mut self) -> Option<BytesMut> {
         let local = self.local.as_mut().filter(|_| !self.failed)?;
         match local.rows().await {
@@ -240,9 +288,10 @@ impl Gather {
         }
     }
 
-    /// The shard, of `shards` whose replies merge, to read more of the
-    /// reply of next: the client's next row waits for its rows. `None` once
-    /// the client has all it gets, and for replies read one after another.
+    /// For a sorted plan of `shards` shards, the shard to read more of the
+    /// reply of next: the first that hasn't ended and has no row waiting to
+    /// be merged, as the next merged row may be one of its. `None` if there
+    /// is none, after an error, and for replies read one after another.
     pub fn waits(&mut self, shards: usize) -> Option<usize> {
         let merge = self.merge.as_mut().filter(|_| !self.failed)?;
         let shard = merge.waits(shards)?;
@@ -250,13 +299,15 @@ impl Gather {
         Some(shard)
     }
 
-    /// Whether a shard's reply was read to its end, with the others'.
+    /// For a sorted plan, whether the reply of `shard` was read to its
+    /// ReadyForQuery while the replies were read together.
     pub fn ended(&self, shard: usize) -> bool {
         self.merge.as_ref().is_some_and(|merge| merge.ended(shard))
     }
 
-    /// What the client gets of `messages`: whole messages of a shard's reply,
-    /// up to its ReadyForQuery.
+    /// What the client gets of `messages`: whole messages of a shard's
+    /// reply, up to its ReadyForQuery, and the merged rows that are ready.
+    /// `Err` if `messages` aren't whole messages.
     pub fn reply(&mut self, messages: &[u8]) -> Result<BytesMut, Error> {
         let mut reply = BytesMut::new();
 
@@ -277,24 +328,28 @@ impl Gather {
                     self.failed = true;
                     true
                 }
-                // The rows every shard wrote are the first's.
+                // Every shard returns the rows it wrote: the client gets the
+                // first shard's, and `combine` checks the others'.
                 b'D' if !self.first && matches!(self.written, Some(Written::Same(..))) => false,
-                // The row waits for its turn among the other shards'.
+                // `combine` gave the row to the merge, which sends it below
+                // in its turn among the other shards' rows.
                 b'D' if self.merge.is_some() => false,
                 b'D' => {
                     let sent = self.rows < self.limit;
                     self.rows += u64::from(sent);
                     sent
                 }
-                // `end` says how many rows there are, or that there may be more.
+                // `end` says how many rows there are, or that there may be
+                // more, once for every shard: here a writing shard's rows
+                // are added up.
                 b'C' | b's' => {
                     if let Some(Written::Rows(_, rows)) = &mut self.written {
                         *rows += rows_of(&message);
                     }
                     false
                 }
-                // The client is asked for a COPY's data once every shard
-                // waits for it.
+                // The caller asks the client for a COPY's data (`copy_in`)
+                // once every shard waits for it.
                 b'G' => {
                     if self.copy_in.is_empty() {
                         self.copy_in.clone_from(&message);
@@ -302,8 +357,9 @@ impl Gather {
                     false
                 }
                 b'T' => self.first && self.described,
-                // The client asked for no description of the statement:
-                // pgcat did, and what follows is it.
+                // Only pgcat describes a statement (`Gather::local`): the
+                // client's batch can't (`Client::scatter_batch`). Neither
+                // the ParameterDescription nor what follows it is sent.
                 b't' => {
                     self.first = false;
                     false
@@ -315,7 +371,8 @@ impl Gather {
             }
         }
 
-        // The rows that are next, whatever the shards say after.
+        // The merged rows that come next, whatever the shards send later:
+        // the client gets them up to `limit`.
         while let Some(merge) = self.merge.as_mut().filter(|_| !self.failed) {
             match merge.next() {
                 Ok(Some(row)) if self.rows < self.limit => {
@@ -333,7 +390,9 @@ impl Gather {
         Ok(reply)
     }
 
-    /// The end of the reply, after every shard's. ReadyForQuery follows it.
+    /// The end of the reply, after every shard's: `Combine`'s one row, and
+    /// the PortalSuspended or CommandComplete of the whole reply. Nothing if
+    /// the client was sent an error. The caller adds the ReadyForQuery.
     pub fn end(self) -> BytesMut {
         let mut end = BytesMut::new();
         if self.failed {
@@ -360,23 +419,27 @@ impl Gather {
         end
     }
 
-    /// Counts in what a message of a shard says of the columns to combine:
-    /// their types, or their values. `Err` is why they don't combine, or
-    /// why the shards didn't write the same rows. A description of rows
-    /// that merge is left as the client gets it.
+    /// Takes in what a message of a shard says, before `reply` decides what
+    /// the client gets of it: `local` or the merge reads it, `Replicate`
+    /// hashes a row or compares a CommandComplete with the first shard's,
+    /// and `Combine` checks a column's type or adds its value. `Err` is the
+    /// error the client gets in place of the message: why the values don't
+    /// combine, or why the shards didn't write the same rows. The merge
+    /// rewrites a RowDescription in place into the one the client gets.
     fn combine(&mut self, message: &mut BytesMut) -> Result<(), String> {
         if let Some(local) = &mut self.local {
             return local.read(message);
         }
         if let Some(merge) = &mut self.merge {
-            // The client has all the rows it gets: the rest are dropped.
+            // Once the client has all the rows it gets, or an error, the
+            // rest aren't merged.
             let dropped = message[0] == b'D' && (self.failed || self.rows >= self.limit);
             return match dropped {
                 true => Ok(()),
                 false => merge.read(message),
             };
         }
-        // The client has a shard's error, and nothing after it.
+        // After an error, nothing is compared or combined.
         if self.failed {
             return Ok(());
         }
@@ -438,9 +501,11 @@ impl Gather {
 }
 
 /// Why a statement that writes the same rows on every shard fails: two
-/// shards' ends of their replies to it say they didn't.
+/// shards' CommandCompletes or PortalSuspendeds, `one` and `other`, say
+/// they didn't.
 fn differ(one: &[u8], other: &[u8]) -> String {
-    // A shard's CommandComplete may lack its tag or its terminator.
+    // A CommandComplete is read without trusting it to have its tag or
+    // its terminating zero. Another message is a PortalSuspended.
     let did = |end: &[u8]| match end.first() {
         Some(b'C') => {
             let tag = end.get(5..).unwrap_or_default();
@@ -464,9 +529,10 @@ fn rows_of(command_complete: &[u8]) -> u64 {
 }
 
 impl Column {
-    /// Counts a shard's value in. `None` if it can't be.
+    /// Combines a shard's value into the column. `None` if it can't be.
     fn add(&mut self, value: Option<Bytes>) -> Option<()> {
-        // No type is a number.
+        // Without a RowDescription the type is 0, which `Aggregate::of`
+        // combines nothing of.
         let type_oid = self.type_oid.unwrap_or_default();
         let combined = self
             .aggregate
@@ -478,8 +544,9 @@ impl Column {
 
 impl Aggregate {
     /// This aggregate of two values of it, of a type and in a format (0
-    /// text, 1 binary), either of which may be NULL. `None` if `of` has
-    /// none.
+    /// text, 1 binary), either of which may be NULL. The values are made
+    /// text for `of`, and its answer is made the format again. `None` if a
+    /// value can't be converted, or `of` has no answer.
     pub(super) fn combined(
         self,
         type_oid: i32,
@@ -488,7 +555,8 @@ impl Aggregate {
         b: Option<Bytes>,
     ) -> Option<Option<Bytes>> {
         let (Some(a), Some(b)) = (&a, &b) else {
-            // NULL is an aggregate of no rows.
+            // A NULL sum, min or max is of no rows: the other value is the
+            // aggregate of both.
             return Some(a.or(b));
         };
         let text = |value: &[u8]| String::from_utf8(convert(type_oid, value, format, 0).ok()?).ok();
@@ -497,13 +565,14 @@ impl Aggregate {
         Some(Some(combined.ok()?.into()))
     }
 
-    /// This aggregate of two values of it, in text: their sum, or the lesser
-    /// or greater of them. `None` if their type isn't a number or text, or
-    /// the aggregate isn't in its range.
+    /// This aggregate of two values of it, in text: their sum for a count
+    /// or a sum, the lesser for a min, the greater for a max. `None` if
+    /// their type isn't a number or text, for a sum of text, and if the sum
+    /// is out of its type's range.
     pub(super) fn of(self, type_oid: i32, a: &str, b: &str) -> Option<String> {
         let (order, sum) = match type_oid {
-            // Floats order and add NaN and the infinities as Postgres does
-            // a numeric's.
+            // f64 orders and adds NaN and the infinities as Postgres does a
+            // numeric's (with `total_cmp`, NaN is the greatest).
             NUMERIC_OID if special(a) || special(b) => floats::<f64>(a, b)?,
             INT2_OID | INT4_OID | INT8_OID | NUMERIC_OID => {
                 let (x, y, decimals) = units(a, b)?;
@@ -513,7 +582,7 @@ impl Aggregate {
             }
             FLOAT4_OID => floats::<f32>(a, b)?,
             FLOAT8_OID => floats::<f64>(a, b)?,
-            // Byte by byte, as ORDER BY merges it.
+            // Byte by byte, as a sorted plan merges text: it has no sum.
             TEXT_OID | VARCHAR_OID => (a.cmp(b), None),
             _ => return None,
         };
@@ -527,14 +596,16 @@ impl Aggregate {
         }
     }
 
-    /// Whether pgcat makes it of values of a type: of two zeros of it.
+    /// Whether pgcat makes this aggregate of values of a type, which it
+    /// tries on two zeros of it.
     pub(super) fn combines(self, type_oid: i32) -> bool {
         self.of(type_oid, "0", "0").is_some()
     }
 }
 
-/// The order of two floats in text, and their sum: `None` if it's too large
-/// for a float, as Postgres fails it too.
+/// The order of two floats in text, and their sum: `None` if the sum of two
+/// finite floats is too large for a float, which Postgres fails too. `None`
+/// for both if either isn't a float.
 fn floats<Float>(a: &str, b: &str) -> Option<(Ordering, Option<String>)>
 where
     Float: FromStr + Add<Output = Float> + Into<f64> + ToString + std::fmt::LowerExp + Copy,
@@ -576,7 +647,7 @@ fn units(a: &str, b: &str) -> Option<(i128, i128, usize)> {
 /// The text of a number of units of a decimal place: `-0.05` for -5 and 2.
 fn decimal_text(units: i128, decimals: usize) -> String {
     let digits = units.unsigned_abs().to_string();
-    // One digit before the point at least.
+    // At least one digit before the point.
     let zeros = "0".repeat((decimals + 1).saturating_sub(digits.len()));
     let digits = zeros + &digits;
     let (whole, fraction) = digits.split_at(digits.len() - decimals);
@@ -588,9 +659,10 @@ fn decimal_text(units: i128, decimals: usize) -> String {
 }
 
 /// A sum divided by how many values it is of, in text, as Postgres's avg
-/// makes it of a type: a float8, or a numeric of as many decimals as
-/// Postgres gives a quotient (`select_div_scale`), rounded half away from
-/// zero. `None` if it isn't in range.
+/// makes it: a float8 for a float8 sum or a NaN or infinite one, or else a
+/// numeric of as many decimals as Postgres gives a quotient (its
+/// `select_div_scale`), rounded half away from zero. `None` if it isn't in
+/// range.
 pub(super) fn quotient(type_oid: i32, sum: &str, count: &str) -> Option<String> {
     if type_oid == FLOAT8_OID || special(sum) {
         let (sum, count): (f64, f64) = (sum.parse().ok()?, count.parse().ok()?);
@@ -751,8 +823,9 @@ pub(super) mod tests {
     #[test]
     fn the_rows_each_shard_inserted_add_up() {
         let insert = || Plan::Insert(Default::default());
-        // A shard's reply to its rows: to pgcat's Parse, the client's Parse,
-        // which pgcat answers, Bind and Execute.
+        // A shard's reply to an insert of `rows`: a ParseComplete to pgcat's
+        // Parse and one to the client's (which pgcat answers), BindComplete,
+        // then Execute's rows, `end` and ReadyForQuery.
         let shard = |rows: &[&str], end: BytesMut| {
             let rows = rows.iter().map(|value| row([Some(value.as_bytes())]));
             let begin = [parse_complete(), parse_complete(), bind_complete()];

@@ -1,5 +1,13 @@
 //! The rows of a COPY FROM STDIN, told apart as the client sends its data,
-//! for each to go to the shard of its sharding key.
+//! for each to go to the shard of its sharding key (`Plan::Copy`).
+//!
+//! The client's CopyData messages may end anywhere in a row. [`Rows`]
+//! reads the data byte by byte, keeping track of quotes and escapes, and
+//! adds each whole row to the data of its key's shard, and the header row
+//! to every shard's. `Client::copy_in` (`src/client.rs`) sends each shard
+//! its data. A row whose key pgcat can't read, a carriage return without a
+//! newline after it, or a row longer than `scatter_memory_limit` fails the
+//! COPY.
 
 use std::mem;
 
@@ -22,13 +30,13 @@ const TOO_LONG: Failure = (
 
 /// The rows of a COPY's data, which comes in pieces that end anywhere.
 pub struct Rows {
-    /// Which of them is the sharding key.
+    /// Which value of a row is the sharding key.
     key: usize,
     /// The byte between two values.
     delimiter: u8,
     /// The byte around a value that may span lines, in the CSV format.
     quote: Option<u8>,
-    /// The byte before one that stands for itself.
+    /// The byte that makes the byte after it stand for itself.
     escape: u8,
     /// Whether the next row is the header, which every shard skips.
     header: bool,
@@ -49,18 +57,21 @@ struct At {
 }
 
 impl At {
-    /// Whether the next byte is read as it is: a newline that ends the row,
-    /// or a delimiter that ends a value. Not if it's escaped or in quotes.
+    /// Reads a byte, and says whether it is bare: neither escaped nor in
+    /// quotes, nor a quote. A bare newline ends the row, and a bare
+    /// delimiter a value.
     fn bare(&mut self, byte: u8, quote: Option<u8>, escape: u8) -> bool {
         if mem::take(&mut self.escaped) {
             return false;
         }
-        // Two quotes in quotes are one of the value: in quotes again.
+        // A quote begins or ends quotes. Two quotes in quotes are a quote
+        // of the value: the first ends the quotes, the second begins them.
         if Some(byte) == quote {
             self.quoted = !self.quoted;
             return false;
         }
-        // With quotes, only what is in them is escaped.
+        // In the CSV format, only a byte in quotes is escaped; in the text
+        // format, any byte is.
         self.escaped = byte == escape && (quote.is_none() || self.quoted);
         !self.escaped && !self.quoted
     }
@@ -69,8 +80,9 @@ impl At {
 impl Rows {
     /// The rows of the data this COPY reads from the client, in the text or
     /// the CSV format. `None` if pgcat can't tell them apart, or the shard
-    /// of each: it doesn't list the `key` column, or has an option that
-    /// isn't one of FORMAT, DELIMITER, QUOTE, ESCAPE and HEADER. A row of
+    /// of each: the COPY isn't FROM STDIN, its column list doesn't name the
+    /// `key` column, or it has an option that isn't FORMAT text or csv,
+    /// HEADER (true), or a DELIMITER, QUOTE or ESCAPE of one byte. A row of
     /// more than `limit` bytes fails it.
     pub fn of(copy: &ast::CopyStmt, key: &str, limit: usize) -> Option<Rows> {
         if !copy.is_from || copy.is_program || !copy.filename.is_empty() {
@@ -128,7 +140,8 @@ impl Rows {
         shards: &mut [BytesMut],
     ) -> Result<(), Failure> {
         for &byte in data {
-            // A server may end the row there, and pgcat doesn't.
+            // Postgres may end the row at the carriage return, and pgcat
+            // ends rows only at a newline.
             if mem::take(&mut self.at.returned) && byte != b'\n' {
                 return Err(LONE_RETURN);
             }
@@ -168,7 +181,7 @@ impl Rows {
     }
 
     /// A row's sharding key, as it's written. `None` if it's NULL, or is
-    /// written with an escape or a quote in it: it isn't read.
+    /// written with an escape or a quote in it, which pgcat doesn't read.
     fn key<'a>(&self, row: &'a [u8]) -> Option<&'a [u8]> {
         let row = row.strip_suffix(b"\n").unwrap_or(row);
         let row = row.strip_suffix(b"\r").unwrap_or(row);
@@ -180,7 +193,7 @@ impl Rows {
             Some(quote) if value.len() > 1 && value[0] == quote => {
                 value[1..].strip_suffix(&[quote])?
             }
-            // In the CSV format, nothing is NULL.
+            // In the CSV format, an empty value without quotes is NULL.
             Some(_) if value.is_empty() => return None,
             _ => value,
         };

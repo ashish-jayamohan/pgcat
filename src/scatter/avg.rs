@@ -1,7 +1,12 @@
-//! avg as Postgres has it. Of integers or numerics, a numeric with as many
-//! decimals as Postgres gives the quotient of their sum and count, which a
-//! column of DataFusion's can't have, since they may differ from row to
-//! row: so it's the numeric's text. Of floats, a float8, as DataFusion's.
+//! `avg` as Postgres has it, in a statement pgcat answers with DataFusion.
+//!
+//! Postgres's avg of integers or numerics is a numeric with as many
+//! decimals as Postgres gives the quotient of their sum and count
+//! (`gather::quotient`). These may differ from row to row, which the type
+//! of a DataFusion column can't, so this avg is the numeric's text, in a
+//! field marked `TEXT_OF_NUMERIC`. `read_as_numbers` has a plan read that
+//! text as a number where it's compared, and `Round` rounds it as
+//! Postgres's round does. The avg of floats is a float8, as DataFusion's.
 
 use std::collections::HashMap;
 use std::mem;
@@ -24,11 +29,12 @@ use datafusion::logical_expr::{
 use super::gather::quotient;
 use crate::codec::NUMERIC_OID;
 
-/// What marks the field of an avg that is a numeric's text.
+/// The metadata key that marks the field of an avg that is a numeric's
+/// text.
 const TEXT_OF_NUMERIC: &str = "pgcat.avg";
 
-/// The type an avg's text is read as, to be compared: as many digits as
-/// it has, but for a tiny avg's last ones.
+/// The type an avg's text is read as, to be compared. It has all of the
+/// avg's digits, but the last decimals of one with more than 38.
 const NUMBER: DataType = DataType::Decimal256(76, 38);
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -153,7 +159,8 @@ impl Accumulator for Sum {
         ])
     }
 
-    /// The quotient, as pgcat makes it of the shards' sums and counts.
+    /// The sum divided by the count, as `gather::quotient` makes Postgres's
+    /// quotient. NULL of no values.
     fn evaluate(&mut self) -> Result<ScalarValue> {
         if self.count == 0 {
             return Ok(ScalarValue::Utf8(None));
@@ -169,8 +176,9 @@ impl Accumulator for Sum {
     }
 }
 
-/// `round`, that of an avg's text rounds the number it is, half away from
-/// zero, to a numeric of as many decimals as asked: Postgres's round.
+/// DataFusion's `round`, but of an avg's text it rounds the number the text
+/// is, half away from zero, to a numeric of as many decimals as asked (0 to
+/// 38), as Postgres's round does.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct Round {
     signature: Signature,
@@ -187,7 +195,8 @@ impl Round {
     }
 }
 
-/// The decimals asked of round, if it's of an avg's text.
+/// The decimals asked of round, if it's of an avg's text: 0 without a
+/// second argument. Refused if they aren't a constant from 0 to 38.
 fn decimals(args: &[FieldRef], scalars: &[Option<&ScalarValue>]) -> Result<Option<i8>> {
     if !args[0].metadata().contains_key(TEXT_OF_NUMERIC) {
         return Ok(None);
@@ -240,10 +249,10 @@ fn is_avg(field: &Field) -> bool {
 }
 
 /// The plan, where an avg that is a numeric's text is read as a number:
-/// compared in a filter, ordered by, or cast to an integer or a numeric.
-/// It can be output as it is, rounded, or cast to text or a float, which
-/// read the text. Any other use of it is refused, as pgcat can't give it
-/// the decimals Postgres would.
+/// compared in a filter, ordered by, or cast to a type other than text or
+/// a float. It can be output as it is, rounded, or cast to text or a
+/// float, which read the text. Any other use of it is refused, as pgcat
+/// can't give it the decimals Postgres would.
 pub(super) fn read_as_numbers(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|plan| {
         let inputs = plan
