@@ -1266,7 +1266,8 @@ key still goes to that key's shard, and so does every statement of a client that
   schema; a `SELECT *` over a `RIGHT` or `FULL JOIN ... USING` (list the columns instead); a
   `NATURAL RIGHT JOIN` or `NATURAL FULL JOIN` (join with `USING` instead); a `RIGHT` or `FULL JOIN`
   with `USING` or `NATURAL` in parentheses, in a set operation of more than two queries or in a
-  subquery of an expression (join with `ON` instead); and a uuid not written
+  subquery of an expression (join with `ON` instead); an inner or `LEFT JOIN` with `USING` or
+  `NATURAL` after a `RIGHT` or `FULL JOIN ... USING` (join with `ON` instead); and a uuid not written
   in lower case with hyphens compared with an expression of a uuid column other than the column
   itself or the column cast to text, such as `COALESCE(u, v)`. A text literal compared with a uuid
   column that isn't a uuid fails with error `22P02`, as in Postgres. With more statements running

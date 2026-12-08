@@ -1655,15 +1655,44 @@ fn rewrite_select_outer_using(
         return Ok(());
     }
 
-    let replace_expr = |expr: &mut sqla::Expr| {
-        let _ = sqla::visit_expressions_mut(expr, |e| {
-            if let sqla::Expr::Identifier(id) = e {
-                if let Some(rep) = replaced.get(&id.value.to_ascii_lowercase()) {
-                    *e = rep.clone();
+    // A name in a subquery may be of the subquery's own tables, as Postgres
+    // reads it: only the names outside any subquery are replaced.
+    struct Merged<'a> {
+        replaced: &'a BTreeMap<String, sqla::Expr>,
+        subqueries: usize,
+    }
+    impl sqla::VisitorMut for Merged<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &mut sqla::Query) -> ControlFlow<()> {
+            self.subqueries += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut sqla::Query) -> ControlFlow<()> {
+            self.subqueries -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &mut sqla::Expr) -> ControlFlow<()> {
+            if let sqla::Expr::Identifier(id) = expr {
+                if let Some(merged) = self.replaced.get(&id.value.to_ascii_lowercase()) {
+                    if self.subqueries == 0 {
+                        *expr = merged.clone();
+                    }
                 }
             }
-            ControlFlow::<()>::Continue(())
-        });
+            ControlFlow::Continue(())
+        }
+    }
+    let replace_expr = |expr: &mut sqla::Expr| {
+        let _ = sqla::VisitMut::visit(
+            expr,
+            &mut Merged {
+                replaced: &replaced,
+                subqueries: 0,
+            },
+        );
     };
 
     for item in &mut select.projection {
@@ -3595,6 +3624,56 @@ mod tests {
         let sql = "SELECT x FROM a FULL JOIN b USING (x) FULL JOIN c USING (x) ORDER BY 1";
         let all = ["both", "c_only", "left_only", "right_only"];
         assert_eq!(xs(sql).await, Ok(all.map(String::from).to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_name_in_a_subquery_is_not_the_merged_column() {
+        // The answer of a statement over a, b and c, each with a column x,
+        // and d, with a column y.
+        async fn xs(sql: &str) -> Result<Vec<String>, String> {
+            let x = [("x", TEXT_OID, -1)];
+            let mut local = described(local(sql, MEMORY), &x);
+            local.ask().await;
+            let tables = ["a", "b", "c", "d"].into_iter();
+            let tables = tables.filter(|table| sql.contains(&format!(" {table} ")));
+            let y = [("y", TEXT_OID, -1)];
+            let cols = tables.map(|table| columns(if table == "d" { &y } else { &x }));
+            reply(&mut local, cols.collect::<Vec<_>>())?;
+            for (_, read) in local.ask().await {
+                let rows: &[&str] = if read.contains("\"a\"") {
+                    &["left_only", "both"]
+                } else if read.contains("\"b\"") {
+                    &["both", "right_only"]
+                } else if read.contains("\"c\"") {
+                    &["both", "right_only", "c_only"]
+                } else {
+                    &["right_only"]
+                };
+                reply(&mut local, rows.iter().map(|x| row(x)))?;
+            }
+            local.ask().await;
+            answer(&mut local).await.map(|(_, rows)| rows)
+        }
+        let both = ["both".to_string(), "right_only".to_string()];
+        // Postgres reads x in the subquery as c's: every row passes. It was
+        // b.x, which no row of b has as 'c_only', and so no row passed.
+        let sql = "SELECT x FROM a RIGHT JOIN b USING (x) \
+                   WHERE EXISTS (SELECT 1 FROM c WHERE x = 'c_only') ORDER BY 1";
+        assert_eq!(xs(sql).await.as_deref(), Ok(&both[..]));
+
+        // One that means the merged column fails, rather than answer with
+        // one side's.
+        let sql = "SELECT x FROM a RIGHT JOIN b USING (x) \
+                   WHERE EXISTS (SELECT 1 FROM d WHERE d.y = x) ORDER BY 1";
+        let why = xs(sql).await.unwrap_err();
+        assert!(why.starts_with(&with_sqlstate(UNSUPPORTED, "")), "{why}");
+
+        // A subquery without the name runs as before.
+        let sql = "SELECT x FROM a RIGHT JOIN b USING (x) WHERE x IN (SELECT y FROM d ) ORDER BY 1";
+        assert_eq!(xs(sql).await, Ok(vec!["right_only".into()]));
+        let sql = "SELECT x FROM a RIGHT JOIN b USING (x) \
+                   WHERE (SELECT max(y) FROM d ) = 'right_only' ORDER BY 1";
+        assert_eq!(xs(sql).await.as_deref(), Ok(&both[..]));
     }
 
     /// A function that takes a while, and keeps the names of the threads
