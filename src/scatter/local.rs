@@ -1036,7 +1036,36 @@ impl Remote {
             Expr::Like(like) => !like.case_insensitive && like.escape_char.is_none(),
             _ => false,
         };
-        if filter.exists(|part| Ok(!same(part))).ok()? {
+        // DataFusion drops a client's cast of a uuid column to text, which a
+        // shard needs to compare it as text: without it, a shard reads text
+        // compared with the column as a uuid, and fails on one that isn't.
+        // Only text a shard reads as the same uuid is asked of it, and
+        // DataFusion compares the rest.
+        let is_uuid = |part: &Expr| match part {
+            Expr::Column(column) => columns
+                .field_with_unqualified_name(&column.name)
+                .is_ok_and(|field| field.metadata().contains_key(UUID)),
+            _ => false,
+        };
+        let as_uuid = |value: &Expr| match value {
+            Expr::Literal(ScalarValue::Utf8(Some(text)), _) => {
+                pg_uuid(text).is_some_and(|uuid| uuid == *text)
+            }
+            value => is_uuid(value),
+        };
+        let with_uuids = |part: &Expr| match part {
+            Expr::BinaryExpr(binary) => {
+                (!is_uuid(&binary.left) || as_uuid(&binary.right))
+                    && (!is_uuid(&binary.right) || as_uuid(&binary.left))
+            }
+            Expr::InList(in_list) => !is_uuid(&in_list.expr) || in_list.list.iter().all(as_uuid),
+            Expr::Like(like) => !is_uuid(&like.expr) && !is_uuid(&like.pattern),
+            _ => true,
+        };
+        if filter
+            .exists(|part| Ok(!same(part) || !with_uuids(part)))
+            .ok()?
+        {
             return None;
         }
         let sql = Unparser::new(&PostgreSqlDialect {}).expr_to_sql(&filter);
@@ -3549,10 +3578,8 @@ mod tests {
             local.ask().await;
             reply(&mut local, [columns(&table)]).unwrap();
             for (shard, read) in local.ask().await {
-                // A shard is asked for the uuid as it writes them. One
-                // compared as text may let more rows pass, which DataFusion
-                // filters again.
-                assert!(sql.contains("::text") || !read.contains("A0EE"), "{read}");
+                // A shard is asked for the uuid as it writes them.
+                assert!(!read.contains("A0EE"), "{read}");
                 let rows = match shard {
                     0 => vec![row("1|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")],
                     _ => vec![row(&format!(
@@ -3632,6 +3659,44 @@ mod tests {
         }
         let sql = format!("SELECT id FROM t WHERE lower(u::text) = '{uuid}'");
         assert_eq!(ids(&sql, &[]).await, Ok(vec!["1".into()]));
+
+        // DataFusion drops the cast to text, and a shard would read text
+        // compared with the bare column as a uuid: it's asked for no
+        // comparison of the column with text that isn't a uuid as it
+        // writes them, and none with LIKE.
+        async fn reads(sql: &str) -> Vec<String> {
+            let table = [("id", INT8_OID, -1), ("u", UUID_OID, -1)];
+            let mut local = described(local(sql, MEMORY), &[("id", INT8_OID, -1)]);
+            local.ask().await;
+            reply(&mut local, [columns(&table)]).unwrap();
+            local
+                .ask()
+                .await
+                .into_iter()
+                .map(|(_, read)| read)
+                .collect()
+        }
+        for sql in [
+            "SELECT id FROM t WHERE u::text = 'zzz'".to_string(),
+            "SELECT id FROM t WHERE u::text IN ('zzz')".to_string(),
+            "SELECT id FROM t WHERE u::text <> 'zzz'".to_string(),
+            "SELECT id FROM t WHERE u::text LIKE 'a0ee%'".to_string(),
+            format!("SELECT id FROM t WHERE u::text = '{upper}'"),
+            format!("SELECT id FROM t WHERE u::text IN ('{uuid}', 'zzz')"),
+        ] {
+            let reads = reads(&sql).await;
+            assert!(!reads.is_empty(), "{sql}");
+            for read in reads {
+                assert!(!read.contains("WHERE"), "{sql}: {read}");
+            }
+        }
+        let sql = format!("SELECT id FROM t WHERE u::text = '{uuid}'");
+        for read in reads(&sql).await {
+            assert!(
+                read.contains(&format!("WHERE ((\"u\" = '{uuid}'))")),
+                "{read}"
+            );
+        }
 
         // An expression that keeps the uuid type, compared with a uuid not
         // written as a shard writes it, is refused.
