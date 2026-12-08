@@ -23,8 +23,10 @@ A module is not trusted:
 - A call has `fuel` (about one unit per instruction) and `memory_bytes`. One that runs out of
   either, or crashes, fails its own call and nothing else.
 
-`fuel` is the only limit on how long a call takes: `plugin_hook_timeout` doesn't stop one that is
-running. Each call running at once can use `memory_bytes`, so size both for your traffic.
+`[plugins.wasm]` hooks run off the async worker threads and obey the pool's `plugin_hook_timeout`:
+a call that exceeds it is interrupted and fails its statement with `PH001`. `sharding_function.wasm`
+is bounded by `fuel` and `memory_bytes`. Each call running at once can use `memory_bytes`, so size
+both for your traffic.
 
 ## Statement hooks
 
@@ -44,6 +46,7 @@ The section turns the module on: there is no `enabled`. A pool has one module, a
 | allows | the statement's result |
 | rewrites | the result of the SQL it returned |
 | denies, or a later hook returns an error | an error with the module's message, SQLSTATE `42501` |
+| times out (`plugin_hook_timeout`) | an error with SQLSTATE `PH001`, and the running call is interrupted |
 | fails: out of fuel or memory, a crash, a rewrite that isn't SQL | an error such as `plugin error: the wasm module ran out of fuel`: SQLSTATE `42501` from `on-query` and `on-parse`, as for every plugin, and `XX000` from the later hooks. The details are in pgcat's log. |
 
 Either way the session goes on.

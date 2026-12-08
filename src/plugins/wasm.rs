@@ -74,7 +74,7 @@ fn build_plan(
     Ok(planned)
 }
 
-fn decide(
+async fn decide(
     module: &Plugin,
     context: &PluginContext<'_>,
     statements: &[Statement],
@@ -95,13 +95,14 @@ fn decide(
     let session = session(context.pool_settings(), identity);
 
     let verdict = module
-        .call(|plugin, store| {
+        .call_async(move |plugin, store| {
             let plugin = plugin.instantiate(&mut *store)?;
             match parse {
                 true => plugin.call_on_parse(store, &session, &statement),
                 false => plugin.call_on_query(store, &session, &statement),
             }
         })
+        .await
         .map_err(failed)?;
 
     let output = match verdict.decision {
@@ -132,7 +133,7 @@ impl ConfiguredPlugin for Wasm {
         context: &PluginContext<'_>,
         statements: &[Statement],
     ) -> Result<PluginResult, Error> {
-        decide(module, context, statements, false)
+        decide(module, context, statements, false).await
     }
 
     async fn on_parse(
@@ -141,7 +142,7 @@ impl ConfiguredPlugin for Wasm {
         context: &PluginContext<'_>,
         statements: &[Statement],
     ) -> Result<PluginResult, Error> {
-        decide(module, context, statements, true)
+        decide(module, context, statements, true).await
     }
 }
 
@@ -178,12 +179,16 @@ impl StatementHooks for Hooks {
             return Ok(());
         }
         let session = session(ctx.pool_settings, ctx.identity());
+        let state = Self::state(plan).to_vec();
         let params = Self::params(params);
-        let call = |plugin: &crate::wasm::plugin::PluginPre<_>, store: &mut _| {
-            let plugin = plugin.instantiate(&mut *store)?;
-            plugin.call_before_checkout(store, &session, Self::state(plan), &params)
-        };
-        self.module.call(call).map_err(failed)?.map_err(refused)
+        self.module
+            .call_async(move |plugin, store| {
+                let plugin = plugin.instantiate(&mut *store)?;
+                plugin.call_before_checkout(store, &session, &state, &params)
+            })
+            .await
+            .map_err(failed)?
+            .map_err(refused)
     }
 
     async fn on_bind(
@@ -196,20 +201,27 @@ impl StatementHooks for Hooks {
             return Ok(());
         }
         let session = session(ctx.pool_settings, ctx.identity());
+        let state = Self::state(plan).to_vec();
         let sent = Self::params(params);
-        let call = |plugin: &crate::wasm::plugin::PluginPre<_>, store: &mut _| {
-            let plugin = plugin.instantiate(&mut *store)?;
-            plugin.call_on_bind(store, &session, Self::state(plan), &sent)
-        };
-        let Some(returned) = self.module.call(call).map_err(failed)?.map_err(refused)? else {
+        let sent_len = sent.len();
+        let Some(returned) = self
+            .module
+            .call_async(move |plugin, store| {
+                let plugin = plugin.instantiate(&mut *store)?;
+                plugin.call_on_bind(store, &session, &state, &sent)
+            })
+            .await
+            .map_err(failed)?
+            .map_err(refused)?
+        else {
             return Ok(());
         };
 
-        if returned.len() < sent.len() {
+        if returned.len() < sent_len {
             return Err(failed("the wasm module dropped parameters"));
         }
         for (index, param) in returned.into_iter().enumerate() {
-            match index < sent.len() {
+            match index < sent_len {
                 true => params.set(index, param.format, param.value),
                 false => params.push(param.format, param.value),
             }
@@ -228,6 +240,7 @@ impl StatementHooks for Hooks {
             return Ok(rows);
         }
         let session = session(ctx.pool_settings, ctx.identity());
+        let state = Self::state(plan).to_vec();
         let column = |field: &crate::messages::FieldDescription| wit::Column {
             name: field.name.clone(),
             type_oid: field.type_oid as u32,
@@ -240,14 +253,19 @@ impl StatementHooks for Hooks {
                 .map(|description| description.fields.iter().map(column).collect()),
             rows: rows.into_iter().map(|row| values(row).collect()).collect(),
         };
-        let call = |plugin: &crate::wasm::plugin::PluginPre<_>, store: &mut _| {
-            let plugin = plugin.instantiate(&mut *store)?;
-            plugin.call_on_rows(store, &session, Self::state(plan), &batch)
-        };
-        let returned = self.module.call(call).map_err(failed)?.map_err(refused)?;
+        let expected_columns = batch.formats.len();
+        let returned = self
+            .module
+            .call_async(move |plugin, store| {
+                let plugin = plugin.instantiate(&mut *store)?;
+                plugin.call_on_rows(store, &session, &state, &batch)
+            })
+            .await
+            .map_err(failed)?
+            .map_err(refused)?;
 
         // The client was told the columns: a row can't have others.
-        if returned.iter().any(|row| row.len() != batch.formats.len()) {
+        if returned.iter().any(|row| row.len() != expected_columns) {
             return Err(failed("the wasm module changed a row's columns"));
         }
         let row = |row: wit::Row| DataRow {
@@ -535,11 +553,78 @@ mod tests {
         assert_eq!(Hooks::state(&at_limit).len(), MAX_PLAN_STATE_BYTES);
 
         let err = build_plan(&module, make_plan(MAX_PLAN_STATE_BYTES + 1), 0)
-            .err()
-            .expect("oversized plan state must fail");
+            .expect_err("oversized plan state must fail");
         assert_eq!(
             err.to_string(),
             format!("the wasm module's plan state exceeds {MAX_PLAN_STATE_BYTES} bytes")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_module_is_stopped_by_plugin_hook_timeout() {
+        use crate::plugins::{run_hook, HOOK_TIMED_OUT};
+        use std::time::{Duration, Instant};
+
+        // Give the module enough fuel that an infinite loop would not finish
+        // before the hook timeout fires.
+        let router = pool(&settings("plugin", "fuel = 1000000000000"));
+        let timeout = Duration::from_millis(50);
+        let started = Instant::now();
+        let before = count_of("wasm", Hook::Query, HOOK_TIMED_OUT);
+
+        let err = run_hook(
+            timeout,
+            router.execute_query_plugins(&parse("SELECT 9003"), None),
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            err,
+            Error::PluginError(with_sqlstate(HOOK_TIMED_OUT, "a plugin hook took too long"))
+        );
+        assert_eq!(
+            sqlstate_of(&router.chain_failed(Hook::Query, &err)).0,
+            Some(HOOK_TIMED_OUT)
+        );
+        assert!(count_of("wasm", Hook::Query, HOOK_TIMED_OUT) > before);
+        assert_eq!(query(&router, "SELECT 1").await, PluginOutput::Allow);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_wasm_hook_does_not_block_a_current_thread_runtime() {
+        use crate::plugins::{run_hook, HOOK_TIMED_OUT};
+        use std::time::{Duration, Instant};
+
+        let router = pool(&settings("plugin", "fuel = 1000000000000"));
+        let started = Instant::now();
+
+        let ((hook_result, hook_done), sibling_done) = tokio::join!(
+            async {
+                let result = run_hook(
+                    Duration::from_millis(150),
+                    router.execute_query_plugins(&parse("SELECT 9003"), None),
+                )
+                .await;
+                (result, Instant::now())
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Instant::now()
+            }
+        );
+
+        assert_eq!(
+            hook_result.unwrap_err(),
+            Error::PluginError(with_sqlstate(HOOK_TIMED_OUT, "a plugin hook took too long"))
+        );
+        // The sibling task on the single-threaded runtime must complete while
+        // the wasm call is still running on the blocking pool.
+        assert!(
+            sibling_done < hook_done,
+            "sibling task finished at {:?}, after hook at {:?}",
+            sibling_done.duration_since(started),
+            hook_done.duration_since(started),
         );
     }
 }

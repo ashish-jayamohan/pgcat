@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use log::warn;
@@ -16,7 +17,7 @@ use parking_lot::Mutex;
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use wasmtime::component::{Component, InstancePre, Linker};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
+use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
 
 use crate::sharding::Key;
 
@@ -43,6 +44,9 @@ static ENGINE: Lazy<Engine> = Lazy::new(|| {
     let mut config = Config::new();
     // Nothing else stops a module that loops.
     config.consume_fuel(true);
+    // Epoch interruption lets timed-out or cancelled async hook calls stop
+    // promptly on their blocking thread instead of running until fuel runs out.
+    config.epoch_interruption(true);
     config.max_wasm_stack(STACK);
     // Off, like everything a module doesn't need: less engine to trust.
     config.wasm_gc(false);
@@ -154,11 +158,62 @@ struct Loaded<W> {
     _compiled: Arc<Component>,
 }
 
+/// Marks an async wasm call as cancelled and advances the engine epoch when
+/// dropped unless disarmed, so a timed-out or cancelled future stops the
+/// blocking thread promptly.
+struct CancelGuard(Option<Arc<AtomicBool>>);
+
+impl CancelGuard {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if let Some(cancelled) = self.0.take() {
+            cancelled.store(true, Ordering::SeqCst);
+            ENGINE.increment_epoch();
+        }
+    }
+}
+
 impl<W> Module<W> {
     /// Calls the module, in a new instance, within its fuel and memory.
     /// `Err` is why the call failed, in words a client may read.
     pub fn call<T>(
         &self,
+        call: impl FnOnce(&W, &mut Store<StoreLimits>) -> wasmtime::Result<T>,
+    ) -> Result<T, String> {
+        self.call_with_cancel(None, call)
+    }
+
+    /// Calls the module on tokio's blocking thread pool so it does not stall
+    /// async workers. Dropping the returned future interrupts the running call
+    /// via wasmtime's epoch mechanism instead of letting it run in the
+    /// background.
+    pub async fn call_async<T, F>(&self, call: F) -> Result<T, String>
+    where
+        W: Send + Sync + 'static,
+        T: Send + 'static,
+        F: FnOnce(&W, &mut Store<StoreLimits>) -> wasmtime::Result<T> + Send + 'static,
+    {
+        let module = self.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = CancelGuard(Some(cancelled.clone()));
+        let result =
+            tokio::task::spawn_blocking(move || module.call_with_cancel(Some(cancelled), call))
+                .await;
+        guard.disarm();
+        match result {
+            Ok(result) => result,
+            Err(err) => Err(format!("the wasm task failed: {err}")),
+        }
+    }
+
+    fn call_with_cancel<T>(
+        &self,
+        cancelled: Option<Arc<AtomicBool>>,
         call: impl FnOnce(&W, &mut Store<StoreLimits>) -> wasmtime::Result<T>,
     ) -> Result<T, String> {
         let Loaded { source, world, .. } = &*self.0;
@@ -175,12 +230,42 @@ impl<W> Module<W> {
         // however often it returns the same bytes.
         store.set_hostcall_fuel(source.memory_bytes);
 
+        // Arm the epoch deadline before checking the cancellation flag so an
+        // epoch bump from a concurrent cancellation cannot be missed.
+        store.set_epoch_deadline(1);
+        match cancelled {
+            Some(ref flag) => {
+                let cb_flag = flag.clone();
+                store.epoch_deadline_callback(move |_| {
+                    if cb_flag.load(Ordering::Acquire) {
+                        Ok(UpdateDeadline::Interrupt)
+                    } else {
+                        Ok(UpdateDeadline::Continue(1))
+                    }
+                });
+                if flag.load(Ordering::SeqCst) {
+                    return Err("the wasm module was interrupted".into());
+                }
+            }
+            None => {
+                store.epoch_deadline_callback(|_| Ok(UpdateDeadline::Continue(1)));
+            }
+        }
+
         let called = store.set_fuel(source.fuel).and_then(|()| {
             // The engine counts the module's stack, not what's left of the
             // thread's: make sure of it.
             stacker::maybe_grow(2 * STACK, 4 * STACK, || call(world, &mut store))
         });
         called.map_err(|err| {
+            if cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                && matches!(err.downcast_ref(), Some(Trap::Interrupt))
+            {
+                warn!("wasm module {}: interrupted", source.path.display());
+                return "the wasm module was interrupted".into();
+            }
             warn!(
                 "wasm module {}: {}",
                 source.path.display(),
@@ -388,5 +473,47 @@ mod tests {
             (a.join().unwrap(), b.join().unwrap())
         });
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_async_call_stops_its_blocking_task_promptly() {
+        let module: Plugin =
+            load(&format!("{}fuel = 1000000000000", test_source("plugin"))).unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let probe = NotifyOnDrop(Some(done_tx));
+        let session = plugin::pgcat::plugin::types::Session {
+            database: "db".into(),
+            user: "user".into(),
+            tenant: None,
+        };
+        let statement = plugin::pgcat::plugin::types::Statement {
+            sql: "SELECT 9003".into(),
+            param_types: Vec::new(),
+            client_params: 0,
+        };
+
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            module.call_async(move |plugin, store| {
+                let _probe = probe;
+                let plugin = plugin.instantiate(&mut *store)?;
+                plugin.call_on_query(store, &session, &statement)
+            }),
+        )
+        .await;
+        assert!(timed.is_err(), "infinite loop must time out");
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), done_rx)
+            .await
+            .expect("cancelled wasm call must stop promptly on its blocking thread")
+            .unwrap();
     }
 }

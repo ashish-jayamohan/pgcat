@@ -1926,8 +1926,9 @@ default: <UNSET>
 ```
 
 Runs a `.wasm` module on the pool's statements: it allows, refuses or rewrites each. The module
-can't reach anything outside itself, and a call that runs out of `fuel` or `memory_bytes`, or
-crashes, fails its statement only. The section turns it on: it has no `enabled`.
+can't reach anything outside itself, runs off the async worker threads under the pool's
+`plugin_hook_timeout`, and a call that times out, runs out of `fuel` or `memory_bytes`, or crashes
+fails its statement only. The section turns it on: it has no `enabled`.
 
 ```toml
 [plugins.wasm]
