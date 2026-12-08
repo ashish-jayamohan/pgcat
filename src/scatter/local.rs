@@ -1427,6 +1427,22 @@ fn rewrite_select_outer_using(
         }
     }
 
+    // DataFusion's NATURAL join has the left side's columns, which a RIGHT
+    // or FULL one has as NULL where only the right side has the row.
+    let natural_outer = select.from.iter().flat_map(|twj| &twj.joins).any(|join| {
+        matches!(
+            &join.join_operator,
+            sqla::JoinOperator::RightOuter(sqla::JoinConstraint::Natural)
+                | sqla::JoinOperator::Right(sqla::JoinConstraint::Natural)
+                | sqla::JoinOperator::FullOuter(sqla::JoinConstraint::Natural)
+        )
+    });
+    if natural_outer {
+        return plan_err!(
+            "a NATURAL RIGHT or FULL JOIN is not supported across shards: join with USING"
+        );
+    }
+
     if select
         .projection
         .iter()
@@ -3388,6 +3404,26 @@ mod tests {
         assert!(local.ask().await.is_empty());
         let (_, rows) = answer(&mut local).await.unwrap();
         assert_eq!(rows, vec!["both", "right_only"]);
+    }
+
+    #[tokio::test]
+    async fn a_natural_right_or_full_join_is_refused() {
+        // DataFusion takes the left side's column of a NATURAL join, which
+        // a RIGHT or FULL one has as NULL for the right side's other rows.
+        let cols = [("tag", TEXT_OID, -1)];
+        for join in ["RIGHT", "FULL"] {
+            for columns_of in ["*", "tag"] {
+                let sql = format!("SELECT {columns_of} FROM a NATURAL {join} JOIN b ORDER BY 1");
+                let said = [("tag", TEXT_OID, -1)];
+                let mut local = described(local(&sql, MEMORY), &said);
+                local.ask().await;
+                reply(&mut local, [columns(&cols), columns(&cols)]).unwrap();
+                assert_eq!(local.ask().await, [], "{sql}");
+                let why = answer(&mut local).await.unwrap_err();
+                assert!(why.starts_with(&with_sqlstate(UNSUPPORTED, "")), "{why}");
+                assert!(why.contains("NATURAL"), "{why}");
+            }
+        }
     }
 
     /// A function that takes a while, and keeps the names of the threads

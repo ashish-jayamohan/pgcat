@@ -1261,6 +1261,14 @@ key still goes to that key's shard, and so does every statement of a client that
   shards for the rows the statement reads, and runs it on them itself, in up to
   `scatter_memory_limit` of memory. The client's encoding has to be UTF8. Without the feature,
   the statement is refused.
+  With it, these are refused with error `0A000`, as pgcat can't answer them as Postgres would: a
+  table whose name is sharded in one schema and not in another, unless the statement names its
+  schema; a `SELECT *` over a `RIGHT` or `FULL JOIN ... USING` (list the columns instead); a
+  `NATURAL RIGHT JOIN` or `NATURAL FULL JOIN` (join with `USING` instead); and a uuid not written
+  in lower case with hyphens compared with an expression of a uuid column other than the column
+  itself or the column cast to text, such as `COALESCE(u, v)`. A text literal compared with a uuid
+  column that isn't a uuid fails with error `22P02`, as in Postgres. With more statements running
+  than [`scatter_query_concurrency`](#scatter_query_concurrency) allows, one fails with `53000`.
 - An `INSERT ... VALUES` with a column list and a sharding key in every row is split: each shard
   inserts its rows.
 - A `COPY ... FROM STDIN` in the text or the CSV format, with a column list that has the sharding
