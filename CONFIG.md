@@ -1269,9 +1269,10 @@ key still goes to that key's shard, and so does every statement of a client that
   operation of more than two queries or in a subquery of an expression (join with `ON` instead);
   an inner or `LEFT JOIN` after a `RIGHT` or `FULL JOIN ... USING` in the same `FROM` item that
   is `NATURAL` or joins `USING` a column the earlier join merged (join with `ON` instead); and a
-  uuid not written in lower case with hyphens compared with an expression of a uuid column other than the column
-  itself or the column cast to text, such as `COALESCE(u, v)`. A text literal compared with a uuid
-  column that isn't a uuid fails with error `22P02`, as in Postgres. Inside a subquery, a
+  uuid not written in lower case with hyphens compared with an expression of a uuid column other
+  than the column itself or the column cast to text, such as `COALESCE(u, v)`. A text literal
+  compared with a uuid column that isn't a uuid fails with error `22P02`, as in Postgres. Inside
+  a subquery, a
   reference to the merged column of a `RIGHT` or `FULL JOIN ... USING` has to be qualified with a
   table name (for a `FULL JOIN`, write `COALESCE(a.x, b.x)`): an unqualified one (that isn't a
   column of the subquery's own tables) is an error.
