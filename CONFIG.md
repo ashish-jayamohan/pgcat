@@ -687,6 +687,16 @@ transaction that a pgcat left, having stopped or lost a server, is ended by any 
 pool, and never as its decision wasn't. Unlike a transaction id, which a shard gives again when it
 crashes before the transaction commits, a decision's id is never given twice.
 
+A prepared transaction that recovery leaves as it is for two passes in a row (about 20 seconds)
+is logged once at warn level, with the pool, user, shard, name and reason: its name doesn't say
+where it was decided, the database its decision was made in is not a shard of the pool, a shard
+that may hold its decision is unreachable, or asking a shard for its decision failed. The warning
+is repeated only when the reason changes, and an info line says when the transaction is gone. The
+Prometheus gauge `pgcat_two_phase_unresolved_prepared_transactions`, with the labels `pool`, `user`
+and `shard`, counts such transactions on each primary of the pools with `two_phase_commit`, as of
+recovery's last pass over that shard. A shard whose primary recovery can't list keeps its last
+count, and the warning `prepared transactions not ended` is logged instead.
+
 Once every other shard has committed, pgcat deletes the decision. A decision whose transactions
 recovery ended stays: recovery can't tell that every shard that took part is among the pool's now.
 Rows left in `public.pgcat_decisions` can be deleted by hand once no shard has a prepared

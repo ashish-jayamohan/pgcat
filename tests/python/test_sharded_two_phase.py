@@ -600,3 +600,52 @@ def test_the_schema_is_read_without_the_client_encoding_of_the_last_client(clust
         for shard in range(SHARDS):
             with cluster.shard(shard) as conn:
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+PORT_UNRESOLVED = 6698
+PROMETHEUS_UNRESOLVED = 9938
+
+
+def test_a_transaction_recovery_cannot_end_is_warned_about_once_and_counted(cluster):
+    """A prepared transaction whose decision was made in a database that is no
+    shard of the pool stays prepared, holding its locks: recovery says so once,
+    not every pass, and counts it for Prometheus."""
+    cluster.stop()
+    one = Sharded(NAME, port=PORT_UNRESOLVED)
+    one.pgcat.write_config(
+        one.config.replace(
+            'admin_password = "admin_pass"',
+            f'admin_password = "admin_pass"\nenable_prometheus_exporter = true\n'
+            f"prometheus_exporter_port = {PROMETHEUS_UNRESOLVED}",
+        )
+    )
+    id = "00000000-0000-0000-0000-00000000c2c2"
+    name = None
+
+    def gauge():
+        import urllib.request
+
+        body = urllib.request.urlopen(f"http://127.0.0.1:{PROMETHEUS_UNRESOLVED}/metrics").read().decode()
+        return [line for line in body.splitlines() if line.startswith("pgcat_two_phase_unresolved_prepared_transactions{")]
+
+    try:
+        with cluster.shard(0, autocommit=True) as conn:
+            system = conn.execute("SELECT system_identifier FROM pg_control_system()").fetchone()[0]
+            # No database has the oid 1 but template1, which is no shard.
+            name = f"pgcat_0_{system}_1_{id}_1"
+            conn.execute("BEGIN")
+            conn.execute(f"PREPARE TRANSACTION '{name}'")
+        with running(one):
+            expected = f'pgcat_two_phase_unresolved_prepared_transactions{{pool="{NAME}",shard="0",user="sharding_user"}} 1'
+            wait_for(lambda: expected in gauge(), seconds=40)
+            # Two more passes leave it as it is without another warning.
+            time.sleep(21)
+            warned = [line for line in one.pgcat.logs().splitlines() if name in line and "left unresolved" in line]
+            assert len(warned) == 1, warned
+            assert "is not a shard of this pool" in warned[0]
+            assert (0, name) in cluster.prepared_transactions()
+    finally:
+        with cluster.shard(0, autocommit=True) as conn:
+            if name and conn.execute("SELECT 1 FROM pg_prepared_xacts WHERE gid = %s", (name,)).fetchone():
+                conn.execute(f"ROLLBACK PREPARED '{name}'")
+        cluster.start()

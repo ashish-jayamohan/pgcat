@@ -212,6 +212,10 @@ static METRIC_HELP_AND_TYPES_LOOKUP: phf::Map<&'static str, MetricHelpType> = ph
         help: "Bytes of WAL the source shard keeps for the resharding",
         ty: "gauge",
     },
+    "two_phase_unresolved_prepared_transactions" => MetricHelpType {
+        help: "Prepared transactions on the shard that two-phase commit recovery left unresolved for at least two passes in a row",
+        ty: "gauge",
+    },
 };
 
 struct PrometheusMetric<Value: fmt::Display> {
@@ -351,6 +355,7 @@ async fn prometheus_stats(
             push_server_stats(&mut lines);
             push_database_stats(&mut lines);
             push_reshard_stats(&mut lines).await;
+            push_two_phase_stats(&mut lines);
             lines.extend(crate::sql_observer::prometheus_lines());
             lines.extend(crate::plugins::hook_errors::prometheus_lines());
             lines.extend(crate::mirrors::prometheus_lines());
@@ -641,4 +646,23 @@ async fn push_reshard_stats(lines: &mut Vec<String>) {
     };
     push("reshard_lag_bytes", |shard| shard.lag);
     push("reshard_retained_wal_bytes", |shard| shard.retained);
+}
+
+// Adds the prepared transactions that two-phase commit recovery could not
+// end, for every shard of the pools with `two_phase_commit`, zero included.
+fn push_two_phase_stats(lines: &mut Vec<String>) {
+    let name = "two_phase_unresolved_prepared_transactions";
+    let metrics = crate::two_phase::unresolved_counts()
+        .into_iter()
+        .filter_map(|((pool, user, shard), count)| {
+            let labels =
+                HashMap::from([("pool", pool), ("user", user), ("shard", shard.to_string())]);
+            PrometheusMetric::<u64>::from_name(name, count, labels)
+        });
+    for (seen, metric) in metrics.enumerate() {
+        if seen == 0 {
+            lines.push(metric.get_header());
+        }
+        lines.push(metric.to_string());
+    }
 }
