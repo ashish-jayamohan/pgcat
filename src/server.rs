@@ -146,6 +146,14 @@ struct CleanupState {
 
     /// If server connection requires DEALLOCATE ALL before checkin because of prepare statement
     needs_cleanup_prepare: bool,
+
+    /// The client's session is over: DISCARD ALL drops everything it may
+    /// have left, temp tables, advisory locks and held cursors included.
+    needs_discard_all: bool,
+
+    /// A session pool's client has the server: until its cleanup runs, the
+    /// pool can't give it to another.
+    in_session: bool,
 }
 
 impl CleanupState {
@@ -153,11 +161,33 @@ impl CleanupState {
         CleanupState {
             needs_cleanup_set: false,
             needs_cleanup_prepare: false,
+            needs_discard_all: false,
+            in_session: false,
         }
     }
 
     fn needs_cleanup(&self) -> bool {
-        self.needs_cleanup_set || self.needs_cleanup_prepare
+        self.needs_cleanup_set || self.needs_cleanup_prepare || self.needs_discard_all
+    }
+
+    /// What resets the session at checkin. RESET ALL leaves the session
+    /// authorization and the role alone, so they're reset by name.
+    fn reset_query(&self) -> String {
+        if self.needs_discard_all {
+            return String::from("DISCARD ALL;");
+        }
+
+        let mut reset_string = String::from("RESET SESSION AUTHORIZATION;RESET ROLE;");
+
+        if self.needs_cleanup_set {
+            reset_string.push_str("RESET ALL;UNLISTEN *;");
+        };
+
+        if self.needs_cleanup_prepare {
+            reset_string.push_str("DEALLOCATE ALL;");
+        };
+
+        reset_string
     }
 
     fn set_true(&mut self) {
@@ -168,6 +198,8 @@ impl CleanupState {
     fn reset(&mut self) {
         self.needs_cleanup_set = false;
         self.needs_cleanup_prepare = false;
+        self.needs_discard_all = false;
+        self.in_session = false;
     }
 }
 
@@ -1210,6 +1242,13 @@ impl Server {
                                     self.cleanup_state.needs_cleanup_prepare = true;
                                 }
 
+                                // A notification for the channel would reach the
+                                // next client, in a transaction too.
+                                "LISTEN" => {
+                                    debug!("Server connection marked for clean up");
+                                    self.cleanup_state.needs_cleanup_set = true;
+                                }
+
                                 // ROLLBACK TO SAVEPOINT undoes a SET made after the
                                 // savepoint, the tenant parameter's included.
                                 "ROLLBACK" if self.tenant_set_in_transaction => {
@@ -1254,6 +1293,16 @@ impl Server {
                         if self.log_client_parameter_status_changes {
                             info!("Client parameter status change: {} = {}", key, value)
                         }
+                    }
+
+                    // Who the session runs as changed, however it was set: in
+                    // a transaction, by set_config() or in a function.
+                    // Not when it's reported again as it was at startup.
+                    if (key == "session_authorization" || key == "is_superuser")
+                        && self.server_parameters.get(&key) != Some(value.as_str())
+                    {
+                        debug!("Server connection marked for clean up");
+                        self.cleanup_state.needs_cleanup_set = true;
                     }
 
                     self.server_parameters.set_param(key, value, false);
@@ -1549,9 +1598,11 @@ impl Server {
             query.push_str(&format!("SET {} TO '{}';", key, escaped));
         }
 
+        // The SETs are pgcat's, not the client's: what was pending before
+        // them still is.
+        let pending = self.cleanup_state;
         let res = self.query(&query).await;
-
-        self.cleanup_state.reset();
+        self.cleanup_state = pending;
 
         res
     }
@@ -1727,7 +1778,11 @@ impl Server {
         // Instead, we ROLLBACK that transaction before putting the connection back in the pool
         if self.in_transaction() {
             warn!(target: "pgcat::server::cleanup", "Server returned while still in transaction, rolling back transaction");
-            self.query("ROLLBACK").await?;
+            // A ROLLBACK that failed, canceled say, left the transaction open.
+            if self.run_statement("ROLLBACK").await?.is_some() || self.in_transaction() {
+                self.mark_bad("the transaction it was returned in wasn't rolled back");
+                return Ok(());
+            }
         }
 
         // Client disconnected but it performed session-altering operations such as
@@ -1737,20 +1792,17 @@ impl Server {
         // it before each checkin.
         if self.cleanup_state.needs_cleanup() && self.cleanup_connections {
             info!(target: "pgcat::server::cleanup", "Server returned with session state altered, discarding state ({}) for application {}", self.cleanup_state, self.application_name);
-            let mut reset_string = String::from("RESET ROLE;");
-
-            if self.cleanup_state.needs_cleanup_set {
-                reset_string.push_str("RESET ALL;");
-            };
-
-            if self.cleanup_state.needs_cleanup_prepare {
-                reset_string.push_str("DEALLOCATE ALL;");
-            };
-
-            self.query(&reset_string).await?;
+            let reset_string = self.cleanup_state.reset_query();
+            // A reset that failed (a statement_timeout the client set, a
+            // cancel) is rolled back: what it had to reset is still there.
+            if self.run_statement(&reset_string).await?.is_some() || self.in_transaction() {
+                self.mark_bad("its session state couldn't be reset");
+                return Ok(());
+            }
             self.cleanup_state.reset();
             self.tenant = TenantParameter::Unknown;
         }
+        self.cleanup_state.in_session = false;
 
         Ok(())
     }
@@ -1779,6 +1831,25 @@ impl Server {
     // Marks a connection as needing cleanup at checkin
     pub fn mark_dirty(&mut self) {
         self.cleanup_state.set_true();
+    }
+
+    /// The client's session is over (session mode): the next client gets a
+    /// fresh session.
+    pub fn mark_session_over(&mut self) {
+        self.cleanup_state.needs_discard_all = true;
+    }
+
+    /// A session pool's client checked the server out: if an error takes it
+    /// back to the pool before its cleanup, the pool closes it.
+    pub fn hold_for_session(&mut self) {
+        self.cleanup_state.in_session = true;
+    }
+
+    /// What a client left on the server wasn't cleaned up, by an error on
+    /// the way back to the pool: the next client would have it.
+    pub fn left_unclean(&self) -> bool {
+        self.cleanup_connections
+            && (self.cleanup_state.needs_cleanup() || self.cleanup_state.in_session)
     }
 
     /// The session was set up in a transaction, where a SET isn't seen:
@@ -1998,6 +2069,33 @@ mod tests {
         state.set_true();
         let display = format!("{}", state);
         assert_eq!(display, "SET: true, PREPARE: true");
+    }
+
+    #[test]
+    fn the_cleanup_always_resets_who_the_session_runs_as() {
+        let mut state = CleanupState::new();
+        state.needs_cleanup_prepare = true;
+        assert_eq!(
+            state.reset_query(),
+            "RESET SESSION AUTHORIZATION;RESET ROLE;DEALLOCATE ALL;"
+        );
+
+        state.needs_cleanup_set = true;
+        assert_eq!(
+            state.reset_query(),
+            "RESET SESSION AUTHORIZATION;RESET ROLE;RESET ALL;UNLISTEN *;DEALLOCATE ALL;"
+        );
+    }
+
+    #[test]
+    fn a_session_that_is_over_is_discarded() {
+        let mut state = CleanupState::new();
+        state.needs_discard_all = true;
+        assert!(state.needs_cleanup());
+        assert_eq!(state.reset_query(), "DISCARD ALL;");
+
+        state.reset();
+        assert!(!state.needs_cleanup());
     }
 
     #[test]

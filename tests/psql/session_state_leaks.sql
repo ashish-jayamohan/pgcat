@@ -1,8 +1,7 @@
 -- pool: psql_session
--- xfail: session pools clean a returned server connection with RESET ALL / DEALLOCATE ALL only when they saw SET or PREPARE, never DISCARD ALL, so temp tables, advisory locks, WITH HOLD cursors and LISTEN reach the next client
--- xfail-shows: ^ (temp_tables|advisory_locks|held_cursors|listening) +\| +[1-9]
 -- Session-level state other than settings and prepared statements.
--- PgBouncer runs server_reset_query (DISCARD ALL by default) for this.
+-- A session pool resets the server connection with DISCARD ALL, as
+-- PgBouncer's server_reset_query does by default.
 CREATE TEMP TABLE psql_leaked_temp (x int);
 SELECT pg_advisory_lock(777) AS took_lock;
 DECLARE psql_held CURSOR WITH HOLD FOR SELECT 1;

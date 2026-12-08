@@ -491,6 +491,18 @@ Pool mode (see PgBouncer docs for more).
 `session` one server connection per connected client
 `transaction` one server connection per client transaction
 
+### cleanup_server_connections
+```
+path: pools.<pool_name>.cleanup_server_connections
+default: true
+```
+
+Whether pgcat resets what a client left on its server connection before another client gets it:
+`DISCARD ALL` when a session pool's client leaves, otherwise `RESET` of what the client set
+(`SET`, `SET ROLE`, `SET SESSION AUTHORIZATION`, `LISTEN`, prepared statements). A reset that
+fails closes the connection. With `false`, nothing is reset, the session authorization and role
+included: the next client may run as the role the last one set.
+
 ### load_balancing_mode
 ```
 path: pools.<pool_name>.load_balancing_mode
@@ -1179,6 +1191,11 @@ Where a query goes when nothing chose its shard.
 - `random_healthy`: a shard at random, favoring the shards with the fewest recent errors
 - `all`: every shard, for a statement that names a sharded table; a random shard, for one that
   names none
+
+A function call (the fast-path protocol libpq's large-object functions use) goes where a query
+with no sharding key would: the shard the client chose, or the last sharding key's, or a
+`shard_<number>` default. With none of them, on a pool of several shards, it's refused. It runs on
+the primary unless the client chose a role (`SET SERVER ROLE`).
 
 `all` needs `automatic_sharding_key`, `query_parser_read_write_splitting` and
 `prepared_statements_cache_size`, without `db_activity_based_routing`. A statement with a sharding

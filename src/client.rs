@@ -369,6 +369,12 @@ const SHARD_LOST: &str =
     "a shard's part of the transaction is lost: the transaction can only be rolled back";
 const COMMIT_LOST: &str =
     "a shard lost its part of the transaction: it is rolled back on every shard";
+/// Why a function call (the fast-path interface large objects use) is refused.
+const CALL_NO_SHARD: &str =
+    "a function call runs on one shard, and none is chosen: choose one with SET SHARD or SET SHARDING KEY";
+const CALL_UNCHECKED: &str =
+    "a function call can't be checked by the pool's plugins or tenant guard";
+const CALL_ON_SHARDS: &str = "a function call can't run in a transaction on several shards";
 /// transaction_rollback
 const ROLLED_BACK: &str = "40000";
 const POOL_CHANGED: &str = "the pool changed in a reload during the transaction: connect again";
@@ -1659,7 +1665,7 @@ where
             if self.distributed.is_none() {
                 pool.wait_paused().await;
             }
-            if matches!(message[0], b'Q' | b'P' | b'B' | b'E' | b'S' | b'H')
+            if matches!(message[0], b'Q' | b'P' | b'B' | b'E' | b'S' | b'H' | b'F')
                 && pools_generation() != pool_generation
             {
                 pool_generation = pools_generation();
@@ -1876,7 +1882,13 @@ where
                     };
                 }
 
-                _ => (),
+                // FunctionCall: checked below, with the pool it runs on.
+                'F' => (),
+
+                // The server ignores copy messages outside a COPY.
+                'd' | 'c' | 'f' => (),
+
+                _ => return self.unknown_message(message[0], None).await,
             }
 
             // Check if the pool is paused and wait until it's resumed: unless
@@ -1893,6 +1905,12 @@ where
             let replanned = self.plan_with(&mut query_router, &pool.settings);
             // A reload since the pin may have moved the tenant's shard.
             query_router.pin(self.identity.as_ref().and_then(Identity::tenant));
+            if message[0] == b'F' {
+                if let Some(error) = self.refuses_function_call(&query_router, &pool, None) {
+                    self.refuse_query(&error, None).await?;
+                    continue;
+                }
+            }
             // Whether the text of the server's replies is withheld on the pool
             // the server is checked out from.
             let checked_out_withholds = self.withhold_server_text;
@@ -1906,17 +1924,22 @@ where
             let batch = matches!(message[0], b'S' | b'H');
             let cursor = if batch { self.portal_shard()? } else { None };
             let shard = cursor.or(query_router.shard());
-            let Some((mut reference, address)) = self
-                .take(
-                    &mut query_router,
-                    &pool,
-                    shard,
-                    message[0],
-                    replanned,
-                    false,
-                )
-                .await?
-            else {
+            let taken = match message[0] {
+                // A function call may write: it runs on the primary, unless
+                // the client chose a role. It's refused above in a
+                // transaction pgcat keeps.
+                b'F' => {
+                    let role = query_router.chosen_role().or(Some(Role::Primary));
+                    // It was checked with the plan it runs with.
+                    self.check_out(&mut query_router, &pool, shard, role, b'F', false, false)
+                        .await?
+                }
+                code => {
+                    self.take(&mut query_router, &pool, shard, code, replanned, false)
+                        .await?
+                }
+            };
+            let Some((mut reference, address)) = taken else {
                 continue;
             };
             if batch {
@@ -1987,6 +2010,11 @@ where
                                 // Client disconnected inside a transaction.
                                 // Clean up the server and re-use it.
                                 self.stats.disconnect();
+                                if !self.transaction_mode {
+                                    server.mark_session_over();
+                                }
+                                // The client's cancel can't reach the cleanup.
+                                self.release();
                                 server.checkin_cleanup().await?;
                                 self.detach_server();
 
@@ -2034,7 +2062,9 @@ where
                 // initial message was checked then. At Sync or Flush, a batch
                 // bound before it is refused, as is an Execute of a portal
                 // bound before it or of one a plugin answered before it.
-                if !initial_message_processed && matches!(code, 'Q' | 'P' | 'B' | 'E' | 'S' | 'H') {
+                if !initial_message_processed
+                    && matches!(code, 'Q' | 'P' | 'B' | 'E' | 'S' | 'H' | 'F')
+                {
                     // Portals die with their transaction: none is open after
                     // a Sync or Query that left the server idle.
                     if after_sync && !server.in_transaction() {
@@ -2167,10 +2197,14 @@ where
 
                     // Terminate
                     'X' => {
+                        if !self.transaction_mode {
+                            server.mark_session_over();
+                        }
+                        // The client's cancel can't reach the cleanup.
+                        self.release();
                         server.checkin_cleanup().await?;
                         self.detach_server();
                         self.stats.disconnect();
-                        self.release();
 
                         return Ok(());
                     }
@@ -2626,11 +2660,55 @@ where
                         }
                     }
 
+                    // FunctionCall: the fast-path interface, e.g. for large
+                    // objects. It runs and is answered as a simple Query is.
+                    'F' => {
+                        if let Some(error) =
+                            self.refuses_function_call(&query_router, &pool, Some(&*server))
+                        {
+                            self.refuse_query(&error, Some(&mut *server)).await?;
+                            if self.server_lost(server)?
+                                || (self.transaction_mode && !server.in_transaction())
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+
+                        // There's no command tag to say what the function
+                        // changed: set_config(), say. Marked before it's
+                        // sent, so it holds if the reply is never read.
+                        if self.transaction_mode {
+                            server.mark_dirty();
+                        }
+                        self.sync_tenant(server, &pool).await?;
+                        self.send_and_receive_loop(
+                            Some(&message),
+                            server,
+                            &address,
+                            &pool,
+                            &self.stats.clone(),
+                            None,
+                        )
+                        .await?;
+
+                        if !server.in_transaction() {
+                            self.stats.transaction();
+                            server
+                                .stats()
+                                .transaction(self.server_parameters.get_application_name());
+
+                            // Release server back to the pool if we are in transaction mode.
+                            if self.transaction_mode {
+                                self.stats.idle();
+                                break;
+                            }
+                        }
+                    }
+
                     // Some unexpected message. We either did not implement the protocol correctly
                     // or this is not a Postgres client we're talking to.
-                    _ => {
-                        error!("Unexpected code: {}", code);
-                    }
+                    _ => return self.unknown_message(code as u8, Some(&mut *server)).await,
                 }
             }
 
@@ -3078,6 +3156,11 @@ where
         // it's set at every checkout, whatever pgcat set before.
         server.forget_tenant();
         self.sync_tenant(server, pool).await?;
+        // From here the session is the client's: if an error takes the
+        // server back before its cleanup, the pool closes it.
+        if !self.transaction_mode {
+            server.hold_for_session();
+        }
 
         Ok(Some((reference, address)))
     }
@@ -3137,6 +3220,8 @@ where
         // The server is no longer bound to us, we can't cancel it's queries anymore.
         debug!("Releasing server back into the pool");
 
+        // The client's cancel can't reach the cleanup.
+        server.unclaim(self.process_id, self.secret_key);
         // A bad one is closed, which ends what it has open.
         if !server.is_bad() {
             server.checkin_cleanup().await?;
@@ -3146,7 +3231,6 @@ where
         server.stats().idle();
         self.connected_to_server = false;
 
-        server.unclaim(self.process_id, self.secret_key);
         self.stats.idle();
         Ok(())
     }
@@ -4893,7 +4977,8 @@ where
     /// Returns whether the client was answered.
     async fn refuse_stale_plan(&mut self, code: u8) -> Result<bool, Error> {
         match code {
-            b'Q' => {
+            // A function call was checked against the plugins before it.
+            b'Q' | b'F' => {
                 self.query_plan = None;
                 self.refuse_query(&stale_plan_error(), None).await?;
                 Ok(true)
@@ -5697,6 +5782,51 @@ where
         trace_context::query_refused(&mut self.traces, error, &self.pool_name, &self.username);
         let status = self.fail_transaction(server).await?;
         error_response_with_status(&mut self.write, error, status).await
+    }
+
+    /// Why the client's function call can't run, if it can't: pgcat can't
+    /// see what it does, nor, without a shard chosen, where it goes. `server`
+    /// is the one the client holds, on its shard.
+    fn refuses_function_call(
+        &self,
+        query_router: &QueryRouter,
+        pool: &ConnectionPool,
+        server: Option<&Server>,
+    ) -> Option<String> {
+        let why = if self.distributed.is_some() {
+            CALL_ON_SHARDS
+        } else if query_router.plugins_enabled() || pool.settings.tenant_guard.is_some() {
+            CALL_UNCHECKED
+        } else if server.is_none()
+            && pool.shards() > 1
+            && query_router.shard().is_none()
+            && !matches!(
+                pool.settings.default_shard,
+                crate::config::DefaultShard::Shard(_)
+            )
+        {
+            CALL_NO_SHARD
+        } else {
+            return None;
+        };
+        Some(with_sqlstate(UNSUPPORTED, why))
+    }
+
+    /// A message no client sends after startup ends the session, as on
+    /// Postgres: it can't be answered, and the client would wait forever.
+    /// The `server` held didn't see it.
+    async fn unknown_message(
+        &mut self,
+        code: u8,
+        server: Option<&mut Server>,
+    ) -> Result<(), Error> {
+        error!("Unexpected code: {}", code as char);
+        if let Some(server) = server {
+            server.mark_bad("its client sent an unknown message");
+        }
+        let error = format!("invalid frontend message type {}", code);
+        fatal_response(&mut self.write, PROTOCOL_VIOLATION, &error).await?;
+        Err(Error::ProtocolSyncError(error))
     }
 
     /// A statement was refused: inside a transaction, fail it on the server, so

@@ -1,5 +1,4 @@
 -- pool: psql_tx
--- pool: psql_session
 -- xfail: pgcat only resets a server connection after SET outside a transaction; a session SET (including SET ROLE) committed inside BEGIN ... COMMIT stays on the server connection and reaches the next client
 -- xfail-shows: ^ (role|statement_timeout|search_path) +\| t$
 -- A SET without LOCAL inside a committed transaction changes the session.

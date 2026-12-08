@@ -2384,6 +2384,14 @@ impl QueryRouter {
         self.pool_settings.automatic_sharding_key.is_some() && self.tenant_shard.is_none()
     }
 
+    /// The role the client chose with SET SERVER ROLE, if it chose one.
+    pub fn chosen_role(&self) -> Option<Role> {
+        match self.query_parser_enabled {
+            Some(false) => self.active_role,
+            _ => None,
+        }
+    }
+
     /// Set active_role as the default_role specified in the pool.
     pub fn set_default_role(&mut self) {
         self.active_role = self.pool_settings.default_role;

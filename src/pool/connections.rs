@@ -233,8 +233,9 @@ impl Shared {
     /// The connection a client held is idle again, or closed.
     fn check_in(&self, server: Server, born: Instant) {
         // A transaction left open, by an error on the way, ends with its
-        // connection: it's rolled back.
-        if server.is_bad() || server.in_transaction() {
+        // connection: it's rolled back. So does what a client set on it, if
+        // the error skipped its cleanup.
+        if server.is_bad() || server.in_transaction() || server.left_unclean() {
             self.closed_broken.fetch_add(1, Ordering::Relaxed);
             self.low.notify_one();
         } else {
@@ -464,6 +465,32 @@ pub(crate) mod tests {
 
         assert_eq!(first, second);
         assert_eq!(connections(&pool), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_connection_given_back_with_what_a_client_set_on_it_is_closed() {
+        let cleaned = ServerPool::new(
+            postgres(),
+            User::default(),
+            "db",
+            Default::default(),
+            Default::default(),
+            None,
+            true,
+            false,
+            0,
+        );
+        let pool = Pool::new(cleaned, options());
+
+        // An error took it back before its cleanup ran.
+        let mut held = pool.get().await.unwrap();
+        let first = id(&held);
+        held.mark_session_set();
+        drop(held);
+
+        assert_eq!(connections(&pool), (0, 0));
+        assert_eq!(pool.state().statistics.connections_closed_broken, 1);
+        assert_ne!(id(&pool.get().await.unwrap()), first);
     }
 
     #[tokio::test]
