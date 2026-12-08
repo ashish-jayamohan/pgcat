@@ -652,3 +652,1224 @@ pub(super) fn failure(error: &DataFusionError) -> Option<String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{
+        Decimal128Array, Float32Array, Int16Array, Int32Array, Int64Array, RecordBatch,
+    };
+    use datafusion::arrow::datatypes::{Field, Schema as ArrowSchema};
+    use datafusion::config::Dialect;
+    use datafusion::datasource::MemTable;
+    use datafusion::prelude::SessionContext;
+    use datafusion::sql::parser::Statement;
+
+    fn parse(sql: &str) -> Statement {
+        SessionContext::new()
+            .state()
+            .sql_to_statement(sql, &Dialect::PostgreSQL)
+            .unwrap()
+    }
+
+    fn test_schema() -> Arc<ArrowSchema> {
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("i2", DataType::Int16, true),
+            Field::new("i4", DataType::Int32, true),
+            Field::new("i8", DataType::Int64, true),
+            Field::new("f4", DataType::Float32, true),
+            Field::new("f8", DataType::Float64, true),
+            Field::new("d", DataType::Decimal128(10, 2), true),
+            Field::new("s", DataType::Utf8, true),
+        ]))
+    }
+
+    struct Row {
+        i2: Option<i16>,
+        i4: Option<i32>,
+        i8: Option<i64>,
+        f4: Option<f32>,
+        f8: Option<f64>,
+        d: Option<i128>,
+        s: Option<&'static str>,
+    }
+
+    impl Default for Row {
+        fn default() -> Self {
+            Self {
+                i2: Some(1),
+                i4: Some(1),
+                i8: Some(1),
+                f4: Some(1.0),
+                f8: Some(1.0),
+                d: Some(100),
+                s: Some("abc"),
+            }
+        }
+    }
+
+    fn batch_of(rows: &[Row]) -> RecordBatch {
+        let i2: Int16Array = rows.iter().map(|r| r.i2).collect();
+        let i4: Int32Array = rows.iter().map(|r| r.i4).collect();
+        let i8: Int64Array = rows.iter().map(|r| r.i8).collect();
+        let f4: Float32Array = rows.iter().map(|r| r.f4).collect();
+        let f8: Float64Array = rows.iter().map(|r| r.f8).collect();
+        let d: Decimal128Array = rows
+            .iter()
+            .map(|r| r.d)
+            .collect::<Decimal128Array>()
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let s: StringArray = rows.iter().map(|r| r.s).collect();
+        RecordBatch::try_new(
+            test_schema(),
+            vec![
+                Arc::new(i2),
+                Arc::new(i4),
+                Arc::new(i8),
+                Arc::new(f4),
+                Arc::new(f8),
+                Arc::new(d),
+                Arc::new(s),
+            ],
+        )
+        .unwrap()
+    }
+
+    async fn context_with(rows: &[Row]) -> SessionContext {
+        let ctx = SessionContext::new();
+        let table = MemTable::try_new(test_schema(), vec![vec![batch_of(rows)]]).unwrap();
+        ctx.register_table("t", Arc::new(table)).unwrap();
+        ctx
+    }
+
+    async fn rewrite_plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPlan> {
+        let state = ctx.state();
+        let mut statement = state.sql_to_statement(sql, &Dialect::PostgreSQL)?;
+        cut_varchar(&mut statement);
+        refuse_char(&statement)?;
+        let plan = match state.statement_to_plan(statement.clone()).await {
+            Err(error) if error.to_string().contains("unique expression names") => {
+                state.statement_to_plan(named_apart(statement)).await?
+            }
+            plan => plan?,
+        };
+        let plan = literals(plan)?;
+        arithmetic(plan)
+    }
+
+    async fn eval(sql: &str, rows: &[Row]) -> Result<Vec<RecordBatch>> {
+        let ctx = context_with(rows).await;
+        let plan = rewrite_plan(&ctx, sql).await?;
+        ctx.execute_logical_plan(plan).await?.collect().await
+    }
+
+    async fn eval_failure(sql: &str, rows: &[Row]) -> Option<String> {
+        let err = eval(sql, rows).await.expect_err(sql);
+        failure(err.find_root())
+    }
+
+    #[tokio::test]
+    async fn integer_literals_within_i32_become_int32_except_in_limit_and_values() {
+        let ctx = context_with(&[Row::default()]).await;
+        let state = ctx.state();
+
+        let plan = state
+            .statement_to_plan(parse(
+                "SELECT 0, 42, 2147483647, -2147483648, 2147483648, -2147483649, 'x', 1.5, true FROM t LIMIT 5",
+            ))
+            .await
+            .unwrap();
+        let rewritten = literals(plan).unwrap();
+        let display = rewritten.display_indent().to_string();
+
+        assert!(display.contains("Int32(0)"), "{display}");
+        assert!(display.contains("Int32(42)"), "{display}");
+        assert!(display.contains("Int32(2147483647)"), "{display}");
+        assert!(display.contains("Int64(2147483648)"), "{display}");
+        assert!(display.contains("Int64(-2147483649)"), "{display}");
+        assert!(display.contains("Limit: skip=0, fetch=5"), "{display}");
+        assert!(display.contains("Utf8(\"x\")"), "{display}");
+
+        let values_plan = state
+            .statement_to_plan(parse("SELECT * FROM (VALUES (1), (2)) AS v(x)"))
+            .await
+            .unwrap();
+        let values_rewritten = literals(values_plan).unwrap();
+        let values_display = values_rewritten.display_indent().to_string();
+        assert!(
+            values_display.contains("Values: (Int64(1))"),
+            "{values_display}"
+        );
+
+        // Subqueries also narrow their integer literals.
+        let sub_plan = state
+            .statement_to_plan(parse("SELECT x FROM (SELECT 7 AS x FROM t) sub"))
+            .await
+            .unwrap();
+        let sub_rewritten = literals(sub_plan).unwrap();
+        assert!(
+            sub_rewritten
+                .display_indent()
+                .to_string()
+                .contains("Int32(7)"),
+            "{}",
+            sub_rewritten.display_indent()
+        );
+    }
+
+    #[tokio::test]
+    async fn integer_addition_subtraction_and_multiplication_are_rewritten_and_checked() {
+        let ctx = context_with(&[Row {
+            i2: Some(10),
+            i4: Some(20),
+            i8: Some(30),
+            ..Default::default()
+        }])
+        .await;
+        let plan = rewrite_plan(&ctx, "SELECT i2 + i2, i4 - 5, i8 * 2::bigint FROM t")
+            .await
+            .unwrap();
+        let display = plan.display_indent().to_string();
+        assert!(display.contains("pg_add("), "{display}");
+        assert!(display.contains("pg_sub("), "{display}");
+        assert!(display.contains("pg_mul("), "{display}");
+
+        let batches = eval(
+            "SELECT i2 + i2, i4 - 5, i8 * 2::bigint FROM t",
+            &[Row {
+                i2: Some(10),
+                i4: Some(20),
+                i8: Some(30),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int16Type>()
+                .value(0),
+            20
+        );
+        assert_eq!(
+            batches[0]
+                .column(1)
+                .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
+                .value(0),
+            15
+        );
+        assert_eq!(
+            batches[0]
+                .column(2)
+                .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                .value(0),
+            60
+        );
+    }
+
+    #[tokio::test]
+    async fn integer_overflow_fails_with_sqlstate_22003_for_each_width_and_operator() {
+        let cases = [
+            (
+                "SELECT i2 + 1::smallint FROM t",
+                Row {
+                    i2: Some(i16::MAX),
+                    ..Default::default()
+                },
+                "smallint out of range",
+            ),
+            (
+                "SELECT i2 - 1::smallint FROM t",
+                Row {
+                    i2: Some(i16::MIN),
+                    ..Default::default()
+                },
+                "smallint out of range",
+            ),
+            (
+                "SELECT i2 * 2::smallint FROM t",
+                Row {
+                    i2: Some(i16::MAX),
+                    ..Default::default()
+                },
+                "smallint out of range",
+            ),
+            (
+                "SELECT i4 + 1 FROM t",
+                Row {
+                    i4: Some(i32::MAX),
+                    ..Default::default()
+                },
+                "integer out of range",
+            ),
+            (
+                "SELECT i4 - 1 FROM t",
+                Row {
+                    i4: Some(i32::MIN),
+                    ..Default::default()
+                },
+                "integer out of range",
+            ),
+            (
+                "SELECT i4 * 2 FROM t",
+                Row {
+                    i4: Some(i32::MAX),
+                    ..Default::default()
+                },
+                "integer out of range",
+            ),
+            (
+                "SELECT i8 + 1 FROM t",
+                Row {
+                    i8: Some(i64::MAX),
+                    ..Default::default()
+                },
+                "bigint out of range",
+            ),
+            (
+                "SELECT i8 - 1 FROM t",
+                Row {
+                    i8: Some(i64::MIN),
+                    ..Default::default()
+                },
+                "bigint out of range",
+            ),
+            (
+                "SELECT i8 * 2 FROM t",
+                Row {
+                    i8: Some(i64::MAX),
+                    ..Default::default()
+                },
+                "bigint out of range",
+            ),
+        ];
+        for (sql, row, expected_msg) in cases {
+            assert_eq!(
+                eval_failure(sql, &[row]).await,
+                Some(with_sqlstate("22003", expected_msg)),
+                "{sql}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unary_minus_on_integers_is_checked_and_negating_min_fails() {
+        let ctx = context_with(&[Row::default()]).await;
+        let plan = rewrite_plan(&ctx, "SELECT -i2, -i4, -i8, -f8 FROM t")
+            .await
+            .unwrap();
+        let display = plan.display_indent().to_string();
+        assert!(
+            display.contains("pg_sub(CAST(Int32(0) AS Int16), t.i2)"),
+            "{display}"
+        );
+        assert!(
+            display.contains("pg_sub(CAST(Int32(0) AS Int32), t.i4)"),
+            "{display}"
+        );
+        assert!(
+            display.contains("pg_sub(CAST(Int32(0) AS Int64), t.i8)"),
+            "{display}"
+        );
+        // Float negation is left untouched.
+        assert!(display.contains("(- t.f8)"), "{display}");
+
+        let cases = [
+            (
+                "SELECT -i2 FROM t",
+                Row {
+                    i2: Some(i16::MIN),
+                    ..Default::default()
+                },
+                "smallint out of range",
+            ),
+            (
+                "SELECT -i4 FROM t",
+                Row {
+                    i4: Some(i32::MIN),
+                    ..Default::default()
+                },
+                "integer out of range",
+            ),
+            (
+                "SELECT -i8 FROM t",
+                Row {
+                    i8: Some(i64::MIN),
+                    ..Default::default()
+                },
+                "bigint out of range",
+            ),
+        ];
+        for (sql, row, expected_msg) in cases {
+            assert_eq!(
+                eval_failure(sql, &[row]).await,
+                Some(with_sqlstate("22003", expected_msg)),
+                "{sql}"
+            );
+        }
+
+        let batches = eval(
+            "SELECT -i2, -i4, -i8 FROM t",
+            &[Row {
+                i2: Some(7),
+                i4: Some(-8),
+                i8: Some(9),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int16Type>()
+                .value(0),
+            -7
+        );
+        assert_eq!(
+            batches[0]
+                .column(1)
+                .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
+                .value(0),
+            8
+        );
+        assert_eq!(
+            batches[0]
+                .column(2)
+                .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                .value(0),
+            -9
+        );
+    }
+
+    #[tokio::test]
+    async fn integer_division_and_modulo_by_zero_fail_with_sqlstate_22012() {
+        let ctx = context_with(&[Row::default()]).await;
+        let plan = rewrite_plan(&ctx, "SELECT i2 / i2, i4 % i4, i8 / i8 FROM t")
+            .await
+            .unwrap();
+        let display = plan.display_indent().to_string();
+        assert!(!display.contains("pg_div("), "{display}");
+
+        for sql in [
+            "SELECT 1::smallint / i2 FROM t",
+            "SELECT 1 / i4 FROM t",
+            "SELECT 1::bigint / i8 FROM t",
+            "SELECT 1::smallint % i2 FROM t",
+            "SELECT 1 % i4 FROM t",
+            "SELECT 1::bigint % i8 FROM t",
+        ] {
+            let zero = Row {
+                i2: Some(0),
+                i4: Some(0),
+                i8: Some(0),
+                ..Default::default()
+            };
+            assert_eq!(
+                eval_failure(sql, &[zero]).await,
+                Some(with_sqlstate("22012", "division by zero")),
+                "{sql}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn integer_min_divided_by_minus_one_fails_with_sqlstate_22003() {
+        let cases = [
+            (
+                "SELECT i2 / (-1)::smallint FROM t",
+                Row {
+                    i2: Some(i16::MIN),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SELECT i4 / (-1) FROM t",
+                Row {
+                    i4: Some(i32::MIN),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SELECT i8 / (-1)::bigint FROM t",
+                Row {
+                    i8: Some(i64::MIN),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (sql, row) in cases {
+            let err = eval(sql, &[row]).await.expect_err(sql);
+            let msg = failure(err.find_root());
+            assert!(
+                msg.as_deref().is_some_and(|m| m.starts_with("\x0022003\0")),
+                "{sql}: got {msg:?} (raw: {err:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn integer_min_modulo_minus_one_returns_zero_as_postgres_does() {
+        let i2 = eval(
+            "SELECT i2 % (-1)::smallint FROM t",
+            &[Row {
+                i2: Some(i16::MIN),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            i2[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int16Type>()
+                .value(0),
+            0
+        );
+
+        let i4 = eval(
+            "SELECT i4 % (-1) FROM t",
+            &[Row {
+                i4: Some(i32::MIN),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            i4[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
+                .value(0),
+            0
+        );
+
+        let i8 = eval(
+            "SELECT i8 % (-1)::bigint FROM t",
+            &[Row {
+                i8: Some(i64::MIN),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            i8[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                .value(0),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_arithmetic_and_nulls_evaluate_correctly() {
+        let batches = eval(
+            "SELECT (i4 + 2) * (i4 - 1), -(i2 + 3::smallint), i4 + 1 FROM t",
+            &[
+                Row {
+                    i2: Some(4),
+                    i4: Some(5),
+                    ..Default::default()
+                },
+                Row {
+                    i2: None,
+                    i4: None,
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let c0 = batches[0]
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::Int32Type>();
+        let c1 = batches[0]
+            .column(1)
+            .as_primitive::<datafusion::arrow::datatypes::Int16Type>();
+        let c2 = batches[0]
+            .column(2)
+            .as_primitive::<datafusion::arrow::datatypes::Int32Type>();
+        assert_eq!(c0.value(0), 28);
+        assert!(c0.is_null(1));
+        assert_eq!(c1.value(0), -7);
+        assert!(c1.is_null(1));
+        assert_eq!(c2.value(0), 6);
+        assert!(c2.is_null(1));
+
+        // Overflow inside a nested subexpression fails even when the outer expression would fit.
+        assert_eq!(
+            eval_failure(
+                "SELECT (i4 + 1) - 1 FROM t",
+                &[Row {
+                    i4: Some(i32::MAX),
+                    ..Default::default()
+                }],
+            )
+            .await,
+            Some(with_sqlstate("22003", "integer out of range"))
+        );
+    }
+
+    #[tokio::test]
+    async fn float_arithmetic_checks_overflow_underflow_and_division_by_zero() {
+        let ctx = context_with(&[Row::default()]).await;
+        let plan = rewrite_plan(&ctx, "SELECT f4 + f4, f4 - f4, f8 * f8, f8 / f8 FROM t")
+            .await
+            .unwrap();
+        let display = plan.display_indent().to_string();
+        assert!(display.contains("pg_add("), "{display}");
+        assert!(display.contains("pg_sub("), "{display}");
+        assert!(display.contains("pg_mul("), "{display}");
+        assert!(display.contains("pg_div("), "{display}");
+
+        // Overflow and underflow for Float64 and Float32.
+        let overflow_cases = [
+            (
+                "SELECT f8 * 10.0::double precision FROM t",
+                Row {
+                    f8: Some(1e308),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SELECT f8 + f8 FROM t",
+                Row {
+                    f8: Some(1e308),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SELECT f4 * 10.0::real FROM t",
+                Row {
+                    f4: Some(3e38),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SELECT f4 / 1e-10::real FROM t",
+                Row {
+                    f4: Some(1e35),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (sql, row) in overflow_cases {
+            assert_eq!(
+                eval_failure(sql, &[row]).await,
+                Some(with_sqlstate("22003", "value out of range: overflow")),
+                "{sql}"
+            );
+        }
+
+        let underflow_cases = [
+            (
+                "SELECT f8 / 1e30::double precision FROM t",
+                Row {
+                    f8: Some(1e-308),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SELECT f8 * f8 FROM t",
+                Row {
+                    f8: Some(1e-200),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SELECT f4 / 1e10::real FROM t",
+                Row {
+                    f4: Some(1e-38),
+                    ..Default::default()
+                },
+            ),
+            (
+                "SELECT f4 * f4 FROM t",
+                Row {
+                    f4: Some(1e-25),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (sql, row) in underflow_cases {
+            assert_eq!(
+                eval_failure(sql, &[row]).await,
+                Some(with_sqlstate("22003", "value out of range: underflow")),
+                "{sql}"
+            );
+        }
+
+        // Division by zero (including 0/0 and Inf/0), but NaN/0 is NaN.
+        for row in [
+            Row {
+                f8: Some(1.0),
+                ..Default::default()
+            },
+            Row {
+                f8: Some(0.0),
+                ..Default::default()
+            },
+            Row {
+                f8: Some(f64::INFINITY),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                eval_failure("SELECT f8 / 0.0::double precision FROM t", &[row]).await,
+                Some(with_sqlstate("22012", "division by zero"))
+            );
+        }
+
+        let nan_div_zero = eval(
+            "SELECT f8 / 0.0::double precision FROM t",
+            &[Row {
+                f8: Some(f64::NAN),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(nan_div_zero[0]
+            .column(0)
+            .as_primitive::<Float64Type>()
+            .value(0)
+            .is_nan());
+
+        // Infinity + 1 is Infinity (not overflow), 1 / Infinity is 0 (not underflow), 0 * tiny is 0.
+        let special = eval(
+            "SELECT f8 + 1.0::double precision, 1.0::double precision / f8, 0.0::double precision * 1e-308::double precision FROM t",
+            &[Row { f8: Some(f64::INFINITY), ..Default::default() }],
+        )
+        .await
+        .unwrap();
+        assert!(special[0]
+            .column(0)
+            .as_primitive::<Float64Type>()
+            .value(0)
+            .is_infinite());
+        assert_eq!(
+            special[0].column(1).as_primitive::<Float64Type>().value(0),
+            0.0
+        );
+        assert_eq!(
+            special[0].column(2).as_primitive::<Float64Type>().value(0),
+            0.0
+        );
+    }
+
+    #[tokio::test]
+    async fn real_next_to_integer_or_decimal_promotes_both_sides_to_float64() {
+        let ctx = context_with(&[Row::default()]).await;
+        for sql in [
+            "SELECT f4 + i4 FROM t",
+            "SELECT i4 + f4 FROM t",
+            "SELECT f4 = i4 FROM t",
+            "SELECT f4 + d FROM t",
+            "SELECT d + f4 FROM t",
+        ] {
+            let plan = rewrite_plan(&ctx, sql).await.unwrap();
+            let display = plan.display_indent().to_string();
+            assert!(display.contains("AS Float64"), "{sql}: {display}");
+        }
+
+        let batches = eval(
+            "SELECT f4 + i4, i4 + f4 FROM t",
+            &[Row {
+                f4: Some(1.5),
+                i4: Some(2),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(batches[0].column(0).data_type(), &DataType::Float64);
+        assert_eq!(
+            batches[0].column(0).as_primitive::<Float64Type>().value(0),
+            3.5
+        );
+        assert_eq!(
+            batches[0].column(1).as_primitive::<Float64Type>().value(0),
+            3.5
+        );
+    }
+
+    #[tokio::test]
+    async fn float_casts_and_string_concatenation_use_postgres_float_text() {
+        let ctx = context_with(&[Row::default()]).await;
+        let plan = rewrite_plan(
+            &ctx,
+            "SELECT CAST(f8 AS text), CAST(f4 AS varchar), f8 || s, s || f4 FROM t",
+        )
+        .await
+        .unwrap();
+        let display = plan.display_indent().to_string();
+        assert_eq!(display.matches("pg_float_text(").count(), 4, "{display}");
+
+        let batches = eval(
+            "SELECT CAST(f8 AS text), CAST(f4 AS text), f8 || s, s || f4 FROM t",
+            &[
+                Row {
+                    f4: Some(1.5),
+                    f8: Some(2.0),
+                    s: Some("x"),
+                    ..Default::default()
+                },
+                Row {
+                    f4: None,
+                    f8: None,
+                    s: Some("x"),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let text_col = |idx: usize| {
+            cast_array(batches[0].column(idx), &DataType::Utf8)
+                .unwrap()
+                .as_string::<i32>()
+                .clone()
+        };
+        assert_eq!(text_col(0).value(0), "2");
+        assert!(text_col(0).is_null(1));
+        assert_eq!(text_col(1).value(0), "1.5");
+        assert_eq!(text_col(2).value(0), "2x");
+        assert_eq!(text_col(3).value(0), "x1.5");
+    }
+
+    #[tokio::test]
+    async fn round_of_one_float_rounds_half_to_even_and_power_of_floats_is_refused() {
+        let ctx = context_with(&[Row::default()]).await;
+        let plan = rewrite_plan(&ctx, "SELECT round(f8), round(f8, 1) FROM t")
+            .await
+            .unwrap();
+        let display = plan.display_indent().to_string();
+        assert!(display.contains("pg_rint(t.f8)"), "{display}");
+        // Two-argument round is left alone.
+        assert!(display.contains("round(t.f8, Int32(1))"), "{display}");
+
+        let batches = eval(
+            "SELECT round(f8) FROM t",
+            &[
+                Row {
+                    f8: Some(2.5),
+                    ..Default::default()
+                },
+                Row {
+                    f8: Some(3.5),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let out = batches[0].column(0).as_primitive::<Float64Type>();
+        assert_eq!(out.value(0), 2.0);
+        assert_eq!(out.value(1), 4.0);
+
+        for sql in [
+            "SELECT power(f8, 2.0::double precision) FROM t",
+            "SELECT pow(f4, 2.0::real) FROM t",
+        ] {
+            let err = rewrite_plan(&ctx, sql).await.expect_err(sql);
+            assert!(
+                err.to_string()
+                    .contains("power of floats isn't run across shards"),
+                "{sql}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn math_functions_fail_where_postgres_does_and_treat_log_as_log10() {
+        let batches = eval(
+            "SELECT log(100.0::double precision), log10(1000), ln(1.0::double precision), sqrt(9), exp(0) FROM t",
+            &[Row::default()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            batches[0].column(0).as_primitive::<Float64Type>().value(0),
+            2.0
+        );
+        assert_eq!(
+            batches[0].column(1).as_primitive::<Float64Type>().value(0),
+            3.0
+        );
+        assert_eq!(
+            batches[0].column(2).as_primitive::<Float64Type>().value(0),
+            0.0
+        );
+        assert_eq!(
+            batches[0].column(3).as_primitive::<Float64Type>().value(0),
+            3.0
+        );
+        assert_eq!(
+            batches[0].column(4).as_primitive::<Float64Type>().value(0),
+            1.0
+        );
+
+        // Two-argument log is not rewritten to single-arg log10.
+        let ctx = context_with(&[Row::default()]).await;
+        let two_arg = rewrite_plan(&ctx, "SELECT log(2.0::double precision, f8) FROM t")
+            .await
+            .unwrap();
+        assert!(!two_arg.display_indent().to_string().contains("log10("));
+
+        let error_cases = [
+            (
+                "SELECT sqrt(f8) FROM t",
+                -1.0,
+                "2201F",
+                "cannot take square root of a negative number",
+            ),
+            (
+                "SELECT ln(f8) FROM t",
+                0.0,
+                "2201E",
+                "cannot take logarithm of zero",
+            ),
+            (
+                "SELECT ln(f8) FROM t",
+                -1.0,
+                "2201E",
+                "cannot take logarithm of a negative number",
+            ),
+            (
+                "SELECT log(f8) FROM t",
+                0.0,
+                "2201E",
+                "cannot take logarithm of zero",
+            ),
+            (
+                "SELECT log10(f8) FROM t",
+                -2.0,
+                "2201E",
+                "cannot take logarithm of a negative number",
+            ),
+            (
+                "SELECT exp(f8) FROM t",
+                1000.0,
+                "22003",
+                "value out of range: overflow",
+            ),
+            (
+                "SELECT exp(f8) FROM t",
+                -1000.0,
+                "22003",
+                "value out of range: underflow",
+            ),
+        ];
+        for (sql, val, code, msg) in error_cases {
+            assert_eq!(
+                eval_failure(
+                    sql,
+                    &[Row {
+                        f8: Some(val),
+                        ..Default::default()
+                    }]
+                )
+                .await,
+                Some(with_sqlstate(code, msg)),
+                "{sql} ({val})"
+            );
+        }
+
+        // Non-finite inputs to exp do not trigger finite overflow/underflow.
+        let inf = eval(
+            "SELECT exp(f8) FROM t",
+            &[
+                Row {
+                    f8: Some(f64::INFINITY),
+                    ..Default::default()
+                },
+                Row {
+                    f8: Some(f64::NEG_INFINITY),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let out = inf[0].column(0).as_primitive::<Float64Type>();
+        assert!(out.value(0).is_infinite());
+        assert_eq!(out.value(1), 0.0);
+    }
+
+    #[tokio::test]
+    async fn sum_of_bigint_casts_to_decimal_and_does_not_overflow() {
+        let ctx = context_with(&[Row::default()]).await;
+        let plan = rewrite_plan(&ctx, "SELECT sum(i8), sum(i4), avg(i8) FROM t")
+            .await
+            .unwrap();
+        let display = plan.display_indent().to_string();
+        assert!(
+            display.contains("sum(CAST(t.i8 AS Decimal128(38, 0)))"),
+            "{display}"
+        );
+        assert!(display.contains("sum(t.i4)"), "{display}");
+        assert!(display.contains("avg(t.i8)"), "{display}");
+
+        let batches = eval(
+            "SELECT sum(i8) FROM t",
+            &[
+                Row {
+                    i8: Some(i64::MAX),
+                    ..Default::default()
+                },
+                Row {
+                    i8: Some(i64::MAX),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            batches[0].column(0).data_type(),
+            &DataType::Decimal128(38, 0)
+        );
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Decimal128Type>()
+                .value(0),
+            i64::MAX as i128 * 2
+        );
+
+        let win_plan = rewrite_plan(&ctx, "SELECT sum(i8) OVER (PARTITION BY i4) FROM t")
+            .await
+            .unwrap();
+        assert!(
+            win_plan
+                .display_indent()
+                .to_string()
+                .contains("CAST(t.i8 AS Decimal128(38, 0))"),
+            "{}",
+            win_plan.display_indent()
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_zero_is_normalized_in_group_by_order_by_distinct_and_windows() {
+        let ctx = context_with(&[Row::default()]).await;
+        for sql in [
+            "SELECT f8, count(*) FROM t GROUP BY f8",
+            "SELECT f8 FROM t ORDER BY f8",
+            "SELECT count(DISTINCT f8) FROM t",
+            "SELECT sum(i4) OVER (PARTITION BY f8 ORDER BY f4) FROM t",
+        ] {
+            let plan = rewrite_plan(&ctx, sql).await.unwrap();
+            let display = plan.display_indent().to_string();
+            assert!(display.contains("zero("), "{sql}: {display}");
+        }
+
+        // Non-float grouping/sorting keys are not wrapped in zero().
+        let non_float = rewrite_plan(
+            &ctx,
+            "SELECT i4, count(DISTINCT s) FROM t GROUP BY i4 ORDER BY i4",
+        )
+        .await
+        .unwrap();
+        assert!(!non_float.display_indent().to_string().contains("zero("));
+
+        // -0.0 and +0.0 collapse into one group and one distinct value.
+        let rows = [
+            Row {
+                f8: Some(-0.0),
+                ..Default::default()
+            },
+            Row {
+                f8: Some(0.0),
+                ..Default::default()
+            },
+        ];
+        let grouped = eval("SELECT count(*) FROM t GROUP BY f8", &rows)
+            .await
+            .unwrap();
+        assert_eq!(grouped.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(
+            grouped[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                .value(0),
+            2
+        );
+
+        let distinct = eval("SELECT count(DISTINCT f8) FROM t", &rows)
+            .await
+            .unwrap();
+        assert_eq!(
+            distinct[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                .value(0),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn expressions_without_checked_rewrites_are_left_alone() {
+        let ctx = context_with(&[Row::default()]).await;
+        let plan = rewrite_plan(
+            &ctx,
+            "SELECT i4 = i4, f8 < f8, s || s, CAST(i4 AS text), CAST(f8 AS integer), d + d FROM t",
+        )
+        .await
+        .unwrap();
+        let display = plan.display_indent().to_string();
+        for udf in [
+            "pg_add(",
+            "pg_sub(",
+            "pg_mul(",
+            "pg_div(",
+            "pg_float_text(",
+            "pg_rint(",
+            "zero(",
+        ] {
+            assert!(!display.contains(udf), "unexpected {udf} in {display}");
+        }
+    }
+
+    #[test]
+    fn named_apart_aliases_only_unnamed_outer_select_items() {
+        let statement = named_apart(parse("SELECT 1, 1, a AS keep, * FROM t"));
+        assert_eq!(
+            statement.to_string(),
+            "SELECT 1 AS pgcat_column_0, 1 AS pgcat_column_1, a AS keep, * FROM t"
+        );
+
+        let union = named_apart(parse("SELECT 1 UNION SELECT 2"));
+        assert_eq!(union.to_string(), "SELECT 1 UNION SELECT 2");
+    }
+
+    #[test]
+    fn cut_varchar_rewrites_positive_lengths_and_leaves_others_for_refuse_char() {
+        let cases = [
+            (
+                "SELECT CAST(s AS varchar(5)) FROM t",
+                "SELECT left(CAST(s AS VARCHAR), 5) FROM t",
+            ),
+            (
+                "SELECT s::varchar(5) FROM t",
+                "SELECT left(s::VARCHAR, 5) FROM t",
+            ),
+            (
+                "SELECT CAST(s AS character varying(3)) FROM t",
+                "SELECT left(CAST(s AS VARCHAR), 3) FROM t",
+            ),
+            (
+                "SELECT CAST(s AS char varying(4)) FROM t",
+                "SELECT left(CAST(s AS VARCHAR), 4) FROM t",
+            ),
+            (
+                "SELECT CAST(CAST(s AS varchar(5)) AS varchar(3)) FROM t",
+                "SELECT left(CAST(left(CAST(s AS VARCHAR), 5) AS VARCHAR), 3) FROM t",
+            ),
+            // Unbounded varchar, zero length, octets, and char(n) stay untouched.
+            (
+                "SELECT CAST(s AS varchar) FROM t",
+                "SELECT CAST(s AS VARCHAR) FROM t",
+            ),
+            (
+                "SELECT CAST(s AS varchar(0)) FROM t",
+                "SELECT CAST(s AS VARCHAR(0)) FROM t",
+            ),
+            (
+                "SELECT CAST(s AS varchar(5 OCTETS)) FROM t",
+                "SELECT CAST(s AS VARCHAR(5 OCTETS)) FROM t",
+            ),
+            (
+                "SELECT CAST(s AS char(5)) FROM t",
+                "SELECT CAST(s AS CHAR(5)) FROM t",
+            ),
+        ];
+        for (sql, expected) in cases {
+            let mut stmt = parse(sql);
+            cut_varchar(&mut stmt);
+            assert_eq!(stmt.to_string(), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn refuse_char_rejects_char_bpchar_and_bounded_varchar_and_allows_unbounded() {
+        for sql in [
+            "SELECT CAST(s AS char(5)) FROM t",
+            "SELECT s::char(5) FROM t",
+            "SELECT CAST(s AS character(5)) FROM t",
+            "SELECT char(5) 'abc'",
+            "SELECT s::bpchar FROM t",
+            "SELECT s::pg_catalog.bpchar FROM t",
+            "SELECT CAST(s AS varchar(5)) FROM t",
+            "SELECT CAST(s AS character varying(5)) FROM t",
+            "SELECT CAST(s AS char varying(5)) FROM t",
+            "SELECT CAST(s AS varchar(0)) FROM t",
+            "SELECT CAST(s AS varchar(5 OCTETS)) FROM t",
+            "SELECT s::pg_catalog.varchar(5) FROM t",
+        ] {
+            let err = refuse_char(&parse(sql)).expect_err(sql);
+            assert!(
+                err.to_string()
+                    .contains("a char(n) or varchar(n) isn't read across shards"),
+                "{sql}: {err}"
+            );
+        }
+
+        for sql in [
+            "SELECT CAST(s AS varchar) FROM t",
+            "SELECT CAST(s AS text) FROM t",
+            "SELECT CAST(i4 AS bigint) FROM t",
+        ] {
+            assert!(refuse_char(&parse(sql)).is_ok(), "{sql}");
+        }
+
+        // After cut_varchar rewrites a positive varchar(n), refuse_char accepts it.
+        let mut stmt = parse("SELECT CAST(s AS varchar(5)) FROM t");
+        cut_varchar(&mut stmt);
+        assert!(refuse_char(&stmt).is_ok());
+    }
+
+    #[test]
+    fn failure_maps_checked_arrow_errors_to_postgres_sqlstates() {
+        let ovf = DataFusionError::ArrowError(
+            Box::new(ArrowError::ArithmeticOverflow(
+                "integer out of range".into(),
+            )),
+            None,
+        );
+        assert_eq!(
+            failure(&ovf),
+            Some(with_sqlstate("22003", "integer out of range"))
+        );
+
+        let div = DataFusionError::ArrowError(Box::new(ArrowError::DivideByZero), None);
+        assert_eq!(
+            failure(&div),
+            Some(with_sqlstate("22012", "division by zero"))
+        );
+
+        let ext = DataFusionError::ArrowError(
+            Box::new(ArrowError::ExternalError(Box::new(Failure(
+                INVALID_LOG,
+                "cannot take logarithm of zero",
+            )))),
+            None,
+        );
+        assert_eq!(
+            failure(&ext),
+            Some(with_sqlstate("2201E", "cannot take logarithm of zero"))
+        );
+
+        let other_arrow = DataFusionError::ArrowError(
+            Box::new(ArrowError::InvalidArgumentError("other".into())),
+            None,
+        );
+        assert_eq!(failure(&other_arrow), None);
+
+        let other_df = DataFusionError::Plan("not arithmetic".into());
+        assert_eq!(failure(&other_df), None);
+    }
+}
