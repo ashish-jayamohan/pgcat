@@ -376,8 +376,8 @@ where
 
                 Err(Error::ClientError(format!(
                     "Invalid pool name {{ username: {}, pool_name: {}, application_name: {} }}",
-                    self.pool_name,
                     self.username,
+                    self.pool_name,
                     self.server_parameters.get_application_name()
                 )))
             }
